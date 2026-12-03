@@ -7,6 +7,12 @@
 
 <head>
     <title>pocagi — a local LLM that runs in your browser</title>
+    <script>
+        // adityav.dev serves this same app but opens on the CV tab, so it gets its own title.
+        if (/(^|\.)adityav\.dev\.?$/i.test(location.hostname)) {
+            document.title = "Aditya Verma — CV";
+        }
+    </script>
     <meta name="description"
         content="pocagi runs a small language model entirely in your browser with WebAssembly. No server, no API key, nothing leaves your machine." />
     <link rel="icon" href="./favicon.ico" sizes="any" />
