@@ -1,3 +1,5 @@
+use crate::apps::model_picker::{self, Catalog, PickerState, Selection};
+use crate::apps::ui_nodes::request::{Attachment, ContextPlan, LastContext, Msg};
 use crate::apps::ui_nodes::{
     self, Interaction, Issue, NodeInstance, changes, parse_and_validate, request, show_nodes,
 };
@@ -6,21 +8,38 @@ use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 #[derive(Debug)]
 enum LlmEvent {
-    Progress { text: String, fraction: f32 },
-    Ready,
+    Progress {
+        text: String,
+        fraction: f32,
+    },
+    /// Carries `webllm.loadedModel()`: what actually loaded (may be a fallback).
+    Ready(String),
+    /// The picker's catalogue JSON from `webllm.listModels()`.
+    Catalog(String),
     Token(String),
-    Finished,
+    /// Carries `webllm.lastContextInfo()` for the request that just finished.
+    Finished(String),
     Error(String),
 }
 
 type EventQueue = Rc<RefCell<VecDeque<LlmEvent>>>;
 
-/// The model actually loaded by the worker. Kept in one place so the heading
-/// cannot drift away from what is downloaded.
+/// Shown in the heading until the picker's catalogue or a load says otherwise.
 const MODEL_LABEL: &str = "SmolLM2-360M-Instruct";
 
-/// Room kept under the transcript for the pending-changes chip and the composer.
-const COMPOSER_HEIGHT: f32 = 120.0;
+/// Room kept under the transcript for the chips, the composer and the context line.
+const COMPOSER_HEIGHT: f32 = 150.0;
+
+/// Turns kept in browser storage across a reload (localStorage holds ~5 MB).
+const PERSIST_TURNS: usize = 60;
+
+/// A turn that was still generating when the page went away.
+const INTERRUPTED: &str = "Interrupted: the page was reloaded before this reply finished.";
+
+/// How long the "only text files" notice stays up (seconds).
+const NOTICE_SECS: f64 = 6.0;
+
+const PIN_HOVER: &str = "Pinned messages always stay in the model's context";
 
 fn yes() -> bool {
     true
@@ -42,23 +61,61 @@ fn fetch_ui_prompt(_profile: &str) -> String {
 }
 
 fn default_status() -> String {
-    "Click 'Initialize Model' to download and load the model".into()
+    "Pick a model, then click 'Load model' to download it and run it on your device".into()
+}
+
+/// `webllm.loadedModel()` JSON (`{engine, model}`) as a [`Selection`].
+fn parse_loaded(json: &str) -> Option<Selection> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    Some(Selection {
+        id: v.get("model")?.as_str()?.to_owned(),
+        engine: v.get("engine")?.as_str()?.to_owned(),
+    })
 }
 
 /// One exchange of the conversation: what the user sent and what came back.
-#[derive(Clone, Debug)]
+/// Persisted with the app state, so a reload keeps the conversation.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Turn {
     /// What the user typed, as shown in their bubble (or `Pressed "X".`).
     pub typed: String,
     /// The UI-change lines that went with it.
     pub changes: Vec<String>,
-    /// Exactly what the model received as this user turn.
+    /// The user turn as the model receives it, minus the attachments (those are
+    /// prepended from `attachments`, see [`request::user_content`]).
     pub sent: String,
+    /// Text files attached to this message.
+    pub attachments: Vec<Attachment>,
+    /// Keep this message in the model's context however long the chat gets.
+    pub user_pinned: bool,
     pub reply: Reply,
 }
 
+impl Turn {
+    /// What the model receives as this user turn.
+    fn user_content(&self) -> String {
+        request::user_content(&self.attachments, &self.sent)
+    }
+
+    /// The copy kept in browser storage: large attachment content is dropped.
+    fn persisted(&self) -> Self {
+        let mut t = self.clone();
+        t.attachments = t.attachments.iter().map(Attachment::persisted).collect();
+        t
+    }
+}
+
+/// Serialise only the most recent [`PERSIST_TURNS`] turns, without large files.
+fn persist_turns<S: serde::Serializer>(turns: &[Turn], s: S) -> Result<S::Ok, S::Error> {
+    let start = turns.len().saturating_sub(PERSIST_TURNS);
+    let kept: Vec<Turn> = turns[start..].iter().map(Turn::persisted).collect();
+    kept.serialize(s)
+}
+
 /// The assistant's side of a [`Turn`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Reply {
     /// Requested in Generative-UI mode, so `raw` is a node list.
     pub ui: bool,
@@ -73,6 +130,8 @@ pub struct Reply {
     pub error: Option<String>,
     /// The generation has ended (successfully or not).
     pub done: bool,
+    /// Keep this reply in the model's context however long the chat gets.
+    pub pinned: bool,
 }
 
 impl Reply {
@@ -85,6 +144,7 @@ impl Reply {
             issues: Vec::new(),
             error: None,
             done: false,
+            pinned: false,
         }
     }
 
@@ -144,14 +204,46 @@ pub struct ChatApp {
     /// Shown after the profile changes, until the next generation starts.
     #[serde(skip)]
     profile_changed: bool,
-    /// The conversation, oldest first. In memory only.
-    #[serde(skip)]
+    /// The conversation, oldest first. Persisted (the last [`PERSIST_TURNS`]
+    /// turns, large attachments dropped); state saved before this field loads empty.
+    #[serde(serialize_with = "persist_turns")]
     transcript: Vec<Turn>,
+    /// Files dropped but not yet sent, shown as chips above the composer.
+    #[serde(skip)]
+    pending_files: Vec<Attachment>,
+    /// A transient notice (text, shown until this time in seconds).
+    #[serde(skip)]
+    notice: Option<(String, f64)>,
+    /// The worker's context plan for the loaded model, and the device's RAM.
+    #[serde(skip)]
+    plan: Option<ContextPlan>,
+    #[serde(skip)]
+    device_memory_gb: Option<f64>,
+    /// What the last request actually sent.
+    #[serde(skip)]
+    last_context: Option<LastContext>,
     #[serde(skip)]
     ui_prompt: Option<String>,
     /// Built on first open of the gallery header; needs no model.
     #[serde(skip)]
     gallery: Option<ui_nodes::gallery::Gallery>,
+
+    /// The model chosen in the picker. Persisted; checked against the catalogue
+    /// when it arrives (an id no longer offered, or not runnable here, is replaced).
+    model: Option<Selection>,
+    /// What actually loaded: `id` is the model the worker reports, which can be a
+    /// CPU fallback for the selection.
+    #[serde(skip)]
+    loaded: Option<Selection>,
+    /// The selection the current (or last) load was started for.
+    #[serde(skip)]
+    loaded_for: Option<Selection>,
+    #[serde(skip)]
+    catalog: Option<Catalog>,
+    #[serde(skip)]
+    catalog_requested: bool,
+    #[serde(skip)]
+    picker: PickerState,
 }
 
 impl Default for ChatApp {
@@ -168,8 +260,19 @@ impl Default for ChatApp {
             profile: default_profile(),
             profile_changed: false,
             transcript: Vec::new(),
+            pending_files: Vec::new(),
+            notice: None,
+            plan: None,
+            device_memory_gb: None,
+            last_context: None,
             ui_prompt: None,
             gallery: None,
+            model: None,
+            loaded: None,
+            loaded_for: None,
+            catalog: None,
+            catalog_requested: false,
+            picker: PickerState::default(),
         }
     }
 }
@@ -194,17 +297,37 @@ impl ChatApp {
                     self.status = text;
                     self.load_progress = fraction;
                 }
-                LlmEvent::Ready => {
+                LlmEvent::Ready(loaded) => {
                     self.ready = true;
-                    self.status = "Ready".into();
+                    (self.plan, self.device_memory_gb) = request::parse_plan(&loaded);
+                    self.last_context = None;
+                    self.loaded = parse_loaded(&loaded).or_else(|| self.model.clone());
+                    self.status = match &self.loaded {
+                        Some(l) => format!(
+                            "Running {} on {}",
+                            self.label_for(&l.id),
+                            model_picker::engine_label(&l.engine)
+                        ),
+                        None => "Ready".into(),
+                    };
                 }
+                LlmEvent::Catalog(json) => match Catalog::from_json(&json) {
+                    Ok(catalog) => {
+                        self.model = model_picker::default_selection(&catalog, self.model.as_ref());
+                        self.catalog = Some(catalog);
+                    }
+                    Err(e) => log::warn!("model catalogue did not parse: {e}"),
+                },
                 LlmEvent::Token(token) => {
                     if let Some(turn) = self.transcript.last_mut() {
                         turn.reply.raw.push_str(&token);
                     }
                 }
-                LlmEvent::Finished => {
+                LlmEvent::Finished(context) => {
                     self.generating = false;
+                    if let Some(c) = request::parse_last_context(&context) {
+                        self.last_context = Some(c);
+                    }
                     if let Some(turn) = self.transcript.last_mut() {
                         if !turn.reply.done {
                             turn.reply.finish();
@@ -228,27 +351,19 @@ impl ChatApp {
 
     fn ui_inner(&mut self, ui: &mut egui::Ui) {
         self.pump_events();
+        self.settle_interrupted();
+        self.take_dropped_files(ui.ctx());
+        file_drop_overlay(ui.ctx());
 
         egui::CentralPanel::default().show(ui, |ui| {
+            self.request_catalog(ui.ctx().clone());
             ui.heading(format!(
-                "🤖 Local in-browser LLM ({MODEL_LABEL}, runs on your device)"
+                "🤖 Local in-browser LLM ({}, runs on your device)",
+                self.heading_model()
             ));
             ui.separator();
 
-            if self.ready {
-                ui.label("Status: Ready (Running in Web Worker)");
-            } else {
-                ui.horizontal(|ui| {
-                    if ui.button("Initialize Model").clicked() {
-                        self.initialize_model(ui.ctx().clone());
-                    }
-                });
-                ui.add_space(8.0);
-                ui.label(&self.status);
-                if self.load_progress > 0.0 {
-                    ui.add(egui::ProgressBar::new(self.load_progress).show_percentage());
-                }
-            }
+            self.model_row(ui);
 
             self.toolbar(ui);
 
@@ -298,6 +413,160 @@ impl ChatApp {
     }
 
     /// Toggles, New chat and Stop.
+    /// Picker button, Load/Switch button, status and progress.
+    fn model_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            match self.picker_button_text() {
+                Some(text) => {
+                    if ui
+                        .add_enabled(!self.generating, egui::Button::new(format!("🧠 {text}")))
+                        .on_hover_text("Choose which model to run")
+                        .clicked()
+                    {
+                        self.picker.open = true;
+                    }
+                }
+                None => {
+                    ui.add_enabled(false, egui::Button::new("Loading model list…"));
+                }
+            }
+            if let Some(text) = self.load_button_text() {
+                if ui
+                    .add_enabled(!self.generating, egui::Button::new(text))
+                    .clicked()
+                {
+                    self.initialize_model(ui.ctx().clone());
+                }
+            }
+        });
+        ui.label(&self.status);
+        if let Some(note) = self.fallback_note() {
+            ui.weak(note);
+        }
+        if !self.ready && self.load_progress > 0.0 {
+            ui.add(egui::ProgressBar::new(self.load_progress).show_percentage());
+        }
+
+        if let Some(catalog) = &self.catalog {
+            if model_picker::picker_window(
+                ui.ctx(),
+                catalog,
+                &mut self.picker,
+                &mut self.model,
+                self.ui_mode,
+            ) {
+                // A new choice takes effect on the next Load.
+                self.load_progress = 0.0;
+            }
+        }
+    }
+
+    /// The catalogue label for an id, or the id itself.
+    fn label_for(&self, id: &str) -> String {
+        self.catalog
+            .as_ref()
+            .and_then(|c| c.find(id))
+            .map(|m| m.label.clone())
+            .unwrap_or_else(|| {
+                id.rsplit('/')
+                    .next()
+                    .unwrap_or(id)
+                    .trim_end_matches("-MLC")
+                    .to_owned()
+            })
+    }
+
+    fn heading_model(&self) -> String {
+        match (&self.loaded, &self.model) {
+            (Some(l), _) => self.label_for(&l.id),
+            (None, Some(m)) => self.label_for(&m.id),
+            (None, None) => MODEL_LABEL.to_owned(),
+        }
+    }
+
+    /// `None` until the catalogue has arrived.
+    fn picker_button_text(&self) -> Option<String> {
+        let catalog = self.catalog.as_ref()?;
+        Some(
+            self.model
+                .as_ref()
+                .and_then(|s| catalog.find(&s.id))
+                .map(model_picker::button_text)
+                .unwrap_or_else(|| "Choose a model".to_owned()),
+        )
+    }
+
+    /// "Load model" before anything is loaded, "Switch to …" when the selection
+    /// differs from what runs, nothing when the selection is already running.
+    fn load_button_text(&self) -> Option<String> {
+        match (&self.loaded, &self.model) {
+            (None, _) => Some("Load model".to_owned()),
+            (Some(l), Some(m)) if l.id != m.id && !self.fell_back_from(m) => {
+                Some(format!("Switch to {}", self.label_for(&m.id)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The worker ran a CPU model in place of this WebLLM selection.
+    fn fell_back_from(&self, selected: &Selection) -> bool {
+        self.loaded.as_ref().is_some_and(|l| {
+            l.id != selected.id && l.engine == "transformers" && selected.engine == "webllm"
+        }) && self.ready
+            && self.loaded_for.as_ref() == Some(selected)
+    }
+
+    fn fallback_note(&self) -> Option<String> {
+        let m = self.model.as_ref()?;
+        if self.fell_back_from(m) {
+            Some(format!(
+                "{} can't run on this GPU, so the CPU engine is running {} instead.",
+                self.label_for(&m.id),
+                self.label_for(&self.loaded.as_ref()?.id)
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// The config for the current selection (the default model before the
+    /// catalogue arrives).
+    fn model_config(&self) -> crate::apps::llm::ModelConfig {
+        match &self.model {
+            Some(m) => crate::apps::llm::ModelConfig::for_model(&m.id, &m.engine),
+            None => crate::apps::llm::ModelConfig::default(),
+        }
+    }
+
+    /// Fetch the picker's catalogue once.
+    #[cfg(target_arch = "wasm32")]
+    fn request_catalog(&mut self, ctx: egui::Context) {
+        use wasm_bindgen_futures::JsFuture;
+        if self.catalog_requested {
+            return;
+        }
+        self.catalog_requested = true;
+        let events = self.ensure_events();
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(p) = crate::apps::browser_llm::list_models() {
+                match JsFuture::from(p).await {
+                    Ok(v) => {
+                        if let Some(json) = v.as_string() {
+                            events.borrow_mut().push_back(LlmEvent::Catalog(json));
+                        }
+                    }
+                    Err(e) => log::warn!("listModels failed: {e:?}"),
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn request_catalog(&mut self, _ctx: egui::Context) {
+        self.catalog_requested = true;
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!self.generating, |ui| {
@@ -325,7 +594,10 @@ impl ChatApp {
                     }
                 });
                 if ui.button("New chat").clicked() {
+                    // Clearing the field also clears what is persisted at the next save.
                     self.transcript.clear();
+                    self.pending_files.clear();
+                    self.last_context = None;
                 }
             });
 
@@ -392,6 +664,34 @@ impl ChatApp {
             });
         }
 
+        if !self.pending_files.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                let mut remove = None;
+                for (i, f) in self.pending_files.iter().enumerate() {
+                    ui.label(format!("📎 {} · {}", f.name, request::human_size(f.size)));
+                    if ui
+                        .small_button("✕")
+                        .on_hover_text("Don't attach this file")
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                }
+                if let Some(i) = remove {
+                    self.pending_files.remove(i);
+                }
+            });
+        }
+
+        let now = ui.input(|i| i.time);
+        if let Some((text, until)) = &self.notice {
+            if now < *until {
+                ui.weak(text.as_str());
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+            }
+        }
+
         let id = egui::Id::new("chat_composer");
         // Enter sends; Shift+Enter is left to the text box as a newline.
         let enter = ui.memory(|m| m.has_focus(id))
@@ -406,12 +706,77 @@ impl ChatApp {
                     .desired_width(ui.available_width() - send_width)
                     .hint_text("Reply, or change the widgets above and press Send"),
             );
-            let can = self.can_send() && (!self.prompt.trim().is_empty() || !pending.is_empty());
+            let can = self.can_send()
+                && (!self.prompt.trim().is_empty()
+                    || !pending.is_empty()
+                    || !self.pending_files.is_empty());
             let clicked = ui.add_enabled(can, egui::Button::new("Send")).clicked();
             if (clicked || (enter && can)) && self.send(ui.ctx(), &self.prompt.clone()) {
                 self.prompt.clear();
             }
         });
+
+        if let Some(line) = request::context_line(
+            self.plan.as_ref(),
+            self.device_memory_gb,
+            self.last_context.as_ref(),
+        ) {
+            ui.weak(line);
+        }
+    }
+
+    /// A turn restored from storage, or one whose generation was lost, cannot
+    /// still be generating: mark it interrupted so sending re-enables.
+    fn settle_interrupted(&mut self) {
+        if self.generating {
+            return;
+        }
+        for turn in &mut self.transcript {
+            if !turn.reply.done {
+                turn.reply.done = true;
+                turn.reply.error = Some(INTERRUPTED.to_owned());
+            }
+        }
+    }
+
+    /// Files dropped on the window this frame become attachment chips.
+    fn take_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        let now = ctx.input(|i| i.time);
+        for file in dropped {
+            let name = if file.name.is_empty() {
+                file.path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".to_owned())
+            } else {
+                file.name.clone()
+            };
+            let bytes: Option<Vec<u8>> = match (&file.bytes, &file.path) {
+                (Some(b), _) => Some(b.to_vec()),
+                #[cfg(not(target_arch = "wasm32"))]
+                (None, Some(path)) => std::fs::read(path).ok(),
+                _ => None,
+            };
+            self.accept_file(&name, bytes.as_deref(), now);
+        }
+    }
+
+    /// Add a dropped file as an attachment, or explain why not.
+    fn accept_file(&mut self, name: &str, bytes: Option<&[u8]>, now: f64) {
+        match bytes.map(|b| request::text_attachment(name, b)) {
+            Some(Ok(a)) => self.pending_files.push(a),
+            Some(Err("not a text file")) | None => {
+                self.notice = Some((
+                    format!("Only text files can be attached — this model reads text ({name})."),
+                    now + NOTICE_SECS,
+                ));
+            }
+            Some(Err(why)) => {
+                self.notice = Some((format!("{name}: {why}."), now + NOTICE_SECS));
+            }
+        }
     }
 
     fn can_send(&self) -> bool {
@@ -435,48 +800,73 @@ impl ChatApp {
         }
     }
 
-    /// Completed exchanges, in the form they go back into the model's history.
-    fn exchanges(&self) -> Vec<(String, String)> {
-        self.transcript
+    /// Completed exchanges, as the messages that go back into the model's
+    /// history, with their pin flags (the worker never trims pinned ones).
+    fn history_messages(&self) -> Vec<Msg> {
+        let mut out = Vec::new();
+        for t in self
+            .transcript
             .iter()
             .filter(|t| t.reply.done && t.reply.error.is_none())
-            .map(|t| (t.sent.clone(), t.reply.history_content()))
-            .collect()
+        {
+            out.push(Msg::new("user", t.user_content()).pinned(t.user_pinned));
+            out.push(Msg::new("assistant", t.reply.history_content()).pinned(t.reply.pinned));
+        }
+        out
     }
 
     /// Start a new turn. Returns false when there is nothing to send.
     fn send(&mut self, ctx: &egui::Context, typed: &str) -> bool {
         let changes = self.pending_changes();
-        let content = request::user_turn(typed, &changes);
-        if content.is_empty() {
-            return false;
+        let mut sent = request::user_turn(typed, &changes);
+        if sent.is_empty() {
+            if self.pending_files.is_empty() {
+                return false;
+            }
+            sent = request::ATTACHMENT_ONLY.to_owned();
         }
-        let mut messages = request::conversation(&self.exchanges(), &content);
+        let attachments = std::mem::take(&mut self.pending_files);
+        // A message that carries files stays in context by default.
+        let user_pinned = !attachments.is_empty();
+        let content = request::user_content(&attachments, &sent);
+
+        let mut messages = request::conversation(
+            &self.history_messages(),
+            Msg::new("user", content).pinned(user_pinned),
+        );
         if !self.ui_mode {
             // In UI mode the harness adds its own system prompt.
-            messages.insert(
-                0,
-                request::Msg {
-                    role: "system",
-                    content: "You are a helpful assistant.".into(),
-                },
-            );
+            messages.insert(0, Msg::new("system", "You are a helpful assistant."));
         }
         self.commit_baselines();
-        let shown = if typed.trim().is_empty() {
+        let shown = if !typed.trim().is_empty() {
+            typed.trim().to_owned()
+        } else if !changes.is_empty() {
             request::CHOICES_ONLY.to_owned()
         } else {
-            typed.trim().to_owned()
+            request::ATTACHMENT_ONLY.to_owned()
         };
         let ui_mode = self.ui_mode;
         self.transcript.push(Turn {
             typed: shown,
             changes,
-            sent: content,
+            sent,
+            attachments,
+            user_pinned,
             reply: Reply::pending(ui_mode),
         });
         self.start_generation(ctx.clone(), request::messages_json(&messages), ui_mode);
         true
+    }
+
+    /// Bookkeeping shared by both targets before a (re)load.
+    fn begin_load(&mut self) -> String {
+        self.ready = false;
+        self.loaded = None;
+        self.loaded_for = self.model.clone();
+        self.load_progress = 0.0;
+        self.status = format!("Loading {}…", self.heading_model());
+        self.model_config().to_json()
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -484,8 +874,8 @@ impl ChatApp {
         use wasm_bindgen::{JsCast, closure::Closure};
         use wasm_bindgen_futures::JsFuture;
 
+        let config = self.begin_load();
         let events = self.ensure_events();
-        self.status = "Initializing...".into();
 
         wasm_bindgen_futures::spawn_local(async move {
             let callback_events = events.clone();
@@ -499,15 +889,14 @@ impl ChatApp {
                 callback_ctx.request_repaint();
             });
 
-            let promise = crate::apps::browser_llm::init_model(
-                &crate::apps::llm::ModelConfig::default().to_json(),
-                progress.as_ref().unchecked_ref(),
-            );
+            let promise =
+                crate::apps::browser_llm::init_model(&config, progress.as_ref().unchecked_ref());
 
             match promise {
                 Ok(p) => match JsFuture::from(p).await {
                     Ok(_) => {
-                        events.borrow_mut().push_back(LlmEvent::Ready);
+                        let loaded = crate::apps::browser_llm::loaded_model();
+                        events.borrow_mut().push_back(LlmEvent::Ready(loaded));
                     }
                     Err(error) => {
                         events
@@ -528,6 +917,7 @@ impl ChatApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn initialize_model(&mut self, _ctx: egui::Context) {
+        let _ = self.begin_load();
         self.status = "WebLLM only runs on WebAssembly/WebGPU".into();
     }
 
@@ -566,7 +956,8 @@ impl ChatApp {
             match promise {
                 Ok(p) => match JsFuture::from(p).await {
                     Ok(_) => {
-                        events.borrow_mut().push_back(LlmEvent::Finished);
+                        let context = crate::apps::browser_llm::last_context_info();
+                        events.borrow_mut().push_back(LlmEvent::Finished(context));
                     }
                     Err(error) => {
                         events
@@ -596,18 +987,77 @@ impl ChatApp {
     }
 }
 
-/// The user's message, right-aligned in a tinted bubble.
-fn user_bubble(ui: &mut egui::Ui, turn: &Turn) {
+/// A small 📌 toggle. Returns true when it was clicked.
+fn pin_toggle(ui: &mut egui::Ui, pinned: &mut bool) -> bool {
+    let text = egui::RichText::new("📌").small();
+    let response = ui
+        .add(egui::Button::selectable(*pinned, text))
+        .on_hover_text(PIN_HOVER);
+    if response.clicked() {
+        *pinned = !*pinned;
+        true
+    } else {
+        false
+    }
+}
+
+/// A pinned item's subtle accent border.
+fn pin_stroke(ui: &egui::Ui, pinned: bool) -> egui::Stroke {
+    if pinned {
+        egui::Stroke::new(1.0, ui.visuals().selection.stroke.color)
+    } else {
+        egui::Stroke::NONE
+    }
+}
+
+/// An attached file inside a bubble: name and size, with a short preview.
+fn attachment_card(ui: &mut egui::Ui, index: usize, file: &Attachment) {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .corner_radius(4)
+        .inner_margin(4)
+        .show(ui, |ui| {
+            ui.label(format!(
+                "📎 {} · {}",
+                file.name,
+                request::human_size(file.size)
+            ));
+            if file.content_dropped {
+                ui.weak("content not kept after reload");
+            } else {
+                egui::CollapsingHeader::new(egui::RichText::new("preview").weak().small())
+                    .id_salt(("attachment_preview", index))
+                    .show(ui, |ui| {
+                        let preview: Vec<&str> = file.content.lines().take(20).collect();
+                        let mut text = preview.join("\n");
+                        if file.content.lines().count() > 20 {
+                            text.push_str("\n…");
+                        }
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(text).monospace().small()).wrap(),
+                        );
+                    });
+            }
+        });
+}
+
+/// The user's message, right-aligned in a tinted bubble, with its pin toggle.
+fn user_bubble(ui: &mut egui::Ui, turn: &mut Turn) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
         let max = (ui.available_width() * 0.75).max(160.0);
+        let stroke = pin_stroke(ui, turn.user_pinned);
         egui::Frame::new()
             .fill(ui.visuals().selection.bg_fill.gamma_multiply(0.25))
+            .stroke(stroke)
             .corner_radius(8)
             .inner_margin(8)
             .show(ui, |ui| {
                 ui.set_max_width(max);
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.add(egui::Label::new(turn.typed.as_str()).wrap());
+                    for (i, file) in turn.attachments.iter().enumerate() {
+                        attachment_card(ui, i, file);
+                    }
                     if !turn.changes.is_empty() {
                         let n = turn.changes.len();
                         egui::CollapsingHeader::new(
@@ -627,7 +1077,28 @@ fn user_bubble(ui: &mut egui::Ui, turn: &Turn) {
                     }
                 });
             });
+        ui.push_id("user_pin", |ui| pin_toggle(ui, &mut turn.user_pinned));
     });
+}
+
+/// While files are dragged over the window, say what dropping them does.
+fn file_drop_overlay(ctx: &egui::Context) {
+    if ctx.input(|i| i.raw.hovered_files.is_empty()) {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("chat_file_drop"),
+    ));
+    let rect = ctx.content_rect();
+    painter.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(160));
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "Drop text files to attach",
+        egui::FontId::proportional(22.0),
+        egui::Color32::WHITE,
+    );
 }
 
 /// The assistant's reply: streamed prose while it generates, live widgets after.
@@ -656,8 +1127,25 @@ fn assistant_reply(ui: &mut egui::Ui, reply: &mut Reply) -> Option<String> {
 
     if let Some(error) = &reply.error {
         ui.colored_label(ui.visuals().error_fg_color, error);
+        return None;
     }
 
+    let stroke = pin_stroke(ui, reply.pinned);
+    egui::Frame::new()
+        .stroke(stroke)
+        .corner_radius(8)
+        .inner_margin(if reply.pinned { 6 } else { 0 })
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                ui.push_id("reply_pin", |ui| pin_toggle(ui, &mut reply.pinned));
+            });
+            finished_reply(ui, reply)
+        })
+        .inner
+}
+
+/// A finished reply's body: live widgets (UI mode) or a text bubble.
+fn finished_reply(ui: &mut egui::Ui, reply: &mut Reply) -> Option<String> {
     let mut pressed = None;
     if reply.ui {
         if reply.nodes.is_empty() && reply.error.is_none() {
@@ -711,9 +1199,9 @@ mod tests {
         reply.finish();
         Turn {
             typed: typed.to_owned(),
-            changes: Vec::new(),
             sent: typed.to_owned(),
             reply,
+            ..Default::default()
         }
     }
 
@@ -837,18 +1325,272 @@ mod tests {
     #[test]
     fn history_carries_sent_turns_and_minified_ui_replies() {
         let app = two_turn_app();
-        let ex = app.exchanges();
-        assert_eq!(ex.len(), 2);
-        assert_eq!(ex[0].0, "plan a trip");
-        assert!(ex[0].1.starts_with(r#"[{"type":"text","md":"Your trip"}"#));
-        assert!(!ex[0].1.contains('\n'), "minified");
+        let h = app.history_messages();
+        assert_eq!(h.len(), 4);
+        assert_eq!(h[0].content, "plan a trip");
+        assert!(
+            h[1].content
+                .starts_with(r#"[{"type":"text","md":"Your trip"}"#)
+        );
+        assert!(!h[1].content.contains('\n'), "minified");
+        assert!(h.iter().all(|m| !m.pinned));
     }
 
     #[test]
     fn a_failed_turn_is_left_out_of_the_history() {
         let mut app = two_turn_app();
         app.transcript[1].reply.error = Some("boom".into());
-        assert_eq!(app.exchanges().len(), 1);
+        assert_eq!(app.history_messages().len(), 2);
+    }
+
+    // ------------------------------------------------ persistence, pins, files
+
+    /// Every gallery node, with non-default state for the stateful ones.
+    fn gallery_turn() -> Turn {
+        let gallery = ui_nodes::gallery::Gallery::load();
+        let mut nodes: Vec<NodeInstance> =
+            gallery.pages.into_iter().flat_map(|p| p.nodes).collect();
+        fn poke(n: &mut NodeInstance) {
+            n.state = match &n.state {
+                NodeState::Bool(b) => NodeState::Bool(!b),
+                NodeState::Num(v) => NodeState::Num(v + 1.0),
+                NodeState::Date(_) => NodeState::Date(jiff::civil::date(2027, 1, 31)),
+                NodeState::Rating(_) => NodeState::Rating(5),
+                NodeState::Graph(_) => NodeState::Graph(ui_nodes::graphs::GraphViewState {
+                    selected: Some("web".into()),
+                    ..Default::default()
+                }),
+                NodeState::Cfg(_) => NodeState::Cfg(ui_nodes::graphs::CfgViewState {
+                    selected: Some("entry".into()),
+                }),
+                other => other.clone(),
+            };
+            for c in &mut n.children {
+                poke(c);
+            }
+        }
+        let baseline = nodes.clone();
+        nodes.iter_mut().for_each(poke);
+        Turn {
+            typed: "show me everything".into(),
+            sent: "show me everything".into(),
+            user_pinned: true,
+            attachments: vec![Attachment {
+                name: "notes.md".into(),
+                size: 5,
+                content: "hello".into(),
+                content_dropped: false,
+            }],
+            reply: Reply {
+                ui: true,
+                raw: "[]".into(),
+                nodes,
+                baseline,
+                done: true,
+                pinned: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_transcript_with_every_node_type_survives_a_round_trip() {
+        let mut app = ChatApp::default();
+        app.transcript.push(gallery_turn());
+        let json = serde_json::to_string(&app).unwrap();
+        let back: ChatApp = serde_json::from_str(&json).unwrap();
+        let (a, b) = (&app.transcript[0], &back.transcript[0]);
+        assert_eq!(b.reply.nodes, a.reply.nodes, "live widget values come back");
+        assert_eq!(b.reply.baseline, a.reply.baseline, "so do the baselines");
+        assert!(b.user_pinned && b.reply.pinned);
+        assert_eq!(b.attachments, a.attachments);
+        assert!(
+            back.pending_changes().len() >= 5,
+            "the user's unsent edits are still pending after the reload"
+        );
+        let mut types = std::collections::BTreeSet::new();
+        fn walk(n: &NodeInstance, out: &mut std::collections::BTreeSet<String>) {
+            out.insert(format!("{:?}", std::mem::discriminant(&n.state)));
+            n.children.iter().for_each(|c| walk(c, out));
+        }
+        b.reply.nodes.iter().for_each(|n| walk(n, &mut types));
+        assert!(
+            types.len() >= 10,
+            "many state kinds exercised: {}",
+            types.len()
+        );
+    }
+
+    #[test]
+    fn persistence_keeps_the_last_sixty_turns_and_drops_big_file_content() {
+        let mut app = ChatApp::default();
+        for i in 0..70 {
+            app.transcript
+                .push(ui_turn(&format!("t{i}"), r#"[{"type":"text","md":"x"}]"#));
+        }
+        app.transcript[69].attachments = vec![
+            request::text_attachment("big.txt", &vec![b'a'; 100 * 1024]).unwrap(),
+            request::text_attachment("small.txt", b"tiny").unwrap(),
+        ];
+        let back: ChatApp = serde_json::from_str(&serde_json::to_string(&app).unwrap()).unwrap();
+        assert_eq!(back.transcript.len(), PERSIST_TURNS);
+        assert_eq!(back.transcript[0].typed, "t10");
+        let files = &back.transcript.last().unwrap().attachments;
+        assert!(files[0].content_dropped && files[0].content.is_empty());
+        assert_eq!(files[0].size, 100 * 1024);
+        assert_eq!(files[1].content, "tiny");
+        assert_eq!(app.transcript.len(), 70, "the live transcript is untouched");
+        // A restored dropped file tells the model it is gone, not an empty file.
+        assert!(
+            back.transcript
+                .last()
+                .unwrap()
+                .user_content()
+                .contains("content not kept after reload")
+        );
+    }
+
+    #[test]
+    fn old_saved_state_loads_and_an_unfinished_turn_becomes_interrupted() {
+        let old: ChatApp = serde_json::from_str(r#"{"prompt":"hi","profile":"core"}"#).unwrap();
+        assert!(old.transcript.is_empty());
+        let saved = r#"{"transcript":[{"typed":"plan","sent":"plan","reply":{"ui":true,"raw":"[{\"type\":\"te","done":false}}]}"#;
+        let mut app: ChatApp = serde_json::from_str(saved).unwrap();
+        assert!(!app.transcript[0].reply.done);
+        app.settle_interrupted();
+        assert!(app.transcript[0].reply.done);
+        assert_eq!(app.transcript[0].reply.error.as_deref(), Some(INTERRUPTED));
+        assert!(
+            app.history_messages().is_empty(),
+            "an interrupted turn is not history"
+        );
+    }
+
+    #[test]
+    fn pins_reach_the_messages_and_files_pin_their_turn() {
+        let ctx = egui::Context::default();
+        let mut app = two_turn_app();
+        app.ready = true;
+        app.transcript[0].reply.pinned = true;
+        app.accept_file("notes.md", Some(b"# Notes\nbuy milk"), 0.0);
+        assert_eq!(app.pending_files.len(), 1);
+        assert!(app.send(&ctx, "what's in my notes?"));
+        let last = app.transcript.last().unwrap();
+        assert!(
+            last.user_pinned,
+            "a message with a file is pinned by default"
+        );
+        assert!(app.pending_files.is_empty());
+        assert_eq!(last.typed, "what's in my notes?");
+        assert_eq!(
+            last.sent, "what's in my notes?",
+            "the file is not duplicated in `sent`"
+        );
+        assert_eq!(
+            last.user_content(),
+            "File \"notes.md\":\n```\n# Notes\nbuy milk\n```\n\nwhat's in my notes?"
+        );
+        // The next request carries both pins.
+        let h = app.history_messages();
+        assert!(h[1].pinned, "turn 1's pinned reply");
+        assert!(!h[2].pinned);
+    }
+
+    #[test]
+    fn a_file_alone_can_be_sent_and_binary_files_are_refused() {
+        let ctx = egui::Context::default();
+        let mut app = two_turn_app();
+        app.ready = true;
+        app.accept_file("photo.png", Some(&[0x89, 0x50, 0xff, 0xfe, 0x00]), 1.0);
+        assert!(app.pending_files.is_empty());
+        let (notice, until) = app.notice.clone().unwrap();
+        assert!(notice.starts_with("Only text files can be attached"));
+        assert!(until > 1.0);
+        app.accept_file(
+            "huge.txt",
+            Some(&vec![b'a'; request::ATTACHMENT_MAX_BYTES + 1]),
+            1.0,
+        );
+        assert!(app.notice.as_ref().unwrap().0.contains("too large"));
+        app.accept_file("data.csv", Some(b"a,b\n1,2"), 1.0);
+        assert!(app.send(&ctx, ""), "a file is enough to send");
+        assert_eq!(
+            app.transcript.last().unwrap().typed,
+            request::ATTACHMENT_ONLY
+        );
+    }
+
+    #[test]
+    fn the_context_readout_follows_the_loaded_plan_and_the_last_request() {
+        let mut app = with_catalog(CAPABLE);
+        let _ = app.begin_load();
+        app.ensure_events().borrow_mut().push_back(LlmEvent::Ready(
+            r#"{"engine":"webllm","model":"SmolLM2-360M-Instruct-q4f16_1-MLC","plan":{"loadCtx":4096,"budget":3632,"why":"model context 4096"},"deviceMemoryGB":8}"#.into(),
+        ));
+        app.pump_events();
+        assert_eq!(
+            request::context_line(
+                app.plan.as_ref(),
+                app.device_memory_gb,
+                app.last_context.as_ref()
+            )
+            .unwrap(),
+            "Context budget 3.6k tokens · model window 4096 (8 GB device)"
+        );
+        app.ensure_events()
+            .borrow_mut()
+            .push_back(LlmEvent::Finished(
+                r#"{"used":1900,"budget":3632,"dropped":2,"shortened":false}"#.into(),
+            ));
+        app.pump_events();
+        assert!(
+            request::context_line(
+                app.plan.as_ref(),
+                app.device_memory_gb,
+                app.last_context.as_ref()
+            )
+            .unwrap()
+            .ends_with("2 older messages left out — pin to keep")
+        );
+    }
+
+    #[test]
+    fn pinning_a_reply_and_removing_a_file_chip_in_the_ui() {
+        let mut app = two_turn_app();
+        app.ready = true;
+        app.accept_file("notes.md", Some(b"hello"), 0.0);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(900.0, 900.0))
+            .build_ui_state(|ui, app: &mut ChatApp| app.ui_inner(ui), app);
+        h.run();
+        // Pins, in order: turn 1 user, turn 1 reply, turn 2 user, turn 2 reply.
+        let pins: Vec<_> = h.query_all_by_label("📌").collect();
+        assert_eq!(pins.len(), 4);
+        pins[1].click();
+        h.run();
+        assert!(
+            h.state().transcript[0].reply.pinned,
+            "turn 1's reply is pinned"
+        );
+        assert!(!h.state().transcript[0].user_pinned);
+        assert!(
+            h.query_all_by_label_contains("📎 notes.md")
+                .next()
+                .is_some(),
+            "the attachment chip renders"
+        );
+        h.get_by_label("✕").click();
+        h.run();
+        assert!(
+            h.state().pending_files.is_empty(),
+            "the chip removes the file"
+        );
+        assert!(
+            h.query_all_by_label_contains("📎 notes.md")
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
@@ -879,5 +1621,126 @@ mod tests {
         );
         assert!(app.pending_changes().is_empty());
         assert_eq!(app.transcript.len(), 3);
+    }
+
+    const CAPABLE: &str = include_str!("../../../../../pocagi/test/fixtures/catalog_capable.json");
+    const LIMITED: &str = include_str!("../../../../../pocagi/test/fixtures/catalog_limited.json");
+
+    fn with_catalog(json: &str) -> ChatApp {
+        let mut app = ChatApp::default();
+        app.ensure_events()
+            .borrow_mut()
+            .push_back(LlmEvent::Catalog(json.to_owned()));
+        app.pump_events();
+        app
+    }
+
+    #[test]
+    fn the_catalogue_sets_the_recommended_model_and_the_buttons() {
+        let app = with_catalog(CAPABLE);
+        assert_eq!(
+            app.model.as_ref().unwrap().id,
+            "SmolLM2-360M-Instruct-q4f16_1-MLC"
+        );
+        assert_eq!(
+            app.picker_button_text().unwrap(),
+            "SmolLM2-360M-Instruct-q4f16_1 · 376 MB"
+        );
+        assert_eq!(app.load_button_text().unwrap(), "Load model");
+        assert_eq!(app.heading_model(), "SmolLM2-360M-Instruct-q4f16_1");
+        let v: serde_json::Value = serde_json::from_str(&app.model_config().to_json()).unwrap();
+        assert_eq!(v["modelId"], "SmolLM2-360M-Instruct-q4f16_1-MLC");
+        assert_eq!(v["engine"], "webllm");
+    }
+
+    #[test]
+    fn before_the_catalogue_there_is_no_picker_and_load_uses_the_default() {
+        let app = ChatApp::default();
+        assert_eq!(app.picker_button_text(), None);
+        assert_eq!(app.load_button_text().unwrap(), "Load model");
+        let v: serde_json::Value = serde_json::from_str(&app.model_config().to_json()).unwrap();
+        assert_eq!(v["modelId"], "HuggingFaceTB/SmolLM2-360M-Instruct");
+        assert!(v.get("engine").is_none());
+    }
+
+    #[test]
+    fn a_limited_gpu_recommends_the_cpu_model() {
+        let app = with_catalog(LIMITED);
+        let m = app.model.as_ref().unwrap();
+        assert_eq!(m.id, "HuggingFaceTB/SmolLM2-360M-Instruct");
+        assert_eq!(m.engine, "transformers");
+    }
+
+    #[test]
+    fn a_persisted_choice_survives_a_reload_when_still_runnable() {
+        let saved = r#"{"model":{"id":"Llama-3.2-1B-Instruct-q4f16_1-MLC","engine":"webllm"}}"#;
+        let mut app: ChatApp = serde_json::from_str(saved).unwrap();
+        app.ensure_events()
+            .borrow_mut()
+            .push_back(LlmEvent::Catalog(CAPABLE.to_owned()));
+        app.pump_events();
+        assert_eq!(
+            app.model.as_ref().unwrap().id,
+            "Llama-3.2-1B-Instruct-q4f16_1-MLC"
+        );
+    }
+
+    #[test]
+    fn ready_reports_the_running_model_and_engine_and_switching_is_offered() {
+        let mut app = with_catalog(CAPABLE);
+        let _ = app.begin_load();
+        app.ensure_events().borrow_mut().push_back(LlmEvent::Ready(
+            r#"{"engine":"webllm","model":"SmolLM2-360M-Instruct-q4f16_1-MLC"}"#.into(),
+        ));
+        app.pump_events();
+        assert!(app.ready);
+        assert_eq!(
+            app.status,
+            "Running SmolLM2-360M-Instruct-q4f16_1 on WebGPU (WebLLM)"
+        );
+        assert_eq!(
+            app.load_button_text(),
+            None,
+            "the selection is already running"
+        );
+        app.model = Some(Selection {
+            id: "Llama-3.2-1B-Instruct-q4f16_1-MLC".into(),
+            engine: "webllm".into(),
+        });
+        assert_eq!(
+            app.load_button_text().unwrap(),
+            "Switch to Llama-3.2-1B-Instruct-q4f16_1"
+        );
+    }
+
+    #[test]
+    fn a_cpu_fallback_is_explained_and_does_not_offer_a_pointless_switch() {
+        let mut app = with_catalog(CAPABLE);
+        let _ = app.begin_load();
+        app.ensure_events().borrow_mut().push_back(LlmEvent::Ready(
+            r#"{"engine":"transformers","model":"HuggingFaceTB/SmolLM2-360M-Instruct"}"#.into(),
+        ));
+        app.pump_events();
+        assert_eq!(
+            app.status,
+            "Running SmolLM2-360M-Instruct (CPU) on CPU (transformers.js)"
+        );
+        let note = app.fallback_note().expect("fallback explained");
+        assert!(note.contains("can't run on this GPU"), "{note}");
+        assert_eq!(app.load_button_text(), None);
+        assert_eq!(app.heading_model(), "SmolLM2-360M-Instruct (CPU)");
+    }
+
+    #[test]
+    fn loaded_model_json_parses() {
+        assert_eq!(
+            parse_loaded(r#"{"engine":"webllm","model":"X-MLC"}"#),
+            Some(Selection {
+                id: "X-MLC".into(),
+                engine: "webllm".into()
+            })
+        );
+        assert_eq!(parse_loaded(""), None);
+        assert_eq!(parse_loaded("{}"), None);
     }
 }

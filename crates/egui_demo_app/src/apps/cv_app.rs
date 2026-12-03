@@ -377,7 +377,10 @@ mod tests {
         let cv: Cv = serde_json::from_str(CV_JSON).expect("cv.json must parse");
         // Every glyph the widget shows must exist in egui's bundled fonts.
         let shown = format!("{:?}", Cv::bundled());
-        assert!(!shown.contains('→'), "arrows are swapped for '->' before display");
+        assert!(
+            !shown.contains('→'),
+            "arrows are swapped for '->' before display"
+        );
         assert!(shown.contains("STEP->GLB"));
         assert_eq!(cv.name, "Aditya Verma");
         assert_eq!(cv.experience.len(), 5);

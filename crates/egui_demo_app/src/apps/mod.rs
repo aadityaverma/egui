@@ -32,6 +32,7 @@ pub use http_app::HttpApp;
 pub mod browser_llm;
 
 mod chat_app;
+pub mod model_picker;
 pub use chat_app::ChatApp;
 
 pub mod cv_app;

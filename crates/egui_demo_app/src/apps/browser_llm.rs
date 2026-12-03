@@ -27,6 +27,17 @@ extern "C" {
     #[wasm_bindgen(js_namespace = webllm, catch, js_name = uiSystemPrompt)]
     fn ui_system_prompt_js(profile: &str) -> Result<String, JsValue>;
 
+    /// The model picker's catalogue: JSON `{device, models}` (see `model_picker`).
+    #[wasm_bindgen(js_namespace = webllm, catch, js_name = listModels)]
+    pub fn list_models() -> Result<js_sys::Promise, JsValue>;
+
+    /// What actually loaded (`{engine, model}` JSON), or "" before a load.
+    #[wasm_bindgen(js_namespace = webllm, catch, js_name = loadedModel)]
+    fn loaded_model_js() -> Result<String, JsValue>;
+
+    #[wasm_bindgen(js_namespace = webllm, catch, js_name = lastContextInfo)]
+    fn last_context_info_js() -> Result<String, JsValue>;
+
     #[wasm_bindgen(js_namespace = webllm, js_name = interruptGeneration)]
     pub fn interrupt_generation();
 
@@ -41,4 +52,15 @@ pub fn ui_system_prompt(profile: &str) -> String {
     ui_system_prompt_js(profile).unwrap_or_else(|_| {
         "(this bridge does not expose uiSystemPrompt; rebuild pocagi's JS)".to_owned()
     })
+}
+
+/// What the worker actually loaded, or "" (also for an older bridge without it).
+pub fn loaded_model() -> String {
+    loaded_model_js().unwrap_or_default()
+}
+
+/// What the last request sent (`{used, budget, dropped, shortened}` JSON), or ""
+/// (also for an older bridge without it).
+pub fn last_context_info() -> String {
+    last_context_info_js().unwrap_or_default()
 }

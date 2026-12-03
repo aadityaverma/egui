@@ -14,8 +14,9 @@ use super::model::{
 use egui::{Color32, RichText, TextStyle, Ui};
 
 /// Live value of one node. Owned by the caller, so scrolling back shows earlier
-/// UI with the values the user left in it.
-#[derive(Clone, Debug, PartialEq)]
+/// UI with the values the user left in it. Serialisable so a conversation
+/// survives a reload (graph/cfg views persist only their selection).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum NodeState {
     Static,
     Bool(bool),
@@ -26,19 +27,19 @@ pub enum NodeState {
     /// An `input`'s text.
     Text(String),
     Rgb([u8; 3]),
-    Date(jiff::civil::Date),
+    Date(#[serde(with = "persist::date")] jiff::civil::Date),
     Rating(u8),
     /// A `sortable`'s current order.
     Order(Vec<String>),
     /// A `tabs` node's selected tab.
     Index(usize),
     /// A `graph`'s selection (the layout state lives in `graphs`).
-    Graph(GraphViewState),
+    Graph(#[serde(with = "persist::graph")] GraphViewState),
     /// A `cfg`'s selected block.
-    Cfg(CfgViewState),
+    Cfg(#[serde(with = "persist::cfg")] CfgViewState),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NodeInstance {
     pub node: Node,
     pub state: NodeState,
@@ -922,6 +923,59 @@ fn selection(subject: String, selected: &Option<String>) -> ValueEntry {
     let mut e = ValueEntry::same(subject, value);
     e.in_summary = selected.is_some();
     e
+}
+
+/// Serde helpers for the [`NodeState`] payloads that are not plain data.
+mod persist {
+    use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
+
+    /// `jiff` is built without its serde feature: store the ISO date string.
+    pub mod date {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(d: &jiff::civil::Date, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_str(&d.to_string())
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<jiff::civil::Date, D::Error> {
+            let text = String::deserialize(d)?;
+            text.parse().map_err(serde::de::Error::custom)
+        }
+    }
+
+    /// A graph view keeps layout state that is rebuilt on draw; only the
+    /// selection is the user's and worth keeping.
+    pub mod graph {
+        use super::*;
+        use crate::apps::ui_nodes::graphs::GraphViewState;
+
+        pub fn serialize<S: Serializer>(v: &GraphViewState, s: S) -> Result<S::Ok, S::Error> {
+            v.selected.serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<GraphViewState, D::Error> {
+            Ok(GraphViewState {
+                selected: Option::<String>::deserialize(d)?,
+                ..Default::default()
+            })
+        }
+    }
+
+    pub mod cfg {
+        use super::*;
+        use crate::apps::ui_nodes::graphs::CfgViewState;
+
+        pub fn serialize<S: Serializer>(v: &CfgViewState, s: S) -> Result<S::Ok, S::Error> {
+            v.selected.serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<CfgViewState, D::Error> {
+            Ok(CfgViewState {
+                selected: Option::<String>::deserialize(d)?,
+                ..Default::default()
+            })
+        }
+    }
 }
 
 #[cfg(test)]

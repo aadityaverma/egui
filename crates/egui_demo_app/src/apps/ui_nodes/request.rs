@@ -2,16 +2,20 @@
 //! the host even though the call itself only exists in the browser.
 
 use super::model::Node;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-/// Only the last few turns go to a 360M model: more costs latency and buys nothing.
-/// Counts prior messages (user + assistant), not the new user turn.
-pub const HISTORY_LIMIT: usize = 6;
+/// Hard safety cap on prior messages sent to the bridge. The worker trims to a
+/// device-aware token budget itself (oldest first, never pinned ones); this only
+/// bounds the JSON for very long conversations. Pinned messages older than the
+/// cap are still sent.
+pub const MESSAGE_CAP: usize = 40;
 
-/// Rough character cap on everything sent besides the system prompt (history plus
-/// the new turn). The model's window is 8k tokens and the largest system prompt
-/// is ~2.4k, so ~6000 characters (~1.7k tokens) leaves room for the reply.
-pub const HISTORY_CHAR_BUDGET: usize = 6000;
+/// Largest text file that can be attached (bytes).
+pub const ATTACHMENT_MAX_BYTES: usize = 256 * 1024;
+
+/// Attachment content above this size is not kept in browser storage across a
+/// reload (localStorage holds ~5 MB for the whole app).
+pub const PERSIST_ATTACHMENT_MAX: usize = 64 * 1024;
 
 /// Separates what the user typed from the UI changes in a user turn. The JS
 /// harness cuts the turn here for intent routing, so the text must match exactly.
@@ -20,10 +24,38 @@ pub const CHANGES_MARKER: &str = "\n\nMy changes to your UI:\n";
 /// Stands in for typed text when the user only changed widgets.
 pub const CHOICES_ONLY: &str = "Here are my choices.";
 
+/// Stands in for typed text when the user only attached files.
+pub const ATTACHMENT_ONLY: &str = "Please read the attached file.";
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Msg {
     pub role: &'static str,
     pub content: String,
+    /// Pinned messages always stay in the model's context (the worker never
+    /// trims them). Only serialised when true.
+    #[serde(skip_serializing_if = "is_false")]
+    pub pinned: bool,
+}
+
+// serde's `skip_serializing_if` passes a reference.
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl Msg {
+    pub fn new(role: &'static str, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            pinned: false,
+        }
+    }
+
+    #[must_use]
+    pub fn pinned(mut self, pinned: bool) -> Self {
+        self.pinned = pinned;
+        self
+    }
 }
 
 /// Options for `webllm.generate(messages, onToken, options)`.
@@ -114,43 +146,187 @@ pub fn assistant_ui_content(nodes: &[Node]) -> String {
     serde_json::to_string(nodes).expect("nodes serialise")
 }
 
-/// Prior `(user, assistant)` exchanges plus the new user turn, trimmed to
-/// [`HISTORY_LIMIT`] messages and [`HISTORY_CHAR_BUDGET`] characters by dropping
-/// the oldest exchange first. The new user turn is always kept.
-pub fn conversation(exchanges: &[(String, String)], user: &str) -> Vec<Msg> {
-    let max_pairs = HISTORY_LIMIT / 2;
-    let mut start = exchanges.len().saturating_sub(max_pairs);
-    let size = |from: usize| -> usize {
-        exchanges[from..]
-            .iter()
-            .map(|(u, a)| u.chars().count() + a.chars().count())
-            .sum::<usize>()
-            + user.chars().count()
-    };
-    while start < exchanges.len() && size(start) > HISTORY_CHAR_BUDGET {
-        start += 1;
-    }
-    let mut out = Vec::with_capacity((exchanges.len() - start) * 2 + 1);
-    for (u, a) in &exchanges[start..] {
-        out.push(Msg {
-            role: "user",
-            content: u.clone(),
-        });
-        out.push(Msg {
-            role: "assistant",
-            content: a.clone(),
-        });
-    }
-    out.push(Msg {
-        role: "user",
-        content: user.to_owned(),
-    });
+/// Prior messages (oldest first) plus the new user turn. Keeps the last
+/// [`MESSAGE_CAP`] prior messages, and every pinned one even if older; the
+/// worker does the real, token-based trimming.
+pub fn conversation(history: &[Msg], user: Msg) -> Vec<Msg> {
+    let start = history.len().saturating_sub(MESSAGE_CAP);
+    let mut out: Vec<Msg> = history[..start]
+        .iter()
+        .filter(|m| m.pinned)
+        .cloned()
+        .collect();
+    out.extend(history[start..].iter().cloned());
+    out.push(user);
     out
 }
 
 /// The message list as the JSON array the bridge expects.
 pub fn messages_json(messages: &[Msg]) -> String {
     serde_json::to_string(messages).expect("messages serialise")
+}
+
+// ---------------------------------------------------------------- attachments
+
+/// A text file the user dropped into the chat.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Attachment {
+    pub name: String,
+    /// Size in bytes of the original file.
+    pub size: usize,
+    pub content: String,
+    /// The content was too large to keep across a reload; only name and size remain.
+    pub content_dropped: bool,
+}
+
+impl Attachment {
+    /// The copy kept in browser storage: large content is dropped.
+    pub fn persisted(&self) -> Self {
+        let mut a = self.clone();
+        if a.content.len() > PERSIST_ATTACHMENT_MAX {
+            a.content.clear();
+            a.content_dropped = true;
+        }
+        a
+    }
+}
+
+/// Accept a dropped file as a text attachment: UTF-8, no NUL bytes, at most
+/// [`ATTACHMENT_MAX_BYTES`]. Anything else is refused with a reason.
+pub fn text_attachment(name: &str, bytes: &[u8]) -> Result<Attachment, &'static str> {
+    if bytes.len() > ATTACHMENT_MAX_BYTES {
+        return Err("too large (text files up to 256 KB)");
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_err| "not a text file")?;
+    if text.contains('\0') {
+        return Err("not a text file");
+    }
+    Ok(Attachment {
+        name: name.to_owned(),
+        size: bytes.len(),
+        content: text.to_owned(),
+        content_dropped: false,
+    })
+}
+
+/// "980 B", "12 KB", "1.5 MB".
+pub fn human_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Attached files go first, then the typed text, then the changes block (which
+/// stays last so the harness can still split on [`CHANGES_MARKER`]).
+pub fn user_content(files: &[Attachment], turn: &str) -> String {
+    let mut out = String::new();
+    for f in files {
+        if f.content_dropped {
+            out.push_str(&format!(
+                "File \"{}\": (content not kept after reload)\n\n",
+                f.name
+            ));
+        } else {
+            out.push_str(&format!(
+                "File \"{}\":\n```\n{}\n```\n\n",
+                f.name, f.content
+            ));
+        }
+    }
+    out.push_str(turn);
+    out
+}
+
+// -------------------------------------------------------------------- context
+
+/// The worker's context plan for the loaded model (`loadedModel().plan`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ContextPlan {
+    pub load_ctx: u32,
+    pub budget: u32,
+    pub why: String,
+}
+
+/// What the last request actually sent (`lastContextInfo()`), token estimates.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct LastContext {
+    pub used: u32,
+    pub budget: u32,
+    pub dropped: u32,
+    pub shortened: bool,
+}
+
+/// `(plan, deviceMemoryGB)` from `loadedModel()` JSON.
+pub fn parse_plan(loaded_json: &str) -> (Option<ContextPlan>, Option<f64>) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(loaded_json) else {
+        return (None, None);
+    };
+    let plan = v
+        .get("plan")
+        .and_then(|p| serde_json::from_value::<ContextPlan>(p.clone()).ok())
+        .filter(|p| p.load_ctx > 0);
+    let mem = v.get("deviceMemoryGB").and_then(serde_json::Value::as_f64);
+    (plan, mem)
+}
+
+/// `lastContextInfo()` JSON, or `None` for "" / before any request.
+pub fn parse_last_context(json: &str) -> Option<LastContext> {
+    serde_json::from_str::<LastContext>(json)
+        .ok()
+        .filter(|c| c.budget > 0)
+}
+
+/// "1.9k" for 1900, "850" below a thousand.
+fn tokens(n: u32) -> String {
+    if n < 1000 {
+        n.to_string()
+    } else {
+        format!("{:.1}k", f64::from(n) / 1000.0)
+    }
+}
+
+/// The weak line under the composer, e.g. "Context ~1.9k / 3.6k tokens · model
+/// window 4096 (8 GB device) · 2 older messages left out — pin to keep".
+/// `None` until a model has loaded with a plan.
+pub fn context_line(
+    plan: Option<&ContextPlan>,
+    device_memory_gb: Option<f64>,
+    last: Option<&LastContext>,
+) -> Option<String> {
+    let plan = plan?;
+    let device = match device_memory_gb {
+        Some(gb) => format!(" ({} GB device)", gb.round() as i64),
+        None => String::new(),
+    };
+    let window = format!("model window {}{device}", plan.load_ctx);
+    let mut line = match last {
+        Some(c) => format!(
+            "Context ~{} / {} tokens · {window}",
+            tokens(c.used),
+            tokens(c.budget)
+        ),
+        None => format!("Context budget {} tokens · {window}", tokens(plan.budget)),
+    };
+    if let Some(c) = last {
+        if c.dropped > 0 {
+            line.push_str(&format!(
+                " · {} older message{} left out — pin to keep",
+                c.dropped,
+                if c.dropped == 1 { "" } else { "s" }
+            ));
+        }
+        if c.shortened {
+            line.push_str(" · a pinned file was shortened to fit");
+        }
+    }
+    Some(line)
 }
 
 #[cfg(test)]
@@ -217,7 +393,10 @@ mod tests {
 
     #[test]
     fn messages_have_no_system_turn_and_end_with_the_user() {
-        let msgs = conversation(&[("hi".into(), "[]".into())], "again");
+        let msgs = conversation(
+            &[Msg::new("user", "hi"), Msg::new("assistant", "[]")],
+            Msg::new("user", "again"),
+        );
         let v: serde_json::Value = serde_json::from_str(&messages_json(&msgs)).unwrap();
         let roles: Vec<_> = v
             .as_array()
@@ -226,40 +405,139 @@ mod tests {
             .map(|m| m["role"].as_str().unwrap())
             .collect();
         assert_eq!(roles, ["user", "assistant", "user"]);
-    }
-
-    #[test]
-    fn history_keeps_the_last_three_exchanges() {
-        let ex: Vec<_> = (0..5).map(|i| (format!("u{i}"), format!("a{i}"))).collect();
-        let msgs = conversation(&ex, "now");
-        assert_eq!(msgs.len(), HISTORY_LIMIT + 1);
-        assert_eq!(msgs[0].content, "u2");
-        assert_eq!(msgs.last().unwrap().content, "now");
-    }
-
-    #[test]
-    fn history_drops_the_oldest_exchange_to_fit_the_character_budget() {
-        let big = "x".repeat(3000);
-        let ex = vec![
-            ("u0".to_owned(), big.clone()),
-            ("u1".to_owned(), big.clone()),
-            ("u2".to_owned(), "short".to_owned()),
-        ];
-        let msgs = conversation(&ex, "now");
-        let total: usize = msgs.iter().map(|m| m.content.chars().count()).sum();
-        assert!(total <= HISTORY_CHAR_BUDGET, "{total} chars");
-        assert_eq!(
-            msgs[0].content, "u1",
-            "only the oldest exchange was dropped"
+        assert!(
+            v[0].get("pinned").is_none(),
+            "unpinned messages carry no flag"
         );
-        assert_eq!(msgs.len(), 5);
     }
 
     #[test]
-    fn the_new_user_turn_survives_even_when_it_alone_is_over_budget() {
-        let huge = "y".repeat(HISTORY_CHAR_BUDGET + 10);
-        let msgs = conversation(&[("u".into(), "a".into())], &huge);
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].content, huge);
+    fn pinned_flags_reach_the_json() {
+        let msgs = conversation(
+            &[Msg::new("assistant", "[]").pinned(true)],
+            Msg::new("user", "x").pinned(true),
+        );
+        let v: serde_json::Value = serde_json::from_str(&messages_json(&msgs)).unwrap();
+        assert_eq!(v[0]["pinned"], true);
+        assert_eq!(v[1]["pinned"], true);
+    }
+
+    #[test]
+    fn the_cap_keeps_the_last_forty_plus_older_pinned_messages() {
+        let mut history: Vec<Msg> = (0..60).map(|i| Msg::new("user", format!("m{i}"))).collect();
+        history[3].pinned = true;
+        let msgs = conversation(&history, Msg::new("user", "now"));
+        assert_eq!(msgs.len(), 1 + MESSAGE_CAP + 1);
+        assert_eq!(
+            msgs[0].content, "m3",
+            "an old pinned message is kept, in order"
+        );
+        assert_eq!(msgs[1].content, "m20");
+        assert_eq!(msgs.last().unwrap().content, "now");
+        // Below the cap nothing is dropped here: the worker trims by tokens.
+        let long: Vec<Msg> = (0..10)
+            .map(|i| Msg::new("user", "x".repeat(5000 + i)))
+            .collect();
+        assert_eq!(conversation(&long, Msg::new("user", "y")).len(), 11);
+    }
+
+    #[test]
+    fn attachments_come_first_and_the_changes_block_stays_last() {
+        let files = vec![
+            Attachment {
+                name: "notes.md".into(),
+                size: 5,
+                content: "hello".into(),
+                content_dropped: false,
+            },
+            Attachment {
+                name: "big.log".into(),
+                size: 900_000,
+                content: String::new(),
+                content_dropped: true,
+            },
+        ];
+        let turn = user_turn("summarise", &["- A (checkbox): false -> true".into()]);
+        let content = user_content(&files, &turn);
+        assert_eq!(
+            content,
+            "File \"notes.md\":\n```\nhello\n```\n\n\
+             File \"big.log\": (content not kept after reload)\n\n\
+             summarise\n\nMy changes to your UI:\n- A (checkbox): false -> true"
+        );
+        assert_eq!(user_content(&[], "plain"), "plain");
+    }
+
+    #[test]
+    fn only_utf8_text_up_to_256_kb_is_accepted() {
+        let ok = text_attachment("a.csv", b"x,y\n1,2").unwrap();
+        assert_eq!((ok.name.as_str(), ok.size), ("a.csv", 7));
+        assert!(text_attachment("img.png", &[0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe]).is_err());
+        assert!(text_attachment("nul.bin", b"ab\0cd").is_err());
+        assert!(text_attachment("big.txt", &vec![b'a'; ATTACHMENT_MAX_BYTES + 1]).is_err());
+        assert!(text_attachment("edge.txt", &vec![b'a'; ATTACHMENT_MAX_BYTES]).is_ok());
+        assert_eq!(human_size(980), "980 B");
+        assert_eq!(human_size(12 * 1024), "12 KB");
+        assert_eq!(human_size(3 * 1024 * 1024 / 2), "1.5 MB");
+    }
+
+    #[test]
+    fn large_attachment_content_is_not_persisted() {
+        let small = text_attachment("s.txt", &vec![b'a'; 10 * 1024]).unwrap();
+        assert_eq!(small.persisted(), small);
+        let big = text_attachment("b.txt", &vec![b'a'; 100 * 1024]).unwrap();
+        let p = big.persisted();
+        assert!(p.content.is_empty() && p.content_dropped);
+        assert_eq!(p.size, 100 * 1024, "name and size remain");
+    }
+
+    #[test]
+    fn the_context_line_covers_plan_only_usage_dropped_and_shortened() {
+        let plan = ContextPlan {
+            load_ctx: 4096,
+            budget: 3632,
+            why: "model context 4096".into(),
+        };
+        assert_eq!(context_line(None, Some(8.0), None), None);
+        assert_eq!(
+            context_line(Some(&plan), None, None).unwrap(),
+            "Context budget 3.6k tokens · model window 4096"
+        );
+        let last = LastContext {
+            used: 1900,
+            budget: 3632,
+            dropped: 2,
+            shortened: false,
+        };
+        assert_eq!(
+            context_line(Some(&plan), Some(8.0), Some(&last)).unwrap(),
+            "Context ~1.9k / 3.6k tokens · model window 4096 (8 GB device) · 2 older messages left out — pin to keep"
+        );
+        let one = LastContext {
+            used: 850,
+            budget: 3632,
+            dropped: 1,
+            shortened: true,
+        };
+        assert_eq!(
+            context_line(Some(&plan), None, Some(&one)).unwrap(),
+            "Context ~850 / 3.6k tokens · model window 4096 · 1 older message left out — pin to keep · a pinned file was shortened to fit"
+        );
+    }
+
+    #[test]
+    fn plan_and_last_context_parse_from_the_bridge_json() {
+        let (plan, mem) = parse_plan(
+            r#"{"engine":"webllm","model":"X-MLC","plan":{"loadCtx":2048,"budget":1584,"why":"4 GB device"},"deviceMemoryGB":4}"#,
+        );
+        assert_eq!(plan.unwrap().load_ctx, 2048);
+        assert_eq!(mem, Some(4.0));
+        let (none, no_mem) = parse_plan(r#"{"engine":"webllm","model":"X","deviceMemoryGB":null}"#);
+        assert!(none.is_none() && no_mem.is_none());
+        assert_eq!(parse_plan("").0, None);
+        let c = parse_last_context(r#"{"used":100,"budget":3000,"dropped":0,"shortened":false}"#)
+            .unwrap();
+        assert_eq!(c.used, 100);
+        assert_eq!(parse_last_context(""), None);
     }
 }
