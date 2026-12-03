@@ -1,5 +1,5 @@
 use crate::apps::ui_nodes::{
-    self, Interaction, Issue, NodeInstance, parse_and_validate, request, show_nodes, state_summary,
+    self, Interaction, Issue, NodeInstance, changes, parse_and_validate, request, show_nodes,
 };
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
@@ -19,9 +19,8 @@ type EventQueue = Rc<RefCell<VecDeque<LlmEvent>>>;
 /// cannot drift away from what is downloaded.
 const MODEL_LABEL: &str = "SmolLM2-360M-Instruct";
 
-fn default_prompt() -> String {
-    "Tell me a joke about WebAssembly.".into()
-}
+/// Room kept under the transcript for the pending-changes chip and the composer.
+const COMPOSER_HEIGHT: f32 = 120.0;
 
 fn yes() -> bool {
     true
@@ -46,16 +45,80 @@ fn default_status() -> String {
     "Click 'Initialize Model' to download and load the model".into()
 }
 
+/// One exchange of the conversation: what the user sent and what came back.
+#[derive(Clone, Debug)]
+pub struct Turn {
+    /// What the user typed, as shown in their bubble (or `Pressed "X".`).
+    pub typed: String,
+    /// The UI-change lines that went with it.
+    pub changes: Vec<String>,
+    /// Exactly what the model received as this user turn.
+    pub sent: String,
+    pub reply: Reply,
+}
+
+/// The assistant's side of a [`Turn`].
+#[derive(Clone, Debug)]
+pub struct Reply {
+    /// Requested in Generative-UI mode, so `raw` is a node list.
+    pub ui: bool,
+    /// The streamed text, as it arrived.
+    pub raw: String,
+    /// Live widgets; earlier replies stay interactive.
+    pub nodes: Vec<NodeInstance>,
+    /// The nodes as last sent to the model (or as produced). Anything that
+    /// differs from this is a pending change.
+    pub baseline: Vec<NodeInstance>,
+    pub issues: Vec<Issue>,
+    pub error: Option<String>,
+    /// The generation has ended (successfully or not).
+    pub done: bool,
+}
+
+impl Reply {
+    fn pending(ui: bool) -> Self {
+        Self {
+            ui,
+            raw: String::new(),
+            nodes: Vec::new(),
+            baseline: Vec::new(),
+            issues: Vec::new(),
+            error: None,
+            done: false,
+        }
+    }
+
+    /// The generation finished: parse and validate the whole reply.
+    fn finish(&mut self) {
+        if self.ui {
+            let validated = parse_and_validate(&self.raw);
+            self.nodes = NodeInstance::from_nodes(validated.nodes);
+            self.baseline = self.nodes.clone();
+            self.issues = validated.issues;
+        }
+        self.done = true;
+    }
+
+    /// How this reply goes back into the model's history: the validated nodes
+    /// as minified JSON for a UI reply, the text otherwise.
+    fn history_content(&self) -> String {
+        if self.ui {
+            let nodes: Vec<_> = self.nodes.iter().map(|n| n.node.clone()).collect();
+            request::assistant_ui_content(&nodes)
+        } else {
+            self.raw.clone()
+        }
+    }
+}
+
 /// `State` is restored with serde, so `ChatApp::default()` -- not `new()` -- is
 /// what the running app gets. Runtime fields are skipped and rebuilt on load;
-/// only the prompt is worth carrying across sessions.
+/// the unsent composer text and the toggles are carried across sessions.
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChatApp {
-    #[serde(default = "default_prompt")]
+    /// The composer's text.
     prompt: String,
-    #[serde(skip)]
-    answer: String,
     #[serde(skip, default = "default_status")]
     status: String,
     #[serde(skip)]
@@ -67,8 +130,7 @@ pub struct ChatApp {
     #[serde(skip)]
     events: Option<EventQueue>,
 
-    /// Ask for a JSON node list and render it as widgets. Off keeps the plain
-    /// text chat exactly as it was.
+    /// Ask for a JSON node list and render it as widgets. Off is a plain chat.
     #[serde(default = "yes")]
     ui_mode: bool,
     /// Constrain decoding with the schema/grammar. Off is the A/B baseline.
@@ -82,19 +144,9 @@ pub struct ChatApp {
     /// Shown after the profile changes, until the next generation starts.
     #[serde(skip)]
     profile_changed: bool,
-    /// Whether the reply now being shown was requested in UI mode, so flipping
-    /// the toggle mid-flight cannot change how it is read.
+    /// The conversation, oldest first. In memory only.
     #[serde(skip)]
-    request_ui: bool,
-    #[serde(skip)]
-    nodes: Vec<NodeInstance>,
-    #[serde(skip)]
-    issues: Vec<Issue>,
-    #[serde(skip)]
-    history: Vec<request::Msg>,
-    /// The user turn of the generation in flight, recorded once it finishes.
-    #[serde(skip)]
-    pending_user_turn: String,
+    transcript: Vec<Turn>,
     #[serde(skip)]
     ui_prompt: Option<String>,
     /// Built on first open of the gallery header; needs no model.
@@ -105,8 +157,7 @@ pub struct ChatApp {
 impl Default for ChatApp {
     fn default() -> Self {
         Self {
-            prompt: default_prompt(),
-            answer: String::new(),
+            prompt: String::new(),
             status: default_status(),
             load_progress: 0.0,
             generating: false,
@@ -116,11 +167,7 @@ impl Default for ChatApp {
             constrain: true,
             profile: default_profile(),
             profile_changed: false,
-            request_ui: false,
-            nodes: Vec::new(),
-            issues: Vec::new(),
-            history: Vec::new(),
-            pending_user_turn: String::new(),
+            transcript: Vec::new(),
             ui_prompt: None,
             gallery: None,
         }
@@ -136,8 +183,11 @@ impl ChatApp {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let events = self.ensure_events();
+        self.ui_inner(ui);
+    }
 
+    fn pump_events(&mut self) {
+        let events = self.ensure_events();
         while let Some(event) = events.borrow_mut().pop_front() {
             match event {
                 LlmEvent::Progress { text, fraction } => {
@@ -149,20 +199,35 @@ impl ChatApp {
                     self.status = "Ready".into();
                 }
                 LlmEvent::Token(token) => {
-                    self.answer.push_str(&token);
+                    if let Some(turn) = self.transcript.last_mut() {
+                        turn.reply.raw.push_str(&token);
+                    }
                 }
                 LlmEvent::Finished => {
                     self.generating = false;
-                    if self.request_ui {
-                        self.finish_ui_reply();
+                    if let Some(turn) = self.transcript.last_mut() {
+                        if !turn.reply.done {
+                            turn.reply.finish();
+                        }
                     }
                 }
                 LlmEvent::Error(error) => {
                     self.generating = false;
-                    self.status = error;
+                    match self.transcript.last_mut() {
+                        // A failed generation belongs to its turn; sending re-enables.
+                        Some(turn) if !turn.reply.done => {
+                            turn.reply.error = Some(error);
+                            turn.reply.done = true;
+                        }
+                        _ => self.status = error,
+                    }
                 }
             }
         }
+    }
+
+    fn ui_inner(&mut self, ui: &mut egui::Ui) {
+        self.pump_events();
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading(format!(
@@ -170,7 +235,9 @@ impl ChatApp {
             ));
             ui.separator();
 
-            if !self.ready {
+            if self.ready {
+                ui.label("Status: Ready (Running in Web Worker)");
+            } else {
                 ui.horizontal(|ui| {
                     if ui.button("Initialize Model").clicked() {
                         self.initialize_model(ui.ctx().clone());
@@ -181,79 +248,9 @@ impl ChatApp {
                 if self.load_progress > 0.0 {
                     ui.add(egui::ProgressBar::new(self.load_progress).show_percentage());
                 }
-            } else {
-                ui.label("Status: Ready (Running in Web Worker)");
             }
 
-            ui.add_space(8.0);
-            ui.label("Prompt:");
-            ui.add(egui::TextEdit::multiline(&mut self.prompt).desired_rows(3));
-
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(!self.generating, |ui| {
-                    ui.checkbox(&mut self.ui_mode, "Generative UI")
-                        .on_hover_text("Ask for structured output and render it as widgets");
-                    ui.add_enabled(
-                        self.ui_mode,
-                        egui::Checkbox::new(&mut self.constrain, "Constrain output"),
-                    )
-                    .on_hover_text("Constrain decoding with the node schema (off = A/B baseline)");
-                    ui.add_enabled_ui(self.ui_mode, |ui| {
-                        let before = self.profile.clone();
-                        egui::ComboBox::from_label("Elements")
-                            .selected_text(request::profile_label(&self.profile))
-                            .show_ui(ui, |ui| {
-                                for (value, label, hover) in request::PROFILES {
-                                    ui.selectable_value(&mut self.profile, value.to_owned(), label)
-                                        .on_hover_text(hover);
-                                }
-                            });
-                        if before != self.profile {
-                            // The displayed prompt and the compiled grammar both depend on it.
-                            self.ui_prompt = None;
-                            self.profile_changed = true;
-                        }
-                    });
-                });
-            });
-
-            if self.profile_changed && self.ui_mode {
-                ui.weak(
-                    "changing elements recompiles the output grammar (~10 s on the next message)",
-                );
-            }
-
-            ui.horizontal(|ui| {
-                let send = ui.add_enabled(
-                    self.ready && !self.generating,
-                    egui::Button::new("Generate"),
-                );
-
-                if send.clicked() {
-                    let state = state_summary(&self.nodes);
-                    let turn = request::user_turn(&self.prompt, "", &state);
-                    self.start_generation(ui.ctx().clone(), turn);
-                }
-
-                if self.ui_mode
-                    && ui
-                        .add_enabled(!self.generating, egui::Button::new("New chat"))
-                        .clicked()
-                {
-                    self.history.clear();
-                    self.nodes.clear();
-                    self.issues.clear();
-                    self.answer.clear();
-                }
-
-                #[cfg(target_arch = "wasm32")]
-                if ui
-                    .add_enabled(self.generating, egui::Button::new("Stop"))
-                    .clicked()
-                {
-                    crate::apps::browser_llm::interrupt_generation();
-                }
-            });
+            self.toolbar(ui);
 
             if self.ui_mode {
                 ui.collapsing("Node gallery (no model needed)", |ui| {
@@ -265,76 +262,6 @@ impl ChatApp {
                         .max_height(520.0)
                         .show(ui, |ui| gallery.ui(ui));
                 });
-            }
-
-            ui.separator();
-            ui.heading("Response:");
-            if self.request_ui {
-                self.show_ui_reply(ui);
-            } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("llm_response_scroll")
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.answer)
-                                .desired_rows(10)
-                                .lock_focus(true),
-                        );
-                    });
-            }
-        });
-    }
-
-    /// The reply to a UI-mode request: prose while it streams, widgets once it
-    /// has parsed.
-    fn show_ui_reply(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
-            .id_salt("llm_ui_scroll")
-            .max_height(420.0)
-            .show(ui, |ui| {
-                if self.generating {
-                    let prose = ui_nodes::stream::partial_first_text(&self.answer);
-                    if !prose.is_empty() {
-                        let job =
-                            ui_nodes::markdown::to_layout_job(&prose, ui, egui::TextStyle::Body);
-                        ui.add(egui::Label::new(job).wrap());
-                    }
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.weak("building UI…");
-                    });
-                    return;
-                }
-
-                if self.nodes.is_empty() {
-                    ui.weak("(empty reply)");
-                }
-                let events = show_nodes(ui, &mut self.nodes);
-                // A pressed button is a turn of its own: say what was pressed,
-                // plus the current widget values.
-                let pressed = events.into_iter().find_map(|e| match e {
-                    Interaction::Pressed { label } => Some(label),
-                    Interaction::Changed { .. } => None,
-                });
-                if let Some(label) = pressed {
-                    if self.ready {
-                        let state = state_summary(&self.nodes);
-                        let turn = request::user_turn(&format!("Pressed \"{label}\"."), "", &state);
-                        self.start_generation(ui.ctx().clone(), turn);
-                    }
-                }
-
-                ui.add_space(6.0);
-                if !self.issues.is_empty() {
-                    let codes: Vec<_> = self.issues.iter().map(|i| i.code()).collect();
-                    ui.weak(format!("repaired: {}", codes.join(", ")));
-                }
-                ui.collapsing("Raw reply", |ui| {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&self.answer).monospace().small())
-                            .wrap(),
-                    );
-                });
                 ui.collapsing("System prompt (read-only)", |ui| {
                     let profile = request::normalise_profile(&self.profile);
                     let prompt = self
@@ -345,16 +272,211 @@ impl ChatApp {
                             .wrap(),
                     );
                 });
-            });
+            }
+
+            ui.separator();
+
+            let height = (ui.available_height() - COMPOSER_HEIGHT).max(160.0);
+            let pressed = egui::ScrollArea::vertical()
+                .id_salt("chat_transcript")
+                .max_height(height)
+                .auto_shrink([false, true])
+                .stick_to_bottom(true)
+                .show(ui, |ui| self.show_transcript(ui))
+                .inner;
+
+            // A generated button is a turn of its own.
+            if let Some(label) = pressed {
+                if self.can_send() {
+                    self.send(ui.ctx(), &format!("Pressed \"{label}\"."));
+                }
+            }
+
+            ui.separator();
+            self.composer(ui);
+        });
     }
 
-    /// The generation finished: parse and validate the whole reply.
-    fn finish_ui_reply(&mut self) {
-        let validated = parse_and_validate(&self.answer);
-        self.nodes = NodeInstance::from_nodes(validated.nodes);
-        self.issues = validated.issues;
-        let user = std::mem::take(&mut self.pending_user_turn);
-        request::push_exchange(&mut self.history, user, self.answer.clone());
+    /// Toggles, New chat and Stop.
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!self.generating, |ui| {
+                ui.checkbox(&mut self.ui_mode, "Generative UI")
+                    .on_hover_text("Ask for structured output and render it as widgets");
+                ui.add_enabled(
+                    self.ui_mode,
+                    egui::Checkbox::new(&mut self.constrain, "Constrain output"),
+                )
+                .on_hover_text("Constrain decoding with the node schema (off = A/B baseline)");
+                ui.add_enabled_ui(self.ui_mode, |ui| {
+                    let before = self.profile.clone();
+                    egui::ComboBox::from_label("Elements")
+                        .selected_text(request::profile_label(&self.profile))
+                        .show_ui(ui, |ui| {
+                            for (value, label, hover) in request::PROFILES {
+                                ui.selectable_value(&mut self.profile, value.to_owned(), label)
+                                    .on_hover_text(hover);
+                            }
+                        });
+                    if before != self.profile {
+                        // The displayed prompt and the compiled grammar both depend on it.
+                        self.ui_prompt = None;
+                        self.profile_changed = true;
+                    }
+                });
+                if ui.button("New chat").clicked() {
+                    self.transcript.clear();
+                }
+            });
+
+            #[cfg(target_arch = "wasm32")]
+            if ui
+                .add_enabled(self.generating, egui::Button::new("Stop"))
+                .clicked()
+            {
+                crate::apps::browser_llm::interrupt_generation();
+            }
+        });
+
+        if self.profile_changed && self.ui_mode {
+            ui.weak("changing elements recompiles the output grammar (~10 s on the next message)");
+        }
+    }
+
+    /// Every turn, oldest first. Returns the label of a generated button pressed
+    /// this frame, if any.
+    fn show_transcript(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        if self.transcript.is_empty() {
+            ui.weak(
+                "Ask for something — e.g. \"plan a 3-day trip to Goa\". Replies arrive as live \
+                 widgets; change them and your changes go with your next message.",
+            );
+            return None;
+        }
+        let mut pressed = None;
+        for (i, turn) in self.transcript.iter_mut().enumerate() {
+            // Every widget, plot and graph id is unique per turn.
+            ui.push_id(("turn", i), |ui| {
+                user_bubble(ui, turn);
+                ui.add_space(4.0);
+                if let Some(label) = assistant_reply(ui, &mut turn.reply) {
+                    pressed = Some(label);
+                }
+            });
+            ui.add_space(10.0);
+        }
+        pressed
+    }
+
+    /// Pending-changes chip, the text box and Send.
+    fn composer(&mut self, ui: &mut egui::Ui) {
+        let pending = self.pending_changes();
+        if !pending.is_empty() {
+            ui.horizontal(|ui| {
+                let n = pending.len();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "🖊 {n} change{} will be sent with your next message",
+                        if n == 1 { "" } else { "s" }
+                    ))
+                    .weak(),
+                )
+                .on_hover_text(pending.join("\n"));
+                if ui
+                    .small_button("discard")
+                    .on_hover_text("Keep the widgets as they are but don't tell the model")
+                    .clicked()
+                {
+                    self.commit_baselines();
+                }
+            });
+        }
+
+        let id = egui::Id::new("chat_composer");
+        // Enter sends; Shift+Enter is left to the text box as a newline.
+        let enter = ui.memory(|m| m.has_focus(id))
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+
+        ui.horizontal(|ui| {
+            let send_width = 70.0;
+            ui.add(
+                egui::TextEdit::multiline(&mut self.prompt)
+                    .id(id)
+                    .desired_rows(2)
+                    .desired_width(ui.available_width() - send_width)
+                    .hint_text("Reply, or change the widgets above and press Send"),
+            );
+            let can = self.can_send() && (!self.prompt.trim().is_empty() || !pending.is_empty());
+            let clicked = ui.add_enabled(can, egui::Button::new("Send")).clicked();
+            if (clicked || (enter && can)) && self.send(ui.ctx(), &self.prompt.clone()) {
+                self.prompt.clear();
+            }
+        });
+    }
+
+    fn can_send(&self) -> bool {
+        self.ready && !self.generating
+    }
+
+    /// Everything the user changed since the last send, across all replies.
+    fn pending_changes(&self) -> Vec<String> {
+        changes::pending_changes(
+            self.transcript
+                .iter()
+                .filter(|t| t.reply.ui && t.reply.done)
+                .map(|t| (t.reply.baseline.as_slice(), t.reply.nodes.as_slice())),
+        )
+    }
+
+    /// Mark every reply's current values as known to the model.
+    fn commit_baselines(&mut self) {
+        for turn in &mut self.transcript {
+            turn.reply.baseline = turn.reply.nodes.clone();
+        }
+    }
+
+    /// Completed exchanges, in the form they go back into the model's history.
+    fn exchanges(&self) -> Vec<(String, String)> {
+        self.transcript
+            .iter()
+            .filter(|t| t.reply.done && t.reply.error.is_none())
+            .map(|t| (t.sent.clone(), t.reply.history_content()))
+            .collect()
+    }
+
+    /// Start a new turn. Returns false when there is nothing to send.
+    fn send(&mut self, ctx: &egui::Context, typed: &str) -> bool {
+        let changes = self.pending_changes();
+        let content = request::user_turn(typed, &changes);
+        if content.is_empty() {
+            return false;
+        }
+        let mut messages = request::conversation(&self.exchanges(), &content);
+        if !self.ui_mode {
+            // In UI mode the harness adds its own system prompt.
+            messages.insert(
+                0,
+                request::Msg {
+                    role: "system",
+                    content: "You are a helpful assistant.".into(),
+                },
+            );
+        }
+        self.commit_baselines();
+        let shown = if typed.trim().is_empty() {
+            request::CHOICES_ONLY.to_owned()
+        } else {
+            typed.trim().to_owned()
+        };
+        let ui_mode = self.ui_mode;
+        self.transcript.push(Turn {
+            typed: shown,
+            changes,
+            sent: content,
+            reply: Reply::pending(ui_mode),
+        });
+        self.start_generation(ctx.clone(), request::messages_json(&messages), ui_mode);
+        true
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -410,43 +532,15 @@ impl ChatApp {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn start_generation(&mut self, ctx: egui::Context, user_turn: String) {
+    fn start_generation(&mut self, ctx: egui::Context, request: String, ui_mode: bool) {
         use wasm_bindgen::{JsCast, closure::Closure};
         use wasm_bindgen_futures::JsFuture;
 
-        self.answer.clear();
         self.generating = true;
-        self.request_ui = self.ui_mode;
-        self.nodes.clear();
-        self.issues.clear();
-        let ui_options = self.ui_mode.then(|| {
+        let ui_options = ui_mode.then(|| {
             request::options_json(self.constrain, request::normalise_profile(&self.profile))
         });
         self.profile_changed = false;
-
-        #[derive(Serialize)]
-        struct Message {
-            role: &'static str,
-            content: String,
-        }
-
-        let request = if self.ui_mode {
-            // The harness adds its own system prompt; only the turns go across.
-            self.pending_user_turn = user_turn.clone();
-            request::messages_json(&self.history, &user_turn)
-        } else {
-            let messages = vec![
-                Message {
-                    role: "system",
-                    content: "You are a helpful assistant.".into(),
-                },
-                Message {
-                    role: "user",
-                    content: self.prompt.clone(),
-                },
-            ];
-            serde_json::to_string(&messages).unwrap()
-        };
         let events = self.ensure_events();
 
         wasm_bindgen_futures::spawn_local(async move {
@@ -491,10 +585,110 @@ impl ChatApp {
         });
     }
 
+    /// Off the web there is no model: the turn ends at once with an explanation.
     #[cfg(not(target_arch = "wasm32"))]
-    fn start_generation(&mut self, _ctx: egui::Context, _user_turn: String) {
-        self.answer = "Generation requires WASM/WebGPU environment.".into();
+    fn start_generation(&mut self, _ctx: egui::Context, _request: String, _ui_mode: bool) {
+        self.profile_changed = false;
+        if let Some(turn) = self.transcript.last_mut() {
+            turn.reply.error = Some("Generation requires the WASM/WebGPU build.".into());
+            turn.reply.done = true;
+        }
     }
+}
+
+/// The user's message, right-aligned in a tinted bubble.
+fn user_bubble(ui: &mut egui::Ui, turn: &Turn) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+        let max = (ui.available_width() * 0.75).max(160.0);
+        egui::Frame::new()
+            .fill(ui.visuals().selection.bg_fill.gamma_multiply(0.25))
+            .corner_radius(8)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.set_max_width(max);
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.add(egui::Label::new(turn.typed.as_str()).wrap());
+                    if !turn.changes.is_empty() {
+                        let n = turn.changes.len();
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(format!(
+                                "sent {n} UI change{}",
+                                if n == 1 { "" } else { "s" }
+                            ))
+                            .weak()
+                            .small(),
+                        )
+                        .id_salt("sent_changes")
+                        .show(ui, |ui| {
+                            for line in &turn.changes {
+                                ui.label(egui::RichText::new(line).weak().small());
+                            }
+                        });
+                    }
+                });
+            });
+    });
+}
+
+/// The assistant's reply: streamed prose while it generates, live widgets after.
+/// Returns the label of a generated button pressed this frame.
+fn assistant_reply(ui: &mut egui::Ui, reply: &mut Reply) -> Option<String> {
+    if !reply.done {
+        if reply.ui {
+            let prose = ui_nodes::stream::partial_first_text(&reply.raw);
+            if !prose.is_empty() {
+                let job = ui_nodes::markdown::to_layout_job(&prose, ui, egui::TextStyle::Body);
+                ui.add(egui::Label::new(job).wrap());
+            }
+        } else if !reply.raw.is_empty() {
+            ui.add(egui::Label::new(reply.raw.as_str()).wrap());
+        }
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.weak(if reply.ui {
+                "building UI…"
+            } else {
+                "thinking…"
+            });
+        });
+        return None;
+    }
+
+    if let Some(error) = &reply.error {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+
+    let mut pressed = None;
+    if reply.ui {
+        if reply.nodes.is_empty() && reply.error.is_none() {
+            ui.weak("(empty reply)");
+        }
+        let events = show_nodes(ui, &mut reply.nodes);
+        pressed = events.into_iter().find_map(|e| match e {
+            Interaction::Pressed { label } => Some(label),
+            Interaction::Changed { .. } => None,
+        });
+        if !reply.issues.is_empty() {
+            let codes: Vec<_> = reply.issues.iter().map(|i| i.code()).collect();
+            ui.weak(format!("repaired: {}", codes.join(", ")));
+        }
+        if !reply.raw.is_empty() {
+            ui.collapsing("Raw reply", |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&reply.raw).monospace().small()).wrap(),
+                );
+            });
+        }
+    } else if !reply.raw.is_empty() {
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .corner_radius(8)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(reply.raw.as_str()).wrap());
+            });
+    }
+    pressed
 }
 
 impl crate::DemoApp for ChatApp {
@@ -506,7 +700,35 @@ impl crate::DemoApp for ChatApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apps::ui_nodes::request::HISTORY_LIMIT;
+    use crate::apps::ui_nodes::render::NodeState;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+
+    /// A completed UI turn, built directly (no model).
+    fn ui_turn(typed: &str, raw: &str) -> Turn {
+        let mut reply = Reply::pending(true);
+        reply.raw = raw.to_owned();
+        reply.finish();
+        Turn {
+            typed: typed.to_owned(),
+            changes: Vec::new(),
+            sent: typed.to_owned(),
+            reply,
+        }
+    }
+
+    fn two_turn_app() -> ChatApp {
+        let mut app = ChatApp::default();
+        app.transcript.push(ui_turn(
+            "plan a trip",
+            r#"[{"type":"text","md":"Your trip"},{"type":"checkbox","label":"Dark mode","checked":false}]"#,
+        ));
+        app.transcript.push(ui_turn(
+            "budget?",
+            r#"[{"type":"text","md":"Budget"},{"type":"slider","label":"Budget","min":0,"max":100,"value":40}]"#,
+        ));
+        app
+    }
 
     #[test]
     fn the_profile_persists_and_the_old_flag_is_harmless() {
@@ -531,40 +753,131 @@ mod tests {
         assert!(app.ui_mode && app.constrain);
         assert_eq!(app.profile, "full");
         assert_eq!(app.prompt, "hi");
+        assert!(app.transcript.is_empty());
     }
 
     #[test]
-    fn a_finished_ui_reply_becomes_nodes_and_one_history_exchange() {
-        let mut app = ChatApp::default();
-        app.request_ui = true;
-        app.pending_user_turn = "plan a trip".into();
-        app.answer =
+    fn a_finished_ui_reply_becomes_nodes_with_a_matching_baseline() {
+        let t = ui_turn(
+            "plan a trip",
+            r#"[{"type":"text","md":"Hi"},{"type":"checkbox","label":"Pack","checked":false}]"#,
+        );
+        assert_eq!(t.reply.nodes.len(), 2);
+        assert!(t.reply.issues.is_empty());
+        assert_eq!(t.reply.baseline, t.reply.nodes);
+        assert_eq!(
+            t.reply.history_content(),
             r#"[{"type":"text","md":"Hi"},{"type":"checkbox","label":"Pack","checked":false}]"#
-                .into();
-        app.finish_ui_reply();
-        assert_eq!(app.nodes.len(), 2);
-        assert!(app.issues.is_empty());
-        assert_eq!(app.history.len(), 2);
-        assert_eq!(app.history[0].content, "plan a trip");
-        assert!(app.pending_user_turn.is_empty());
+        );
     }
 
     #[test]
     fn an_unparseable_reply_falls_back_to_one_text_node() {
-        let mut app = ChatApp::default();
-        app.answer = "Sorry, I can't.".into();
-        app.finish_ui_reply();
-        assert_eq!(app.nodes.len(), 1);
-        assert_eq!(app.issues, vec![Issue::ParseFailed]);
+        let t = ui_turn("x", "Sorry, I can't.");
+        assert_eq!(t.reply.nodes.len(), 1);
+        assert_eq!(t.reply.issues, vec![Issue::ParseFailed]);
     }
 
     #[test]
-    fn history_stays_bounded_across_many_replies() {
-        let mut app = ChatApp::default();
-        for _ in 0..10 {
-            app.answer = r#"[{"type":"text","md":"ok"}]"#.into();
-            app.finish_ui_reply();
-        }
-        assert_eq!(app.history.len(), HISTORY_LIMIT);
+    fn changes_in_any_reply_are_pending_and_sending_clears_them() {
+        let mut app = two_turn_app();
+        assert!(app.pending_changes().is_empty());
+        app.transcript[0].reply.nodes[1].state = NodeState::Bool(true);
+        app.transcript[1].reply.nodes[1].state = NodeState::Num(70.0);
+        assert_eq!(
+            app.pending_changes(),
+            [
+                "[earlier reply] - Dark mode (checkbox): false -> true",
+                "- Budget (slider): 40 -> 70"
+            ]
+        );
+
+        let ctx = egui::Context::default();
+        app.ready = true;
+        assert!(app.send(&ctx, "cheaper please"));
+        let last = app.transcript.last().unwrap();
+        assert_eq!(
+            last.sent,
+            "cheaper please\n\nMy changes to your UI:\n\
+             [earlier reply] - Dark mode (checkbox): false -> true\n\
+             - Budget (slider): 40 -> 70"
+        );
+        assert_eq!(last.changes.len(), 2);
+        assert!(app.pending_changes().is_empty(), "baselines move on send");
+    }
+
+    #[test]
+    fn changes_alone_can_be_sent_and_nothing_at_all_cannot() {
+        let ctx = egui::Context::default();
+        let mut app = two_turn_app();
+        app.ready = true;
+        assert!(!app.send(&ctx, "   "), "no text and no changes");
+        app.transcript[1].reply.nodes[1].state = NodeState::Num(10.0);
+        assert!(app.send(&ctx, ""));
+        let last = app.transcript.last().unwrap();
+        assert_eq!(last.typed, "Here are my choices.");
+        assert_eq!(
+            last.sent,
+            "Here are my choices.\n\nMy changes to your UI:\n- Budget (slider): 40 -> 10"
+        );
+    }
+
+    #[test]
+    fn discarding_keeps_the_widgets_but_sends_nothing() {
+        let mut app = two_turn_app();
+        app.transcript[0].reply.nodes[1].state = NodeState::Bool(true);
+        app.commit_baselines();
+        assert!(app.pending_changes().is_empty());
+        assert_eq!(
+            app.transcript[0].reply.nodes[1].state,
+            NodeState::Bool(true)
+        );
+    }
+
+    #[test]
+    fn history_carries_sent_turns_and_minified_ui_replies() {
+        let app = two_turn_app();
+        let ex = app.exchanges();
+        assert_eq!(ex.len(), 2);
+        assert_eq!(ex[0].0, "plan a trip");
+        assert!(ex[0].1.starts_with(r#"[{"type":"text","md":"Your trip"}"#));
+        assert!(!ex[0].1.contains('\n'), "minified");
+    }
+
+    #[test]
+    fn a_failed_turn_is_left_out_of_the_history() {
+        let mut app = two_turn_app();
+        app.transcript[1].reply.error = Some("boom".into());
+        assert_eq!(app.exchanges().len(), 1);
+    }
+
+    #[test]
+    fn toggling_a_checkbox_in_an_earlier_reply_shows_the_chip_and_send_uses_it() {
+        let mut app = two_turn_app();
+        app.ready = true;
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(900.0, 900.0))
+            .build_ui_state(|ui, app: &mut ChatApp| app.ui_inner(ui), app);
+        h.run();
+        h.get_by_label("Dark mode").click();
+        h.run();
+        assert!(
+            h.query_all_by_label_contains("1 change will be sent")
+                .next()
+                .is_some(),
+            "the pending-changes chip appears"
+        );
+
+        h.get_by_label("Send").click();
+        h.run();
+        let app = h.state();
+        let last = app.transcript.last().unwrap();
+        assert_eq!(
+            last.sent,
+            "Here are my choices.\n\nMy changes to your UI:\n\
+             [earlier reply] - Dark mode (checkbox): false -> true"
+        );
+        assert!(app.pending_changes().is_empty());
+        assert_eq!(app.transcript.len(), 3);
     }
 }

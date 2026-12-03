@@ -1,10 +1,24 @@
 //! Building the JSON that crosses into the JS harness. Pure, so it is tested on
 //! the host even though the call itself only exists in the browser.
 
+use super::model::Node;
 use serde::Serialize;
 
 /// Only the last few turns go to a 360M model: more costs latency and buys nothing.
+/// Counts prior messages (user + assistant), not the new user turn.
 pub const HISTORY_LIMIT: usize = 6;
+
+/// Rough character cap on everything sent besides the system prompt (history plus
+/// the new turn). The model's window is 8k tokens and the largest system prompt
+/// is ~2.4k, so ~6000 characters (~1.7k tokens) leaves room for the reply.
+pub const HISTORY_CHAR_BUDGET: usize = 6000;
+
+/// Separates what the user typed from the UI changes in a user turn. The JS
+/// harness cuts the turn here for intent routing, so the text must match exactly.
+pub const CHANGES_MARKER: &str = "\n\nMy changes to your UI:\n";
+
+/// Stands in for typed text when the user only changed widgets.
+pub const CHOICES_ONLY: &str = "Here are my choices.";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Msg {
@@ -77,45 +91,66 @@ pub fn profile_label(p: &str) -> &'static str {
         .map_or("Full (28 elements)", |(_, l, _)| *l)
 }
 
-/// The user's turn: the prompt, then anything the user did to the previous UI.
-pub fn user_turn(prompt: &str, note: &str, state: &str) -> String {
-    let mut s = prompt.trim().to_owned();
-    if !note.is_empty() {
-        s.push_str("\n\n");
-        s.push_str(note);
+/// The model-facing user turn: what the user typed, then the changes they made
+/// to earlier replies' widgets. Typed text alone if nothing changed; if only
+/// widgets changed, [`CHOICES_ONLY`] stands in for the text.
+pub fn user_turn(typed: &str, changes: &[String]) -> String {
+    let typed = typed.trim();
+    if changes.is_empty() {
+        return typed.to_owned();
     }
-    if !state.is_empty() {
-        s.push_str("\n\nCurrent UI state:\n");
-        s.push_str(state);
-    }
-    s
+    let text = if typed.is_empty() {
+        CHOICES_ONLY
+    } else {
+        typed
+    };
+    format!("{text}{CHANGES_MARKER}{}", changes.join("\n"))
 }
 
-/// `history` plus the new user turn, as the JSON array the bridge expects. No
-/// system message: the harness adds its own.
-pub fn messages_json(history: &[Msg], user: &str) -> String {
-    let mut all: Vec<Msg> = history.to_vec();
-    all.push(Msg {
+/// How an assistant UI reply goes back into the history: the validated nodes as
+/// minified JSON -- compact, well-formed, and in exactly the format the model is
+/// asked to produce (never the raw text, which may be broken or padded).
+pub fn assistant_ui_content(nodes: &[Node]) -> String {
+    serde_json::to_string(nodes).expect("nodes serialise")
+}
+
+/// Prior `(user, assistant)` exchanges plus the new user turn, trimmed to
+/// [`HISTORY_LIMIT`] messages and [`HISTORY_CHAR_BUDGET`] characters by dropping
+/// the oldest exchange first. The new user turn is always kept.
+pub fn conversation(exchanges: &[(String, String)], user: &str) -> Vec<Msg> {
+    let max_pairs = HISTORY_LIMIT / 2;
+    let mut start = exchanges.len().saturating_sub(max_pairs);
+    let size = |from: usize| -> usize {
+        exchanges[from..]
+            .iter()
+            .map(|(u, a)| u.chars().count() + a.chars().count())
+            .sum::<usize>()
+            + user.chars().count()
+    };
+    while start < exchanges.len() && size(start) > HISTORY_CHAR_BUDGET {
+        start += 1;
+    }
+    let mut out = Vec::with_capacity((exchanges.len() - start) * 2 + 1);
+    for (u, a) in &exchanges[start..] {
+        out.push(Msg {
+            role: "user",
+            content: u.clone(),
+        });
+        out.push(Msg {
+            role: "assistant",
+            content: a.clone(),
+        });
+    }
+    out.push(Msg {
         role: "user",
         content: user.to_owned(),
     });
-    serde_json::to_string(&all).expect("messages serialise")
+    out
 }
 
-/// Record a finished exchange, keeping only the most recent turns.
-pub fn push_exchange(history: &mut Vec<Msg>, user: String, assistant: String) {
-    history.push(Msg {
-        role: "user",
-        content: user,
-    });
-    history.push(Msg {
-        role: "assistant",
-        content: assistant,
-    });
-    if history.len() > HISTORY_LIMIT {
-        let drop = history.len() - HISTORY_LIMIT;
-        history.drain(..drop);
-    }
+/// The message list as the JSON array the bridge expects.
+pub fn messages_json(messages: &[Msg]) -> String {
+    serde_json::to_string(messages).expect("messages serialise")
 }
 
 #[cfg(test)]
@@ -151,38 +186,80 @@ mod tests {
     }
 
     #[test]
-    fn the_user_turn_appends_note_and_state_in_order() {
-        assert_eq!(user_turn("  plan a trip ", "", ""), "plan a trip");
+    fn the_user_turn_is_typed_text_then_the_changes_block() {
+        assert_eq!(user_turn("  plan a trip ", &[]), "plan a trip");
+        let changes = vec![
+            "- Dark mode (checkbox): false -> true".to_owned(),
+            "- Volume (slider): 40 -> 72".to_owned(),
+        ];
         assert_eq!(
-            user_turn("again", "Pressed \"Regenerate\".", "- Volume (slider) = 4"),
-            "again\n\nPressed \"Regenerate\".\n\nCurrent UI state:\n- Volume (slider) = 4"
+            user_turn("make it cheaper", &changes),
+            "make it cheaper\n\nMy changes to your UI:\n- Dark mode (checkbox): false -> true\n- Volume (slider): 40 -> 72"
+        );
+        assert_eq!(
+            user_turn("   ", &changes[..1]),
+            "Here are my choices.\n\nMy changes to your UI:\n- Dark mode (checkbox): false -> true"
+        );
+        // The JS harness splits on exactly this marker for intent routing.
+        assert!(user_turn("x", &changes).contains("\n\nMy changes to your UI:"));
+    }
+
+    #[test]
+    fn assistant_history_is_the_minified_validated_nodes() {
+        let v = crate::apps::ui_nodes::parse_and_validate(
+            "Sure!\n[ {\"type\":\"text\", \"md\":\"Hi\"},\n {\"type\":\"button\",\"label\":\"Go\"} ]",
+        );
+        assert_eq!(
+            assistant_ui_content(&v.nodes),
+            r#"[{"type":"text","md":"Hi"},{"type":"button","label":"Go"}]"#
         );
     }
 
     #[test]
-    fn messages_have_no_system_turn() {
-        let h = vec![Msg {
-            role: "assistant",
-            content: "[]".into(),
-        }];
-        let v: serde_json::Value = serde_json::from_str(&messages_json(&h, "hi")).unwrap();
+    fn messages_have_no_system_turn_and_end_with_the_user() {
+        let msgs = conversation(&[("hi".into(), "[]".into())], "again");
+        let v: serde_json::Value = serde_json::from_str(&messages_json(&msgs)).unwrap();
         let roles: Vec<_> = v
             .as_array()
             .unwrap()
             .iter()
             .map(|m| m["role"].as_str().unwrap())
             .collect();
-        assert_eq!(roles, ["assistant", "user"]);
+        assert_eq!(roles, ["user", "assistant", "user"]);
     }
 
     #[test]
-    fn history_keeps_the_last_six_messages() {
-        let mut h = Vec::new();
-        for i in 0..5 {
-            push_exchange(&mut h, format!("u{i}"), format!("a{i}"));
-        }
-        assert_eq!(h.len(), HISTORY_LIMIT);
-        assert_eq!(h[0].content, "u2");
-        assert_eq!(h.last().unwrap().content, "a4");
+    fn history_keeps_the_last_three_exchanges() {
+        let ex: Vec<_> = (0..5).map(|i| (format!("u{i}"), format!("a{i}"))).collect();
+        let msgs = conversation(&ex, "now");
+        assert_eq!(msgs.len(), HISTORY_LIMIT + 1);
+        assert_eq!(msgs[0].content, "u2");
+        assert_eq!(msgs.last().unwrap().content, "now");
+    }
+
+    #[test]
+    fn history_drops_the_oldest_exchange_to_fit_the_character_budget() {
+        let big = "x".repeat(3000);
+        let ex = vec![
+            ("u0".to_owned(), big.clone()),
+            ("u1".to_owned(), big.clone()),
+            ("u2".to_owned(), "short".to_owned()),
+        ];
+        let msgs = conversation(&ex, "now");
+        let total: usize = msgs.iter().map(|m| m.content.chars().count()).sum();
+        assert!(total <= HISTORY_CHAR_BUDGET, "{total} chars");
+        assert_eq!(
+            msgs[0].content, "u1",
+            "only the oldest exchange was dropped"
+        );
+        assert_eq!(msgs.len(), 5);
+    }
+
+    #[test]
+    fn the_new_user_turn_survives_even_when_it_alone_is_over_budget() {
+        let huge = "y".repeat(HISTORY_CHAR_BUDGET + 10);
+        let msgs = conversation(&[("u".into(), "a".into())], &huge);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, huge);
     }
 }

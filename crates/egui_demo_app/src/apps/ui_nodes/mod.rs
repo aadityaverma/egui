@@ -7,6 +7,7 @@
 
 pub mod bubbles;
 pub mod cfg_view;
+pub mod changes;
 pub mod charts;
 pub mod gallery;
 pub mod graphs;
@@ -18,5 +19,5 @@ pub mod stream;
 pub mod validate;
 
 pub use model::Issue;
-pub use render::{Interaction, NodeInstance, show_nodes, state_summary};
+pub use render::{Interaction, NodeInstance, show_nodes};
 pub use validate::parse_and_validate;

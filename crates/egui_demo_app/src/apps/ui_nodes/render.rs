@@ -767,30 +767,81 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
+/// One reportable value of an interactive node: shared by [`state_summary`]
+/// (the full picture) and [`super::changes::changes_since`] (what moved).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValueEntry {
+    /// What the value belongs to, e.g. `Dark mode (checkbox)`.
+    pub subject: String,
+    /// The value as the full summary shows it, e.g. `4/5`.
+    pub summary: String,
+    /// The value as a change line shows it, e.g. `4` or `checked`.
+    pub change: String,
+    /// Never echo the value itself back into the model's context.
+    pub secret: bool,
+    /// `false` for values that only matter once they change (an unselected graph).
+    pub in_summary: bool,
+}
+
+impl ValueEntry {
+    fn new(subject: String, summary: String, change: String) -> Self {
+        Self {
+            subject,
+            summary,
+            change,
+            secret: false,
+            in_summary: true,
+        }
+    }
+
+    fn same(subject: String, value: String) -> Self {
+        Self::new(subject, value.clone(), value)
+    }
+}
+
+/// Every reportable value under `nodes`, in display order (section children inline).
+/// Two calls over the same validated nodes always line up entry for entry.
+pub fn value_entries(nodes: &[NodeInstance]) -> Vec<ValueEntry> {
+    let mut out = Vec::new();
+    collect(nodes, &mut out);
+    out
+}
+
 /// The current values of every interactive node, for the model's next turn.
 /// Empty when there is nothing interactive to report.
 pub fn state_summary(nodes: &[NodeInstance]) -> String {
-    let mut lines = Vec::new();
-    collect(nodes, &mut lines);
-    lines.join("\n")
+    value_entries(nodes)
+        .into_iter()
+        .filter(|e| e.in_summary)
+        .map(|e| format!("- {} = {}", e.subject, e.summary))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-fn collect(nodes: &[NodeInstance], lines: &mut Vec<String>) {
+fn collect(nodes: &[NodeInstance], out: &mut Vec<ValueEntry>) {
     for n in nodes {
         match (&n.node, &n.state) {
             (Node::Checkbox { label, .. }, NodeState::Bool(b)) => {
-                lines.push(format!("- {label} (checkbox) = {b}"));
+                out.push(ValueEntry::same(
+                    format!("{label} (checkbox)"),
+                    b.to_string(),
+                ));
             }
             (Node::Switch { label, .. }, NodeState::Bool(b)) => {
-                lines.push(format!("- {label} (switch) = {b}"));
+                out.push(ValueEntry::same(format!("{label} (switch)"), b.to_string()));
             }
             (Node::Checklist { items }, NodeState::Bools(flags)) => {
                 for (item, flag) in items.iter().zip(flags) {
-                    lines.push(format!("- {} (checklist item) = {flag}", item.label));
+                    let word = if *flag { "checked" } else { "unchecked" };
+                    out.push(ValueEntry::new(
+                        format!("{} (checklist item)", item.label),
+                        flag.to_string(),
+                        word.to_owned(),
+                    ));
                 }
             }
             (Node::Slider { label, .. }, NodeState::Num(v)) => {
-                lines.push(format!("- {label} (slider) = {}", fmt_num(*v)));
+                out.push(ValueEntry::same(format!("{label} (slider)"), fmt_num(*v)));
             }
             (Node::Number { label, unit, .. }, NodeState::Num(v)) => {
                 let unit = if unit.is_empty() {
@@ -798,54 +849,79 @@ fn collect(nodes: &[NodeInstance], lines: &mut Vec<String>) {
                 } else {
                     format!(" {unit}")
                 };
-                lines.push(format!("- {label} (number) = {}{unit}", fmt_num(*v)));
+                out.push(ValueEntry::same(
+                    format!("{label} (number)"),
+                    format!("{}{unit}", fmt_num(*v)),
+                ));
             }
             (Node::Combo { label, .. }, NodeState::Choice(c)) => {
-                lines.push(format!("- {label} (combo) = {c}"));
+                out.push(ValueEntry::same(format!("{label} (combo)"), c.clone()));
             }
             (Node::Radio { label, .. }, NodeState::Choice(c)) => {
-                lines.push(format!("- {label} (radio) = {c}"));
+                out.push(ValueEntry::same(format!("{label} (radio)"), c.clone()));
             }
             (Node::Input { label, kind, .. }, NodeState::Text(t)) => {
                 // A password never goes back into the model's context.
-                let shown = if matches!(kind, InputKind::Password) {
-                    "(hidden)".to_owned()
-                } else {
-                    format!("\"{}\"", t.replace('\n', " / "))
-                };
-                lines.push(format!("- {label} (input) = {shown}"));
+                let password = matches!(kind, InputKind::Password);
+                let quoted = format!("\"{}\"", t.replace('\n', " / "));
+                let mut e = ValueEntry::new(
+                    format!("{label} (input)"),
+                    if password {
+                        "(hidden)".to_owned()
+                    } else {
+                        quoted.clone()
+                    },
+                    quoted,
+                );
+                e.secret = password;
+                out.push(e);
             }
             (Node::Color { label, .. }, NodeState::Rgb(rgb)) => {
-                lines.push(format!("- {label} (color) = {}", hex(*rgb)));
+                out.push(ValueEntry::same(format!("{label} (color)"), hex(*rgb)));
             }
             (Node::Date { label, .. }, NodeState::Date(d)) => {
-                lines.push(format!("- {label} (date) = {}", fmt_date(*d)));
+                out.push(ValueEntry::same(format!("{label} (date)"), fmt_date(*d)));
             }
             (Node::Rating { label, .. }, NodeState::Rating(v)) => {
-                lines.push(format!("- {label} (rating) = {v}/5"));
+                out.push(ValueEntry::new(
+                    format!("{label} (rating)"),
+                    format!("{v}/5"),
+                    v.to_string(),
+                ));
             }
             (Node::Sortable { label, .. }, NodeState::Order(order)) => {
-                lines.push(format!("- {label} (sortable) = {}", order.join(" > ")));
+                out.push(ValueEntry::same(
+                    format!("{label} (sortable)"),
+                    order.join(" > "),
+                ));
             }
             (Node::Tabs { tabs }, NodeState::Index(i)) => {
                 if let Some(t) = tabs.get(*i) {
-                    lines.push(format!("- tabs = {}", t.title));
+                    out.push(ValueEntry::same("tabs".to_owned(), t.title.clone()));
                 }
             }
             (Node::Graph { title, .. }, NodeState::Graph(view)) => {
-                if let Some(sel) = &view.selected {
-                    lines.push(format!("- {title} (graph) selected = {sel}"));
-                }
+                out.push(selection(
+                    format!("{title} (graph) selected"),
+                    &view.selected,
+                ));
             }
             (Node::Cfg { title, .. }, NodeState::Cfg(view)) => {
-                if let Some(sel) = &view.selected {
-                    lines.push(format!("- {title} (cfg) selected = {sel}"));
-                }
+                out.push(selection(format!("{title} (cfg) selected"), &view.selected));
             }
-            (Node::Section { .. }, _) => collect(&n.children, lines),
+            (Node::Section { .. }, _) => collect(&n.children, out),
             _ => {}
         }
     }
+}
+
+/// A graph or cfg selection: reported in the summary only once something is
+/// selected, but always present so that selecting counts as a change.
+fn selection(subject: String, selected: &Option<String>) -> ValueEntry {
+    let value = selected.clone().unwrap_or_else(|| "none".to_owned());
+    let mut e = ValueEntry::same(subject, value);
+    e.in_summary = selected.is_some();
+    e
 }
 
 #[cfg(test)]
