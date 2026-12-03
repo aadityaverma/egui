@@ -166,7 +166,7 @@ impl ChatApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading(format!(
-                "🤖 Local in-browser LLM ({MODEL_LABEL} / WebLLM, WebGPU)"
+                "🤖 Local in-browser LLM ({MODEL_LABEL}, runs on your device)"
             ));
             ui.separator();
 
