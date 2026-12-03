@@ -1,0 +1,134 @@
+{
+	"nodes": [
+		{
+			"type": "group",
+			"id": "94f5f94475efad52",
+			"x": -242,
+			"y": -100,
+			"width": 512,
+			"height": 960,
+			"label": "Formatter nodes",
+			"nodeType": "group"
+		},
+		{
+			"type": "text",
+			"text": "Respond with the name of a nosy villager character",
+			"id": "e2163e206cbda905",
+			"x": -200,
+			"y": -80,
+			"width": 250,
+			"height": 60,
+			"color": "4",
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "Name: Sebastian\nLines:\n1. \"Excuse me, but I *did* see you talking to Lord Henry just this morning, what exactly were you discussing?\"\n\n2. \"I've been watching from the corner all morning... have you noticed the new stone foundation beneath the old mill? Something feels off.\"\n\n3. \"Darling, your apron's quite... distinctive this season. Did you make it yourself? Or is there a seamstress you'd prefer I know about?\"\n\n4. \"You're certain the carriage didn't stop at the eastern gate? I know every lane in this village—why wouldn't the mud be disturbed there?\"\n\n5. \"Tell me again, how much was that particular loaf of bread? I need to check whether the bakery's been honest lately.\"",
+			"id": "b9b423ce99fb31c9",
+			"x": -217,
+			"y": 360,
+			"width": 467,
+			"height": 460,
+			"color": "6",
+			"nodeType": "content"
+		},
+		{
+			"type": "text",
+			"text": "\"\"Name: {{name}}\nLines:\n{{lines}}\"\"",
+			"id": "4f1b8e3bd87e5bd8",
+			"x": -222,
+			"y": 160,
+			"width": 294,
+			"height": 140,
+			"color": "6",
+			"nodeType": "content"
+		},
+		{
+			"type": "text",
+			"text": "Formatter nodes allow you to work with variables the same way you do with AI nodes, but without making an LLM call.",
+			"id": "b6560aee19ea758c",
+			"x": -180,
+			"y": -260,
+			"width": 394,
+			"height": 113,
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "You can use the output of formatter nodes the same way you use AI nodes.",
+			"id": "897ca9e72f35add4",
+			"x": -500,
+			"y": 385,
+			"width": 250,
+			"height": 195,
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "Now write a list of 5 lines they might say.",
+			"id": "7a909145058b7691",
+			"x": 0,
+			"y": 40,
+			"width": 250,
+			"height": 80,
+			"color": "4",
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "A content node wrapped in double double quotes (\"\") is a formatter node. They will not be overwritten.",
+			"id": "0be55ec8c78cd264",
+			"x": -500,
+			"y": 100,
+			"width": 250,
+			"height": 199,
+			"nodeType": "model"
+		},
+		{
+			"id": "da55e5e7475494cf",
+			"type": "text",
+			"text": ">  ",
+			"x": -820,
+			"y": -237,
+			"width": 250,
+			"height": 675,
+			"nodeType": "model"
+		}
+	],
+	"edges": [
+		{
+			"id": "3ba3954eb0260bb0",
+			"fromNode": "e2163e206cbda905",
+			"fromSide": "bottom",
+			"toNode": "7a909145058b7691",
+			"toSide": "top",
+			"linkType": "plain"
+		},
+		{
+			"id": "be08a31884ecc768",
+			"fromNode": "e2163e206cbda905",
+			"fromSide": "bottom",
+			"toNode": "4f1b8e3bd87e5bd8",
+			"toSide": "top",
+			"label": "name",
+			"linkType": "plain"
+		},
+		{
+			"id": "2f201d9220f6ef3f",
+			"fromNode": "7a909145058b7691",
+			"fromSide": "bottom",
+			"toNode": "4f1b8e3bd87e5bd8",
+			"toSide": "top",
+			"label": "lines",
+			"linkType": "plain"
+		},
+		{
+			"id": "f590014afea4fcd1",
+			"fromNode": "4f1b8e3bd87e5bd8",
+			"fromSide": "bottom",
+			"toNode": "b9b423ce99fb31c9",
+			"toSide": "top",
+			"linkType": "plain"
+		}
+	]
+}

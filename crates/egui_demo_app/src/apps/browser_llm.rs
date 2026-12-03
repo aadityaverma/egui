@@ -1,0 +1,44 @@
+use js_sys::Function;
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = webllm, catch, js_name = webllmSupported)]
+    pub fn supported() -> Result<js_sys::Promise, JsValue>;
+
+    #[wasm_bindgen(js_namespace = webllm, catch, js_name = initModel)]
+    pub fn init_model(
+        config_json: &str,
+        on_progress: &Function,
+    ) -> Result<js_sys::Promise, JsValue>;
+
+    #[wasm_bindgen(js_namespace = webllm, catch)]
+    pub fn generate(messages_json: &str, on_token: &Function) -> Result<js_sys::Promise, JsValue>;
+
+    /// Same JS `generate`, with the third argument the UI harness reads
+    /// (`{"ui":"json","constrain":true,...}`).
+    #[wasm_bindgen(js_namespace = webllm, catch, js_name = generate)]
+    pub fn generate_with(
+        messages_json: &str,
+        on_token: &Function,
+        options_json: &str,
+    ) -> Result<js_sys::Promise, JsValue>;
+
+    #[wasm_bindgen(js_namespace = webllm, catch, js_name = uiSystemPrompt)]
+    fn ui_system_prompt_js(profile: &str) -> Result<String, JsValue>;
+
+    #[wasm_bindgen(js_namespace = webllm, js_name = interruptGeneration)]
+    pub fn interrupt_generation();
+
+    #[wasm_bindgen(js_namespace = webllm, catch, js_name = unloadModel)]
+    pub fn unload_model() -> Result<js_sys::Promise, JsValue>;
+}
+
+/// The system prompt the harness prepends in UI mode, for read-only display.
+/// An older bridge without `uiSystemPrompt` yields a short explanation instead
+/// of an error.
+pub fn ui_system_prompt(profile: &str) -> String {
+    ui_system_prompt_js(profile).unwrap_or_else(|_| {
+        "(this bridge does not expose uiSystemPrompt; rebuild pocagi's JS)".to_owned()
+    })
+}

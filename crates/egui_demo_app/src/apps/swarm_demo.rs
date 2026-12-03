@@ -1,0 +1,970 @@
+//! The swarm demo screen: several chat sessions as draggable windows, a peer
+//! panel, and a task tree showing where work actually went.
+//!
+//! This module owns everything impure -- the clock, the transport, the browser's
+//! model -- so that [`super::swarm::agent`] and [`super::swarm::proto`] stay
+//! testable on the host.
+
+use super::swarm::{
+    agent::{Action, Agent, Completed, Inference, Job},
+    fallback::{Chain, TransportFactory, Unimplemented},
+    proto::{CloseReason, Envelope, Kind, TaskId, short},
+    transport::{SwarmTransport, TransportHealth, TransportKind, WsHub, default_hub_url},
+};
+use serde::{Deserialize, Serialize};
+
+/// One chat window on the demo screen.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Session {
+    id: usize,
+    title: String,
+    open: bool,
+    input: String,
+    #[serde(skip)]
+    log: Vec<Line>,
+    #[serde(skip)]
+    root_id: Option<TaskId>,
+}
+
+#[derive(Clone)]
+struct Line {
+    who: String,
+    text: String,
+    local: bool,
+}
+
+/// A node in the task tree: what was asked, who took it, how it ended.
+#[derive(Clone)]
+struct TaskNode {
+    root_id: TaskId,
+    task_id: TaskId,
+    parent: Option<TaskId>,
+    label: String,
+    by: Option<String>,
+    state: NodeState,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum NodeState {
+    Pending,
+    Answered,
+    Closed(CloseReason),
+}
+
+/// Browser-backed generation. On the host this is a stub so the screen can be
+/// developed and driven with `cargo run` without a browser or a model.
+struct LocalModel {
+    running: usize,
+    done: Vec<(TaskId, Completed)>,
+    /// Shared with the async init so the UI learns the model finished loading.
+    /// On the host there is nothing to load, so it starts ready.
+    ready: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Progress text while the model downloads, shown in the toolbar.
+    status: std::rc::Rc<std::cell::RefCell<String>>,
+    #[cfg(target_arch = "wasm32")]
+    inbox: std::rc::Rc<std::cell::RefCell<Vec<(TaskId, Completed)>>>,
+    /// Measured tokens/second from the last finished generation, carried out of
+    /// the async task. `GenQueue` owns the arithmetic so it is not duplicated.
+    rate: std::rc::Rc<std::cell::RefCell<crate::apps::llm::GenQueue>>,
+}
+
+impl LocalModel {
+    fn new() -> Self {
+        Self {
+            running: 0,
+            rate: Default::default(),
+            done: Vec::new(),
+            ready: std::rc::Rc::new(std::cell::Cell::new(cfg!(not(target_arch = "wasm32")))),
+            status: std::rc::Rc::new(std::cell::RefCell::new(
+                if cfg!(target_arch = "wasm32") {
+                    "model not loaded"
+                } else {
+                    "host stub"
+                }
+                .to_owned(),
+            )),
+            #[cfg(target_arch = "wasm32")]
+            inbox: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+        }
+    }
+
+    fn status(&self) -> String {
+        self.status.borrow().clone()
+    }
+
+    /// Download and load the model. Until this completes the peer gossips
+    /// `model_ready: false` and declines unaddressed work, which is correct --
+    /// a peer with no model must not claim tasks it cannot run.
+    #[cfg(target_arch = "wasm32")]
+    fn init(&mut self) {
+        use wasm_bindgen::{JsCast as _, closure::Closure};
+        use wasm_bindgen_futures::JsFuture;
+
+        if self.ready.get() || self.status.borrow().starts_with("loading") {
+            return;
+        }
+        *self.status.borrow_mut() = "loading model...".to_owned();
+
+        let ready = self.ready.clone();
+        let status = self.status.clone();
+        let progress_status = self.status.clone();
+
+        let on_progress = Closure::<dyn FnMut(String, f64)>::new(move |text: String, _f: f64| {
+            *progress_status.borrow_mut() = text;
+        });
+
+        wasm_bindgen_futures::spawn_local(async move {
+            match super::browser_llm::init_model(
+                &super::llm::ModelConfig::default().to_json(),
+                on_progress.as_ref().unchecked_ref(),
+            ) {
+                Ok(promise) => match JsFuture::from(promise).await {
+                    Ok(_) => {
+                        ready.set(true);
+                        *status.borrow_mut() = "model ready".to_owned();
+                    }
+                    Err(err) => *status.borrow_mut() = format!("model failed: {err:?}"),
+                },
+                Err(err) => *status.borrow_mut() = format!("model failed: {err:?}"),
+            }
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn init(&mut self) {}
+}
+
+impl Inference for LocalModel {
+    #[cfg(target_arch = "wasm32")]
+    fn start(&mut self, task_id: &str, job: Job, prompt: &str) {
+        use wasm_bindgen::{JsCast as _, closure::Closure};
+        use wasm_bindgen_futures::JsFuture;
+
+        self.running += 1;
+        let task_id = task_id.to_owned();
+        let inbox = self.inbox.clone();
+
+        let messages = serde_json::json!([
+            { "role": "system", "content": match job {
+                Job::Route => "You route tasks. Reply with ONLY the requested JSON.",
+                Job::Answer => "You are a helpful assistant.",
+            }},
+            { "role": "user", "content": prompt },
+        ]);
+        let request = messages.to_string();
+
+        let rate = self.rate.clone();
+
+        wasm_bindgen_futures::spawn_local(async move {
+            let collected = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+            let sink = collected.clone();
+            let on_token = Closure::<dyn FnMut(String)>::new(move |token: String| {
+                sink.borrow_mut().push_str(&token);
+            });
+
+            let outcome =
+                match super::browser_llm::generate(&request, on_token.as_ref().unchecked_ref()) {
+                    Ok(promise) => match JsFuture::from(promise).await {
+                        Ok(stats) => {
+                            // The bridge resolves with { elapsedMs, tokens };
+                            // without this the gossiped tok/s stays 0 forever
+                            // and capability routing has nothing to route on.
+                            let read = |key: &str| {
+                                js_sys::Reflect::get(&stats, &wasm_bindgen::JsValue::from_str(key))
+                                    .ok()
+                                    .and_then(|v| v.as_f64())
+                            };
+                            if let (Some(ms), Some(tokens)) = (read("elapsedMs"), read("tokens")) {
+                                let mut q = rate.borrow_mut();
+                                q.enqueue(0);
+                                q.start_next();
+                                q.finish(ms, tokens as u32);
+                            }
+                            Completed::Text(collected.borrow().clone())
+                        }
+                        Err(err) => Completed::Failed(format!("{err:?}")),
+                    },
+                    Err(err) => Completed::Failed(format!("{err:?}")),
+                };
+            inbox.borrow_mut().push((task_id, outcome));
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start(&mut self, task_id: &str, job: Job, prompt: &str) {
+        // Host stub: answer immediately so the screen is exercisable natively.
+        self.running += 1;
+        let text = match job {
+            Job::Route => r#"{"action":"answer"}"#.to_owned(),
+            Job::Answer => format!(
+                "[host stub] {}",
+                prompt.chars().take(80).collect::<String>()
+            ),
+        };
+        self.done.push((task_id.to_owned(), Completed::Text(text)));
+    }
+
+    fn poll(&mut self) -> Vec<(TaskId, Completed)> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut taken = std::mem::take(&mut *self.inbox.borrow_mut());
+            self.done.append(&mut taken);
+        }
+        let out = std::mem::take(&mut self.done);
+        self.running = self.running.saturating_sub(out.len());
+        out
+    }
+
+    fn load(&self) -> f32 {
+        // Two concurrent generations is enough to saturate a browser tab.
+        (self.running as f32 / 2.0).min(1.0)
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.get()
+    }
+
+    fn tok_per_s(&self) -> f32 {
+        // Never advertise a speed that has not been measured.
+        self.rate.borrow().tok_per_s().unwrap_or(0.0)
+    }
+}
+
+/// Builds each rung of the transport chain. Rungs A and C are declared but not
+/// built, and say so through [`Unimplemented`] rather than appearing to work.
+struct Rungs {
+    hub_url: String,
+    relay_addr: String,
+    signal_url: String,
+    peer_id: String,
+}
+
+impl TransportFactory for Rungs {
+    fn build(&mut self, kind: TransportKind) -> Box<dyn SwarmTransport> {
+        match kind {
+            TransportKind::WsHub => Box::new(WsHub::connect(&self.hub_url)),
+
+            #[cfg(target_arch = "wasm32")]
+            TransportKind::Libp2pRelay => Box::new(
+                super::swarm::libp2p_relay::Libp2pRelay::connect(&self.relay_addr),
+            ),
+
+            #[cfg(target_arch = "wasm32")]
+            TransportKind::WebRtcMesh => Box::new(super::swarm::webrtc_mesh::WebRtcMesh::connect(
+                &self.signal_url,
+                &self.peer_id,
+            )),
+
+            other => Box::new(Unimplemented::new(other)),
+        }
+    }
+}
+
+/// libp2p multiaddr for the relay.
+///
+/// Must be `/wss`, not `/tls/ws`: `libp2p-websocket-websys` matches only
+/// `Protocol::Ws` and `Protocol::Wss`, and silently fails to dial anything else.
+/// It must also be the TLS form, because the page is HTTPS and a plain `/ws`
+/// dial is blocked as mixed content -- which also surfaces only as a dial
+/// failure.
+fn default_relay_addr() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(host) = web_sys::window().and_then(|w| w.location().hostname().ok()) {
+            if !host.is_empty() {
+                return format!("/dns4/{host}/tcp/8443/wss");
+            }
+        }
+    }
+    "/ip4/127.0.0.1/tcp/9090/ws".to_owned()
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default)]
+pub struct SwarmDemo {
+    nickname: String,
+    hub_url: String,
+    relay_addr: String,
+    /// Signalling for transport C. Deliberately a different host from the one
+    /// serving this page -- see `webrtc_mesh`.
+    signal_url: String,
+    /// Which rung to begin on. Pinning A or C is how you demo a transport that
+    /// the chain would otherwise never reach, because B works.
+    start_kind: TransportKind,
+    sessions: Vec<Session>,
+    next_session_id: usize,
+
+    #[serde(skip)]
+    selected: Option<usize>,
+    #[serde(skip)]
+    agent: Option<Agent>,
+    #[serde(skip)]
+    model: Option<LocalModel>,
+    #[serde(skip)]
+    chain: Option<Chain>,
+    #[serde(skip)]
+    rungs: Option<Rungs>,
+    #[serde(skip)]
+    tree: Vec<TaskNode>,
+    #[serde(skip)]
+    status: String,
+    #[serde(skip)]
+    started_at_ms: f64,
+    #[serde(skip)]
+    jitter: f32,
+    #[serde(skip)]
+    last_now_ms: u64,
+}
+
+impl Default for SwarmDemo {
+    fn default() -> Self {
+        Self {
+            nickname: default_nickname(),
+            hub_url: default_hub_url().unwrap_or_else(|| "ws://127.0.0.1:8787/swarm".to_owned()),
+            relay_addr: default_relay_addr(),
+            signal_url: "wss://<mac>.<tailnet>.ts.net:8443/signal".to_owned(),
+            start_kind: TransportKind::WsHub,
+            sessions: vec![Session {
+                id: 1,
+                title: "session 1".to_owned(),
+                open: true,
+                input: "What is WebAssembly?".to_owned(),
+                log: Vec::new(),
+                root_id: None,
+            }],
+            next_session_id: 2,
+            selected: Some(0),
+            agent: None,
+            model: None,
+            chain: None,
+            rungs: None,
+            tree: Vec::new(),
+            status: "not connected".to_owned(),
+            started_at_ms: 0.0,
+            jitter: 0.37,
+            last_now_ms: 0,
+        }
+    }
+}
+
+fn default_nickname() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(win) = web_sys::window() {
+            if let Ok(Some(store)) = win.local_storage() {
+                if let Ok(Some(name)) = store.get_item("pocagi.swarm.nickname") {
+                    if !name.is_empty() {
+                        return name;
+                    }
+                }
+            }
+        }
+    }
+    "peer".to_owned()
+}
+
+/// Per-tab identity that survives a reload.
+///
+/// `sessionStorage`, not `localStorage`, is the right scope: localStorage is
+/// shared by every tab on an origin, so two tabs of the demo would claim the
+/// same `PeerId` and each would see the other as itself. sessionStorage is
+/// per-tab and survives refresh, which is what `@peer` needs to stay meaningful.
+fn persistent_peer_id() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::fmt::Write as _;
+        if let Some(win) = web_sys::window() {
+            if let Ok(Some(store)) = win.session_storage() {
+                if let Ok(Some(existing)) = store.get_item("pocagi.swarm.peer_id") {
+                    if !existing.is_empty() {
+                        return existing;
+                    }
+                }
+                let mut bytes = [0u8; 8];
+                if getrandom_03::fill(&mut bytes).is_ok() {
+                    let mut id = String::new();
+                    for b in bytes {
+                        let _ = write!(id, "{b:02x}");
+                    }
+                    let _ = store.set_item("pocagi.swarm.peer_id", &id);
+                    return id;
+                }
+            }
+        }
+        "unknown-peer".to_owned()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        format!("host{:04x}", std::process::id() & 0xFFFF)
+    }
+}
+
+impl SwarmDemo {
+    fn now_ms(&self, ctx: &egui::Context) -> u64 {
+        // egui's monotonic time, offset so the value is a plausible clock.
+        (self.started_at_ms + ctx.input(|i| i.time) * 1000.0) as u64
+    }
+
+    fn connect(&mut self) {
+        let peer_id = persistent_peer_id();
+        self.agent = Some(Agent::new(
+            peer_id.clone(),
+            self.nickname.clone(),
+            // Must match what is actually loaded: peers route on this.
+            super::llm::ModelConfig::default().model_id,
+        ));
+        self.model = Some(LocalModel::new());
+        let mut rungs = Rungs {
+            hub_url: self.hub_url.clone(),
+            relay_addr: self.relay_addr.clone(),
+            signal_url: self.signal_url.clone(),
+            peer_id: peer_id.clone(),
+        };
+        self.chain = Some(Chain::start_at(self.start_kind, &mut rungs));
+        self.rungs = Some(rungs);
+        self.status = "connecting".to_owned();
+    }
+
+    /// Advance the swarm one frame.
+    fn pump(&mut self, ctx: &egui::Context) {
+        let now = self.now_ms(ctx);
+        self.last_now_ms = now;
+        let (Some(agent), Some(model), Some(chain), Some(rungs)) = (
+            self.agent.as_mut(),
+            self.model.as_mut(),
+            self.chain.as_mut(),
+            self.rungs.as_mut(),
+        ) else {
+            return;
+        };
+
+        // A dead rung escalates to the next one rather than sitting there.
+        if let Some(moved_to) = chain.maybe_escalate(rungs) {
+            log::warn!("swarm transport escalated to {}", moved_to.label());
+        }
+        let transport = chain.active();
+
+        let mut actions = Vec::new();
+        for env in transport.drain() {
+            // Record inbound tasks too, not just ones we publish: otherwise a
+            // peer doing all the work shows an empty task tree.
+            Self::note_publish(&mut self.tree, &env);
+            actions.extend(agent.on_envelope(env, model, now, self.jitter));
+        }
+        actions.extend(agent.tick(model, now));
+
+        for action in actions {
+            match action {
+                Action::Publish(env) => {
+                    Self::note_publish(&mut self.tree, &env);
+                    transport.publish(&env);
+                }
+                Action::Show {
+                    root_id,
+                    task_id,
+                    by,
+                    text,
+                } => {
+                    Self::note_result(&mut self.tree, &task_id, &by);
+                    for session in &mut self.sessions {
+                        if session.root_id.as_deref() == Some(root_id.as_str()) {
+                            session.log.push(Line {
+                                who: short(&by),
+                                text: text.clone(),
+                                local: by == agent.peer_id,
+                            });
+                        }
+                    }
+                }
+                Action::Closed { root_id, reason } => {
+                    for node in &mut self.tree {
+                        if node.root_id == root_id {
+                            node.state = NodeState::Closed(reason);
+                        }
+                    }
+                    for session in &mut self.sessions {
+                        if session.root_id.as_deref() == Some(root_id.as_str()) {
+                            session.log.push(Line {
+                                who: "swarm".to_owned(),
+                                text: format!("— closed: {reason:?}"),
+                                local: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let live_name = transport.name();
+        let health = transport.health();
+        let kind = chain.kind();
+        let tried = chain.exhausted().len();
+        self.status = match health {
+            TransportHealth::Connecting => format!("connecting via {live_name}"),
+            TransportHealth::Up { peers } => {
+                let via = if tried == 0 {
+                    String::new()
+                } else {
+                    format!(" (after {tried} failed)")
+                };
+                format!("{} [{live_name}] · members {peers}{via}", kind.label())
+            }
+            TransportHealth::Down { reason } => {
+                format!("{} down: {reason}", kind.label())
+            }
+        };
+        // Without this, escalating past a rung discards the only explanation of
+        // what actually went wrong.
+        if !chain.exhausted().is_empty() {
+            let trail = chain
+                .exhausted()
+                .iter()
+                .map(|(k, why)| format!("{}: {why}", k.label()))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            self.status = format!("{} — tried {trail}", self.status);
+        }
+
+        // Keep gossip and generation flowing without user input.
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
+    fn note_publish(tree: &mut Vec<TaskNode>, env: &Envelope) {
+        if env.kind != Kind::Task {
+            return;
+        }
+        if tree.iter().any(|n| n.task_id == env.task_id) {
+            return;
+        }
+        let label = super::swarm::agent::task_text(&env.payload).unwrap_or_default();
+        tree.push(TaskNode {
+            root_id: env.root_id.clone(),
+            task_id: env.task_id.clone(),
+            parent: env.path.last().cloned().filter(|_| env.hops > 0),
+            label: label.chars().take(60).collect(),
+            by: None,
+            state: NodeState::Pending,
+        });
+    }
+
+    fn note_result(tree: &mut [TaskNode], task_id: &str, by: &str) {
+        if let Some(node) = tree.iter_mut().find(|n| n.task_id == task_id) {
+            node.by = Some(short(by));
+            if node.state == NodeState::Pending {
+                node.state = NodeState::Answered;
+            }
+        }
+    }
+
+    /// Resolve a leading `@mention` in the input, returning the target peer and
+    /// the remaining prompt text.
+    fn split_mention(&self, input: &str) -> (Option<String>, String) {
+        let trimmed = input.trim_start();
+        if !trimmed.starts_with('@') {
+            return (None, input.to_owned());
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let mention = parts.next().unwrap_or_default();
+        let rest = parts.next().unwrap_or_default().to_owned();
+
+        match self.agent.as_ref().and_then(|a| a.peers.resolve(mention)) {
+            Some(peer) => (Some(peer.peer_id.clone()), rest),
+            // An unresolved mention is left in the text rather than silently
+            // broadcast, so a typo is visible instead of quietly changing meaning.
+            None => (None, input.to_owned()),
+        }
+    }
+
+    fn send(&mut self, index: usize, ctx: &egui::Context) {
+        let now = self.now_ms(ctx);
+        let Some(session) = self.sessions.get(index) else {
+            return;
+        };
+        let raw = session.input.clone();
+        if raw.trim().is_empty() {
+            return;
+        }
+        let (target, text) = self.split_mention(&raw);
+        if text.trim().is_empty() {
+            return;
+        }
+
+        let Some(agent) = self.agent.as_mut() else {
+            return;
+        };
+        let actions = agent.submit(text.clone(), target.clone(), now);
+
+        let mut root_id = None;
+        for action in &actions {
+            if let Action::Publish(env) = action {
+                root_id = Some(env.root_id.clone());
+                Self::note_publish(&mut self.tree, env);
+                if let Some(chain) = self.chain.as_mut() {
+                    chain.active().publish(env);
+                }
+            }
+        }
+
+        if let Some(session) = self.sessions.get_mut(index) {
+            session.root_id = root_id;
+            session.log.push(Line {
+                who: "you".to_owned(),
+                text: match &target {
+                    Some(peer) => format!("@{} {text}", short(peer)),
+                    None => text,
+                },
+                local: true,
+            });
+            session.input.clear();
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if self.started_at_ms == 0.0 {
+            // Any stable epoch-ish base; only differences matter.
+            self.started_at_ms = 1_700_000_000_000.0;
+        }
+        self.pump(&ctx);
+
+        egui::Panel::right("swarm_peers")
+            .resizable(true)
+            .default_size(240.0)
+            .show(ui, |ui| self.peer_panel(ui));
+
+        egui::Panel::top("swarm_bar").show(ui, |ui| self.toolbar(ui, &ctx));
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(
+                    "Chat windows are draggable and resizable. Click one to select it; \
+                     type @peer to address a specific browser.",
+                )
+                .small()
+                .weak(),
+            );
+            let style = ui.style().clone();
+            self.session_windows(&ctx, &style);
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Swarm");
+            ui.separator();
+
+            if self.agent.is_none() {
+                ui.label("nickname:");
+                ui.add(egui::TextEdit::singleline(&mut self.nickname).desired_width(110.0));
+                ui.label("hub:");
+                ui.add(egui::TextEdit::singleline(&mut self.hub_url).desired_width(200.0));
+                egui::ComboBox::from_id_salt("swarm_start_kind")
+                    .selected_text(self.start_kind.label())
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for kind in TransportKind::FALLBACK_ORDER {
+                            ui.selectable_value(&mut self.start_kind, kind, kind.label());
+                        }
+                    });
+                match self.start_kind {
+                    TransportKind::Libp2pRelay => {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.relay_addr).desired_width(240.0),
+                        );
+                    }
+                    TransportKind::WebRtcMesh => {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.signal_url).desired_width(300.0),
+                        );
+                    }
+                    TransportKind::WsHub => {}
+                }
+                if ui.button("Join swarm").clicked() {
+                    self.connect();
+                }
+            } else {
+                let live = self
+                    .chain
+                    .as_mut()
+                    .is_some_and(|c| c.active().health().is_up());
+                let colour = if live {
+                    egui::Color32::from_rgb(0x2e, 0xa0, 0x43)
+                } else {
+                    egui::Color32::from_rgb(0xb5, 0x4d, 0x00)
+                };
+                ui.colored_label(colour, if live { "●" } else { "○" });
+                ui.label(&self.status);
+                ui.separator();
+
+                // A peer with no model gossips model_ready:false and declines
+                // unaddressed work, so this is the gate on being useful.
+                let model_ready = self.model.as_ref().is_some_and(|m| m.is_ready());
+                let model_status = self
+                    .model
+                    .as_ref()
+                    .map(LocalModel::status)
+                    .unwrap_or_default();
+                if model_ready {
+                    ui.colored_label(egui::Color32::from_rgb(0x2e, 0xa0, 0x43), "model ready");
+                } else {
+                    if ui.button("Load model").clicked() {
+                        if let Some(model) = self.model.as_mut() {
+                            model.init();
+                        }
+                    }
+                    ui.weak(model_status);
+                }
+
+                ui.separator();
+                if ui.button("+ session").clicked() {
+                    let id = self.next_session_id;
+                    self.next_session_id += 1;
+                    self.sessions.push(Session {
+                        id,
+                        title: format!("session {id}"),
+                        open: true,
+                        input: String::new(),
+                        log: Vec::new(),
+                        root_id: None,
+                    });
+                }
+                if ui.button("Leave").clicked() {
+                    self.agent = None;
+                    self.chain = None;
+                    self.rungs = None;
+                    self.model = None;
+                    self.status = "not connected".to_owned();
+                }
+            }
+            let _ = ctx;
+        });
+    }
+
+    fn peer_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Peers");
+        ui.separator();
+
+        let Some(agent) = self.agent.as_ref() else {
+            ui.weak("join the swarm to discover peers");
+            return;
+        };
+
+        ui.label(
+            egui::RichText::new(format!("you: {}#{}", agent.nickname, short(&agent.peer_id)))
+                .strong(),
+        );
+        ui.separator();
+
+        let now = self.last_now_ms;
+        let peers = agent.peers.sorted();
+        if peers.is_empty() {
+            ui.weak("no peers yet — open this page in another browser");
+        }
+        for peer in peers {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(peer.label()).strong());
+                    if peer.model_ready {
+                        ui.colored_label(egui::Color32::from_rgb(0x2e, 0xa0, 0x43), "ready");
+                    } else {
+                        ui.weak("loading");
+                    }
+                    // A peer saturated by a model download stops gossiping. Say
+                    // "quiet", not nothing -- vanishing reads as a broken swarm.
+                    if peer.is_stale(now) {
+                        ui.colored_label(egui::Color32::from_rgb(0xb5, 0x4d, 0x00), "quiet");
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "load {:.0}% · {:.1} tok/s",
+                        peer.load * 100.0,
+                        peer.tok_per_s
+                    ))
+                    .small()
+                    .weak(),
+                );
+            });
+        }
+
+        ui.separator();
+        ui.heading("Tasks");
+        egui::ScrollArea::vertical()
+            .id_salt("swarm_tree")
+            .max_height(260.0)
+            .show(ui, |ui| {
+                if self.tree.is_empty() {
+                    ui.weak("no tasks yet");
+                }
+                for node in &self.tree {
+                    let indent = if node.parent.is_some() { 16.0 } else { 0.0 };
+                    ui.horizontal(|ui| {
+                        ui.add_space(indent);
+                        let (mark, colour) = match node.state {
+                            NodeState::Pending => ("…", egui::Color32::GRAY),
+                            NodeState::Answered => ("✓", egui::Color32::from_rgb(0x2e, 0xa0, 0x43)),
+                            NodeState::Closed(_) => {
+                                ("■", egui::Color32::from_rgb(0x6a, 0x6a, 0x6a))
+                            }
+                        };
+                        ui.colored_label(colour, mark);
+                        ui.label(egui::RichText::new(&node.label).small());
+                        if let Some(by) = &node.by {
+                            ui.weak(egui::RichText::new(format!("by {by}")).small());
+                        }
+                    });
+                }
+            });
+    }
+
+    fn session_windows(&mut self, ctx: &egui::Context, style: &egui::Style) {
+        let mut to_send: Option<usize> = None;
+        let mut selected = self.selected;
+        let peer_labels: Vec<String> = self
+            .agent
+            .as_ref()
+            .map(|a| a.peers.sorted().iter().map(|p| p.label()).collect())
+            .unwrap_or_default();
+
+        for index in 0..self.sessions.len() {
+            let (id, title, mut open) = {
+                let s = &self.sessions[index];
+                (s.id, s.title.clone(), s.open)
+            };
+            let is_selected = selected == Some(index);
+
+            // This egui does not parse the "##id" title suffix, so the id is
+            // set explicitly and the title stays human-readable.
+            egui::Window::new(title.clone())
+                .id(egui::Id::new(("swarm-session", id)))
+                .open(&mut open)
+                .resizable(true)
+                .collapsible(true)
+                .default_width(330.0)
+                .default_height(260.0)
+                .default_pos(egui::pos2(
+                    40.0 + 28.0 * index as f32,
+                    90.0 + 26.0 * index as f32,
+                ))
+                .frame(egui::Frame::window(style).stroke(if is_selected {
+                    egui::Stroke::new(2.0, egui::Color32::from_rgb(0x3b, 0x82, 0xf6))
+                } else {
+                    style.visuals.window_stroke
+                }))
+                .show(ctx, |ui| {
+                    if ui.response().clicked() || ui.response().gained_focus() {
+                        selected = Some(index);
+                    }
+
+                    egui::ScrollArea::vertical()
+                        .id_salt(("swarm_log", id))
+                        .max_height(150.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &self.sessions[index].log {
+                                let who = egui::RichText::new(format!("{}: ", line.who))
+                                    .strong()
+                                    .color(if line.local {
+                                        egui::Color32::from_rgb(0x3b, 0x82, 0xf6)
+                                    } else {
+                                        egui::Color32::from_rgb(0x2e, 0xa0, 0x43)
+                                    });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(who);
+                                    ui.label(&line.text);
+                                });
+                            }
+                        });
+
+                    ui.separator();
+
+                    // `@` completion: show matching peers as you type a mention.
+                    // Showing/hiding this row while the user types reflows the
+                    // window under the caret and mangles the input, so the row is
+                    // always present and merely empty when not completing.
+                    let typing_mention = {
+                        let input = &self.sessions[index].input;
+                        input.trim_start().starts_with('@') && !input.contains(char::is_whitespace)
+                    };
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(18.0);
+                        if !typing_mention || peer_labels.is_empty() {
+                            ui.weak(egui::RichText::new("type @ to address a peer").small());
+                        }
+                    });
+                    if typing_mention && !peer_labels.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            let needle = self.sessions[index]
+                                .input
+                                .trim_start()
+                                .trim_start_matches('@')
+                                .to_lowercase();
+                            for label in peer_labels
+                                .iter()
+                                .filter(|l| l.to_lowercase().starts_with(&needle))
+                            {
+                                if ui.small_button(label).clicked() {
+                                    self.sessions[index].input = format!("@{label} ");
+                                }
+                            }
+                        });
+                    }
+
+                    let send_now = ui
+                        .horizontal(|ui| {
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(&mut self.sessions[index].input)
+                                    .hint_text("ask, or @peer to address one browser")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if edit.changed() || edit.has_focus() {
+                                selected = Some(index);
+                            }
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        })
+                        .inner;
+
+                    let clicked = ui
+                        .horizontal(|ui| {
+                            let go = ui
+                                .add_enabled(self.agent.is_some(), egui::Button::new("Send"))
+                                .clicked();
+                            if let Some(root) = self.sessions[index].root_id.clone() {
+                                if ui.button("Stop").clicked() {
+                                    if let Some(agent) = self.agent.as_mut() {
+                                        for action in agent.cancel(&root) {
+                                            if let Action::Publish(env) = action {
+                                                if let Some(c) = self.chain.as_mut() {
+                                                    c.active().publish(&env);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            go
+                        })
+                        .inner;
+
+                    if send_now || clicked {
+                        to_send = Some(index);
+                    }
+                });
+
+            self.sessions[index].open = open;
+        }
+
+        self.selected = selected;
+        self.sessions.retain(|s| s.open);
+
+        if let Some(index) = to_send {
+            self.send(index, ctx);
+        }
+    }
+}
+
+impl crate::DemoApp for SwarmDemo {
+    fn demo_ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.ui(ui);
+    }
+}

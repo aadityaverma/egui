@@ -45,14 +45,26 @@ x11 = ["eframe/x11"]
 eframe = { workspace = true, default-features = false, features = ["web_screen_reader"] }
 egui = { workspace = true, features = ["callstack", "default"] }
 egui_demo_lib = { workspace = true, features = ["default", "jiff"] }
-egui_extras = { workspace = true, features = ["default", "image"] }
+# `serde` is required once egui_graphs/egui_plot turn on egui's `serde`: egui_extras' date-picker
+# state is then stored with `get_persisted`, which demands `Serialize`.
+egui_extras = { workspace = true, features = ["default", "image", "serde"] }
+# Charts and graphs for generated UI (see pocagi/docs/viz-element-map.md).
+# egui_plot 0.36 and egui_graphs 0.31 are the releases that target egui 0.35.
+egui_plot = "0.36"
+egui_graphs = "0.31"
+petgraph = { version = "0.8", default-features = false }
+rust-sugiyama = "0.4"
 image = { workspace = true, default-features = false, features = [
   # Ensure we can display the test images
   "png",
 ] }
+ewebsock = "0.8"
 jiff = { workspace = true, features = ["std", "tz-system", "js"] }
 log.workspace = true
 profiling.workspace = true
+# Not wasm-only: the swarm protocol carries its own serialization and is
+# unit-tested on the host, where the browser transports do not exist.
+serde_json = "1.0"
 
 # Optional dependencies:
 accesskit = { workspace = true, optional = true }
@@ -83,7 +95,44 @@ rfd = { workspace = true, optional = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys.workspace = true
+js-sys = "0.3"
+serde_json = "1.0"
+serde = { workspace = true, features = ["derive"] }
+web-sys = { workspace = true, features = [
+  "BroadcastChannel",
+  "MessageEvent",
+  # Transport C: WebRTC data channels, negotiated over an off-VPS signalling
+  # WebSocket so it does not share a failure domain with the hub.
+  "RtcConfiguration",
+  "RtcDataChannel",
+  "RtcDataChannelEvent",
+  "RtcDataChannelInit",
+  "RtcDataChannelState",
+  "RtcIceCandidate",
+  "RtcIceCandidateInit",
+  "RtcIceServer",
+  "RtcPeerConnection",
+  "RtcPeerConnectionIceEvent",
+  "RtcSdpType",
+  "RtcSessionDescriptionInit",
+  "WebSocket",
+  "BinaryType",
+  "CloseEvent",
+  "ErrorEvent",
+] }
+libp2p = { version = "0.53", default-features = false, features = ["macros", "noise", "yamux", "websocket-websys", "floodsub", "ping", "ed25519"] }
+futures = "0.3"
+# libp2p pulls `instant`, which on wasm emits a bare `env.now` import unless its
+# wasm-bindgen feature is on. That unresolved import makes wasm-bindgen emit
+# `require("env")`, which throws in a browser and kills the whole app at boot.
+instant = { version = "0.1", features = ["wasm-bindgen"] }
+# libp2p's idle-connection timer is a futures-timer Delay. Without this feature
+# it falls through to std::time::Instant, which panics outright on wasm32
+# ("time not implemented on this platform"). Pinned because 3.0.4's wasm-bindgen
+# feature requires a gloo-timers version that was never published.
+futures-timer = { version = "=3.0.2", features = ["wasm-bindgen"] }
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["eframe", "snapshot", "wgpu"] }

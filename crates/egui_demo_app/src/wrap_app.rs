@@ -85,7 +85,6 @@ impl DemoApp for ColorTestApp {
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub enum Anchor {
-    #[default]
     Demo,
 
     EasyMarkEditor,
@@ -100,6 +99,20 @@ pub enum Anchor {
 
     #[cfg(any(feature = "glow", feature = "wgpu"))]
     Custom3d,
+
+    P2pChat,
+
+    /// pocagi.com lands here: the LLM chat is the product, the rest are demos.
+    #[default]
+    LlmChat,
+
+    /// Cross-browser swarm: several chat sessions plus the peers and task tree.
+    Swarm,
+
+    /// Aditya's CV; adityav.dev lands here (see `apps::cv_app::host_lands_on_cv`).
+    Cv,
+
+    Flows,
 
     /// Rendering test
     Rendering,
@@ -116,6 +129,11 @@ impl Anchor {
             Self::Clock,
             #[cfg(any(feature = "glow", feature = "wgpu"))]
             Self::Custom3d,
+            Self::LlmChat,
+            Self::P2pChat,
+            Self::Swarm,
+            Self::Cv,
+            Self::Flows,
             Self::Rendering,
         ]
     }
@@ -170,6 +188,21 @@ pub struct State {
 
     pub clock: FractalClockApp,
 
+    chat: crate::apps::ChatApp,
+
+    /// Generative-UI sessions, drawn over the Demos tab.
+    /// Skipped for persistence: the transcript holds widget state that is not
+    /// serde-serializable yet.
+    pocagi_sessions: crate::apps::pocagi_sessions::app::SessionsApp,
+
+    #[cfg_attr(feature = "serde", serde(skip))]
+    flows: crate::apps::llm::flow::FlowView,
+
+    swarm: crate::apps::SwarmDemo,
+
+    cv: crate::apps::CvApp,
+
+    p2p_chat: crate::apps::P2pChatApp,
     rendering_test: ColorTestApp,
 
     selected_anchor: Anchor,
@@ -212,6 +245,18 @@ impl WrapApp {
             slf.state = state;
         }
 
+        // adityav.dev opens on the CV. An explicit `#anchor` in the URL still wins:
+        // `ui()` applies the hash on every frame, after this.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let location = &cc.integration_info.web_info.location;
+            if location.hash.trim_start_matches('#').is_empty()
+                && crate::apps::cv_app::host_lands_on_cv(&location.hostname)
+            {
+                slf.state.selected_anchor = Anchor::Cv;
+            }
+        }
+
         slf
     }
 
@@ -220,7 +265,7 @@ impl WrapApp {
     ) -> impl Iterator<Item = (&'static str, Anchor, &mut dyn DemoApp)> {
         let mut vec = vec![
             (
-                "✨ Demos",
+                "✨ Pocagi Demos",
                 Anchor::Demo,
                 &mut self.state.demo as &mut dyn DemoApp,
             ),
@@ -241,12 +286,28 @@ impl WrapApp {
                 Anchor::Clock,
                 &mut self.state.clock as &mut dyn DemoApp,
             ),
+            (
+                "💬 P2P Chat",
+                Anchor::P2pChat,
+                &mut self.state.p2p_chat as &mut dyn DemoApp,
+            ),
             #[cfg(feature = "image_viewer")]
             (
                 "🖼 Image Viewer",
                 Anchor::ImageViewer,
                 &mut self.state.image_viewer as &mut dyn DemoApp,
             ),
+            (
+                "🤖 LLM Chat",
+                Anchor::LlmChat,
+                &mut self.state.chat as &mut dyn DemoApp,
+            ),
+            (
+                "🕸 Swarm",
+                Anchor::Swarm,
+                &mut self.state.swarm as &mut dyn DemoApp,
+            ),
+            ("📄 CV", Anchor::Cv, &mut self.state.cv as &mut dyn DemoApp),
         ];
 
         #[cfg(any(feature = "glow", feature = "wgpu"))]
@@ -257,6 +318,12 @@ impl WrapApp {
                 custom3d as &mut dyn DemoApp,
             ));
         }
+
+        vec.push((
+            "🕸 Flows",
+            Anchor::Flows,
+            &mut self.state.flows as &mut dyn DemoApp,
+        ));
 
         vec.push((
             "🎨 Rendering test",
@@ -421,6 +488,13 @@ impl WrapApp {
             if anchor == selected_anchor || ui.memory(|mem| mem.everything_is_visible()) {
                 app.demo_ui(ui, frame);
             }
+        }
+
+        // Drawn explicitly rather than registered in `apps_iter_mut`: that
+        // iterator also builds the tab bar, so a second entry on Anchor::Demo
+        // would add a duplicate tab button pointing at the same anchor.
+        if selected_anchor == Anchor::Demo {
+            self.state.pocagi_sessions.ui(ui);
         }
     }
 

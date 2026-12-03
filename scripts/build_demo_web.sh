@@ -78,7 +78,7 @@ rm -f "${FINAL_WASM_PATH}"
 echo "Building rust…"
 
 (cd crates/$CRATE_NAME &&
-  cargo build \
+  RUSTFLAGS="--cfg getrandom_backend=\"wasm_js\"" cargo build \
     ${BUILD_FLAGS} \
     --quiet \
     --lib \

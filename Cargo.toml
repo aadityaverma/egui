@@ -18,7 +18,7 @@ members = [
   "examples/*",
   "tests/*",
 
-  "xtask",
+  "xtask", "web_demo/chat_server",
 ]
 
 [workspace.package]
@@ -389,3 +389,13 @@ map_unwrap_or = "allow" # so is this one
 self_named_module_files = "allow" # Disabled waiting on https://github.com/rust-lang/rust-clippy/issues/9602
 significant_drop_tightening = "allow" # Too many false positives
 wildcard_imports = "allow" # `use crate::*` is useful to avoid merge conflicts when adding/removing imports
+
+# Third-party egui widgets (egui_plot, egui_graphs) depend on the *registry* egui.
+# Patch every egui crate to this checkout so the whole build has exactly one egui;
+# otherwise their `Ui` and ours are different types and nothing links up.
+[patch.crates-io]
+ecolor = { path = "crates/ecolor" }
+egui = { path = "crates/egui" }
+emath = { path = "crates/emath" }
+epaint = { path = "crates/epaint" }
+epaint_default_fonts = { path = "crates/epaint_default_fonts" }

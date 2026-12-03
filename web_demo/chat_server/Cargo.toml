@@ -1,0 +1,14 @@
+[package]
+name = "chat_server"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+futures-util = "0.3.33"
+tokio = { workspace = true, features = ["full"] }
+tokio-tungstenite = "0.30.0"
+
+[lints]
+workspace = true

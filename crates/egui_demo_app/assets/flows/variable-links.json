@@ -1,0 +1,306 @@
+{
+	"nodes": [
+		{
+			"type": "group",
+			"id": "4dd63eded63256f2",
+			"x": -172,
+			"y": 240,
+			"width": 665,
+			"height": 460,
+			"label": "Multiple variables",
+			"nodeType": "group"
+		},
+		{
+			"type": "group",
+			"id": "d83444fe5b49fb2c",
+			"x": -160,
+			"y": 800,
+			"width": 653,
+			"height": 463,
+			"label": "Between call nodes",
+			"nodeType": "group"
+		},
+		{
+			"type": "group",
+			"id": "c409a28317a5ae26",
+			"x": 11,
+			"y": -360,
+			"width": 294,
+			"height": 510,
+			"label": "Variables",
+			"nodeType": "group"
+		},
+		{
+			"type": "text",
+			"text": "Pannetone",
+			"id": "0d48f7722e5db52e",
+			"x": 31,
+			"y": -340,
+			"width": 250,
+			"height": 60,
+			"color": "6",
+			"nodeType": "content"
+		},
+		{
+			"type": "text",
+			"text": "The label of the arrow names the variable, and you can inject it into an AI node using the format \"{{variable name}}\"",
+			"id": "1a3b5db348375dba",
+			"x": -380,
+			"y": -199,
+			"width": 371,
+			"height": 119,
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "How do you make {{dessert}}?",
+			"id": "10cedae5ccf81664",
+			"x": 31,
+			"y": -180,
+			"width": 250,
+			"height": 60,
+			"color": "4",
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "\nThe quintessential Italian pastry! Making pannetone is a relatively straightforward process that requires some time and patience, but the end result is worth it. Here's a step-by-step guide to help you create delicious homemade pannetone:\n\n**Ingredients:**\n\nFor the dough:\n\n* 2 cups all-purpose flour (preferably \"00\" or caputo flour)\n* 1 tsp salt\n* 1/4 cup cold unsalted butter, cut into small pieces\n* 1 large egg, beaten (for egg wash)\n* 1/2 teaspoon active dry yeast\n\nFor the glaze:\n\n* 1/2 cup powdered sugar\n* 2 tablespoons unsalted butter, softened\n\n**Equipment:**\n\n* Large mixing bowl\n* Measuring cups and spoons\n* Pastry brush or piping bag\n* Rolling pin\n* Lightly floured surface for rolling out the dough\n\n**Step-by-Step Instructions:**\n\n1. **Make the Dough:** In a large mixing bowl, combine flour and salt. Make a well in the center and add the cold butter pieces. Use your hands or a pastry blender to work the butter into the flour until the mixture resembles coarse crumbs with some larger pea-sized pieces of butter remaining.\n2. **Add the Egg:** Whisk in the beaten egg, yeast, and water (about 1/4 cup) until the dough comes together in a shaggy mass. Be careful not to overmix, as this can lead to a dense pannetone.\n3. **Knead the Dough:** Turn the dough out onto a lightly floured surface and knead for about 10 minutes, until the dough becomes smooth and elastic. You can also use a stand mixer with a dough hook attachment to knead the dough.\n4. **First Rise:** Place the dough in a lightly oiled bowl, cover it with plastic wrap or a damp cloth, and let it rise in a warm, draft-free place for about 1 hour, or until it has doubled in size.\n5. **Punch Down and Shape:** After the first rise, punch down the dough to release any air bubbles. Divide the dough into 4 equal pieces and shape each piece into a long rectangle, about 8-10 inches wide and 1/2 inch thick.\n6. **Second Rise:** Place the shaped rectangles on a baking sheet lined with parchment paper, leaving about 1 inch of space between each pastry. Cover the palettes with plastic wrap or a damp cloth and let them rise for another 30-45 minutes, or until they have puffed up slightly.\n7. **Shape into Pannetone:** Preheat your oven to 425°F (220°C). Use a rolling pin to roll out each pastry rectangle into a long, thin rectangle about 1/8 inch thick. Then, carefully lift the edges of the dough and fold the pannetone in half lengthwise, like a letter. Place the folded pannetone on a parchment-lined baking sheet or pizza stone.\n8. **Bake:** Bake the pannetone for 30-40 minutes, or until it is golden brown and sounds hollow when tapped on the bottom. Rotate the baking sheet halfway through to ensure even cooking.\n9. **Glaze (Optional):** Once the pannetone is fully cooked, brush the top with the beaten egg for a shiny glaze. You can also add a drizzle of powdered sugar and butter for added flavor and texture.\n10. **Cool:** Allow the pannetone to cool on a wire rack for at least 30 minutes before slicing and serving.\n\n**Tips and Variations:**\n\n* Use a cast-iron skillet or a hot plate to cook the pannetone, as this will give it a more rustic, wood-fired flavor.\n* Add flavorings like herbs (e.g., thyme or rosemary), spices (e.g., nutmeg or cinnamon), or cheese (e.g., Parmesan) to the dough for added depth of flavor.\n* For a more golden brown crust, brush the pannetone with a mixture of melted butter and water before baking.\n* Try using different types of flour, such as whole wheat or rye, for a unique flavor profile.\n\nWith these steps and tips, you're ready to create delicious homemade pannetone that will impress your family and friends!",
+			"id": "5cf958d72a55d52d",
+			"x": 32,
+			"y": -24,
+			"width": 250,
+			"height": 154,
+			"color": "6",
+			"nodeType": "content"
+		},
+		{
+			"type": "text",
+			"text": "Labeling an arrow makes it a variable you can access in AI nodes.",
+			"id": "db8924f8ddaaa08e",
+			"x": -13,
+			"y": -520,
+			"width": 330,
+			"height": 86,
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "Hannibal",
+			"id": "b2aa8b695a7b7774",
+			"x": -152,
+			"y": 260,
+			"width": 250,
+			"height": 60,
+			"color": "6",
+			"nodeType": "content"
+		},
+		{
+			"type": "text",
+			"text": "Elephants",
+			"id": "c23271f22630c4a9",
+			"x": 223,
+			"y": 260,
+			"width": 250,
+			"height": 60,
+			"color": "6",
+			"nodeType": "content"
+		},
+		{
+			"type": "text",
+			"text": "What connects {{a}} and {{b}}?",
+			"id": "4f84654825f9df4c",
+			"x": 34,
+			"y": 420,
+			"width": 293,
+			"height": 75,
+			"color": "4",
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "You can name and inject the output of AI nodes the same way.",
+			"id": "835c4e523796df6e",
+			"x": -500,
+			"y": 915,
+			"width": 320,
+			"height": 80,
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "Rate this limerick:\n{{limerick}}",
+			"id": "25d842fe884f4e78",
+			"x": -140,
+			"y": 995,
+			"width": 250,
+			"height": 60,
+			"color": "4",
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "Respond with a limerick about Flows",
+			"id": "1714bc9f52099a91",
+			"x": -140,
+			"y": 820,
+			"width": 250,
+			"height": 60,
+			"color": "4",
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "\nHannibal is famous for his cunning tactics against elephants in battles, particularly in the Punic Wars with Rome.",
+			"id": "84fb2c8243704c1a",
+			"x": 55,
+			"y": 550,
+			"width": 250,
+			"height": 130,
+			"color": "6",
+			"nodeType": "content"
+		},
+		{
+			"type": "text",
+			"text": "\nI rate the limerick as follows:\n\n1. Imagery: The limerick has some nice imagery - \"sweet little tasty treat\" and \"giggle so loud.\" This helps create a vivid image in the reader's mind and makes them more likely to enjoy reading it.\n2. Rhythm and meter: The rhyme scheme of this limerick is ABAB, which is a common pattern for this type of poem. It also follows a consistent meter with 10 syllables per line.\n3. Repetition: The word \"tasty\" is repeated three times throughout the poem, making it stand out and add to its charm.\n4. Theme: The theme of enjoying a delicious treat that everyone cannot resist is relatable and appealing to most people. This makes the limerick funny and enjoyable for readers.\n5. Overall effectiveness: Overall, this limerick effectively communicates its message and conveys a sense of humor through its use of imagery, rhyme, and repetition. It is likely to be enjoyed by readers who appreciate good poetry with a light-hearted theme.",
+			"id": "13cde1cb12272304",
+			"x": -140,
+			"y": 1110,
+			"width": 250,
+			"height": 133,
+			"color": "6",
+			"nodeType": "content"
+		},
+		{
+			"type": "text",
+			"text": "Are you sure its {{city}}?",
+			"id": "fe8260fd047fe01a",
+			"x": 192,
+			"y": 996,
+			"width": 250,
+			"height": 60,
+			"color": "4",
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "\nI apologize, that was a mistake. The capital of Italy is indeed Rome. Thank you for bringing it to my attention.",
+			"id": "26d4da45eb95d333",
+			"x": 192,
+			"y": 1110,
+			"width": 250,
+			"height": 133,
+			"color": "6",
+			"nodeType": "content"
+		},
+		{
+			"type": "text",
+			"text": "What's the capital of Italy?",
+			"id": "44d0ee25c2f23e66",
+			"x": 192,
+			"y": 820,
+			"width": 250,
+			"height": 60,
+			"color": "4",
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "Multiple arrows going into an AI node can be used to inject multiple variables.",
+			"id": "0fd0a4b39c942f0b",
+			"x": -426,
+			"y": 399,
+			"width": 246,
+			"height": 117,
+			"nodeType": "model"
+		},
+		{
+			"type": "text",
+			"text": "Labeled basic arrows between AI nodes will not pass along the chat history by default, only the content of the response.\n\nYou can override this by adding a \"|\" symbol at the end of the arrow label like so. Then you can continue a conversation as well as use a variable.",
+			"id": "1fadbba4649fa725",
+			"x": 520,
+			"y": 955,
+			"width": 380,
+			"height": 245,
+			"nodeType": "model"
+		}
+	],
+	"edges": [
+		{
+			"id": "139dad9317421572",
+			"fromNode": "0d48f7722e5db52e",
+			"fromSide": "bottom",
+			"toNode": "10cedae5ccf81664",
+			"toSide": "top",
+			"label": "dessert",
+			"linkType": "plain"
+		},
+		{
+			"id": "fa1b26557addc3e5",
+			"fromNode": "b2aa8b695a7b7774",
+			"fromSide": "bottom",
+			"toNode": "4f84654825f9df4c",
+			"toSide": "top",
+			"label": "a",
+			"linkType": "plain"
+		},
+		{
+			"id": "ece89fb689451485",
+			"fromNode": "c23271f22630c4a9",
+			"fromSide": "bottom",
+			"toNode": "4f84654825f9df4c",
+			"toSide": "top",
+			"label": "b",
+			"linkType": "plain"
+		},
+		{
+			"id": "b9eadfcbf2c54fe1",
+			"fromNode": "10cedae5ccf81664",
+			"fromSide": "bottom",
+			"toNode": "5cf958d72a55d52d",
+			"toSide": "top",
+			"linkType": "plain"
+		},
+		{
+			"id": "3a41dc5849268edf",
+			"fromNode": "4f84654825f9df4c",
+			"fromSide": "bottom",
+			"toNode": "84fb2c8243704c1a",
+			"toSide": "top",
+			"linkType": "plain"
+		},
+		{
+			"id": "7cf5bbc070866504",
+			"fromNode": "25d842fe884f4e78",
+			"fromSide": "bottom",
+			"toNode": "13cde1cb12272304",
+			"toSide": "top",
+			"linkType": "plain"
+		},
+		{
+			"id": "3b347865a761d32b",
+			"fromNode": "1714bc9f52099a91",
+			"fromSide": "bottom",
+			"toNode": "25d842fe884f4e78",
+			"toSide": "top",
+			"label": "limerick",
+			"linkType": "plain"
+		},
+		{
+			"id": "f93a6b2b699a1bf6",
+			"fromNode": "44d0ee25c2f23e66",
+			"fromSide": "bottom",
+			"toNode": "fe8260fd047fe01a",
+			"toSide": "top",
+			"label": "city|",
+			"linkType": "plain"
+		},
+		{
+			"id": "0fa4378c8752aca4",
+			"fromNode": "fe8260fd047fe01a",
+			"fromSide": "bottom",
+			"toNode": "26d4da45eb95d333",
+			"toSide": "top",
+			"linkType": "plain"
+		}
+	]
+}

@@ -25,3 +25,25 @@ pub use fractal_clock::FractalClock;
 
 #[cfg(feature = "http")]
 pub use http_app::HttpApp;
+
+// Binds JS via wasm-bindgen, so it only exists on the web target. Without this
+// gate the crate does not compile on the host and `cargo test` cannot run.
+#[cfg(target_arch = "wasm32")]
+pub mod browser_llm;
+
+mod chat_app;
+pub use chat_app::ChatApp;
+
+pub mod cv_app;
+pub use cv_app::CvApp;
+
+pub mod pocagi_sessions;
+pub mod swarm;
+mod swarm_demo;
+pub mod ui_nodes;
+pub use swarm_demo::SwarmDemo;
+
+mod p2p_chat;
+pub use p2p_chat::P2pChatApp;
+
+pub mod llm;
