@@ -9,6 +9,10 @@
 pub mod agent;
 pub mod fallback;
 
+// Stage 1: offer/assign/lease policy, behind a flag so the live path stays put.
+#[cfg(feature = "swarm-leases")]
+pub mod leases;
+
 // libp2p is a wasm-target dependency of this crate.
 #[cfg(target_arch = "wasm32")]
 pub mod libp2p_relay;

@@ -216,8 +216,17 @@ impl Inference for LocalModel {
     }
 
     fn load(&self) -> f32 {
-        // Two concurrent generations is enough to saturate a browser tab.
-        (self.running as f32 / 2.0).min(1.0)
+        // The bridge owns the single admission queue, so every surface reports
+        // the same load. On the host (no worker) fall back to the old heuristic.
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::apps::browser_llm::queue_load()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Two concurrent generations is enough to saturate a browser tab.
+            (self.running as f32 / 2.0).min(1.0)
+        }
     }
 
     fn is_ready(&self) -> bool {

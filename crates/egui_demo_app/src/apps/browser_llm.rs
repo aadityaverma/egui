@@ -38,11 +38,21 @@ extern "C" {
     #[wasm_bindgen(js_namespace = webllm, catch, js_name = lastContextInfo)]
     fn last_context_info_js() -> Result<String, JsValue>;
 
+    /// Load from the bridge's single admission queue: (running + waiting) / cap.
+    #[wasm_bindgen(js_namespace = webllm, catch, js_name = queueLoad)]
+    fn queue_load_js() -> Result<f32, JsValue>;
+
     #[wasm_bindgen(js_namespace = webllm, js_name = interruptGeneration)]
     pub fn interrupt_generation();
 
     #[wasm_bindgen(js_namespace = webllm, catch, js_name = unloadModel)]
     pub fn unload_model() -> Result<js_sys::Promise, JsValue>;
+}
+
+/// Load reported by the bridge's single admission queue, or 0 for an older
+/// bridge that does not expose it (pre-Stage 0 deploys).
+pub fn queue_load() -> f32 {
+    queue_load_js().unwrap_or(0.0)
 }
 
 /// The system prompt the harness prepends in UI mode, for read-only display.

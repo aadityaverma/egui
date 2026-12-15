@@ -26,6 +26,7 @@ crate-type = ["cdylib", "rlib"]
 default = ["wgpu", "persistence", "wayland", "x11"]
 
 web_app = ["http", "persistence"]
+swarm-leases = []
 
 accessibility_inspector = ["dep:accesskit", "dep:accesskit_consumer", "eframe/accesskit"]
 easymark = [] # easymark is off by default, because it a pretty shitty markup language
