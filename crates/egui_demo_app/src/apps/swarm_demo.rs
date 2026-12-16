@@ -1121,6 +1121,7 @@ mod lease_tree_tests {
         SwarmDemo::note_publish(&mut tree, &offer1);
         SwarmDemo::note_offer(&mut tree, &offer1);
         assert_eq!(tree.len(), 1);
+        assert!(tree[0].label.contains("WebAssembly"));
         assert_eq!(tree[0].attempt, 1);
         assert!(tree[0].assignee.is_none());
         assert!(tree[0].event.contains("offered attempt 1"));
