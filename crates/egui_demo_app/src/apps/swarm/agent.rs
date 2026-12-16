@@ -6,9 +6,9 @@
 //! browser implementation lives in `swarm_demo`.
 
 use super::proto::{
-    Cap, CloseReason, DEFAULT_DEADLINE_MS, DEFAULT_MAX_FANOUT, DEFAULT_MAX_HOPS, Decision, Decline,
-    Envelope, HELLO_INTERVAL_MS, Kind, LocalState, Payload, PeerId, PeerTable, RootTracker, TaskId,
-    claim_delay_ms, derive_subtask, parse_decision, should_execute,
+    claim_delay_ms, derive_subtask, parse_decision, should_execute, Cap, CloseReason, Decision,
+    Decline, Envelope, Kind, LocalState, Payload, PeerId, PeerTable, RejectReason, RootTracker,
+    TaskId, DEFAULT_DEADLINE_MS, DEFAULT_MAX_FANOUT, DEFAULT_MAX_HOPS, HELLO_INTERVAL_MS,
 };
 
 /// What the local model is being asked to do for a given task.
@@ -61,8 +61,39 @@ pub fn task_text(payload: &Payload) -> Option<String> {
         Payload::Chunk { chunk, instruction } => Some(format!("{instruction}\n\n{chunk}")),
         Payload::Call { cap, args } => Some(format!("{cap:?}: {args}")),
         Payload::Raw { .. } => None,
-        Payload::Hello { .. } | Payload::Result { .. } | Payload::Close { .. } => None,
+        Payload::Hello { .. }
+        | Payload::Result { .. }
+        | Payload::Close { .. }
+        | Payload::Offer { .. }
+        | Payload::Bid { .. }
+        | Payload::Assign { .. }
+        | Payload::Ack { .. }
+        | Payload::Reject { .. } => None,
     }
+}
+
+/// A lease this peer holds (or the root granted it). `None` on the legacy
+/// claim path, which has no leases.
+#[derive(Clone, Debug)]
+pub struct Lease {
+    pub attempt: u32,
+    pub peer: PeerId,
+    pub expires_ms: u64,
+}
+
+/// Stage 1 root-side: offers outstanding for one task, the bids received, and
+/// which peer (if any) currently holds the lease.
+#[cfg(feature = "swarm-leases")]
+#[derive(Clone)]
+struct PendingOffer {
+    task_id: TaskId,
+    root_id: TaskId,
+    attempt: u32,
+    deadline: u64,
+    text: String,
+    offered: Vec<PeerId>,
+    bids: std::collections::HashMap<PeerId, Payload>,
+    assigned: Option<PeerId>,
 }
 
 /// A task this peer accepted and is working.
@@ -70,6 +101,7 @@ pub fn task_text(payload: &Payload) -> Option<String> {
 pub struct InFlight {
     pub env: Envelope,
     pub job: Job,
+    pub lease: Option<Lease>,
 }
 
 /// Something the agent wants the host to do. The agent never touches a transport
@@ -147,6 +179,14 @@ pub struct Agent {
     last_hello_ms: Option<u64>,
     counter: u64,
     pub declines: Vec<(TaskId, Decline)>,
+    /// Stage 1: offer/assign/lease state. Empty and inert unless the feature is on.
+    #[cfg(feature = "swarm-leases")]
+    lease_plan: super::leases::Plan,
+    #[cfg(feature = "swarm-leases")]
+    pending: std::collections::HashMap<TaskId, PendingOffer>,
+    /// Offers this peer has received and may be assigned.
+    #[cfg(feature = "swarm-leases")]
+    my_offers: std::collections::HashMap<TaskId, Envelope>,
 }
 
 impl Agent {
@@ -165,6 +205,12 @@ impl Agent {
             last_hello_ms: None,
             counter: 0,
             declines: Vec::new(),
+            #[cfg(feature = "swarm-leases")]
+            lease_plan: super::leases::Plan::new(Vec::new()),
+            #[cfg(feature = "swarm-leases")]
+            pending: std::collections::HashMap::new(),
+            #[cfg(feature = "swarm-leases")]
+            my_offers: std::collections::HashMap::new(),
         }
     }
 
@@ -226,6 +272,13 @@ impl Agent {
         tracker.try_spawn(1);
         self.roots.push(tracker);
 
+        #[cfg(feature = "swarm-leases")]
+        if target.is_none() {
+            if let Some(actions) = self.offer_work(&root_id, &root_id, &text, now_ms) {
+                return actions;
+            }
+        }
+
         let env = Envelope {
             msg_id: self.next_id("m"),
             task_id,
@@ -240,6 +293,367 @@ impl Agent {
             payload: Payload::Opine { topic: text },
         };
         vec![Action::Publish(env)]
+    }
+
+    /// Stage 1 root side: publish offers, accept bids, grant leases, and reassign
+    /// expired attempts. Inert unless the `swarm-leases` feature is enabled.
+    #[cfg(feature = "swarm-leases")]
+    fn offer_candidates(&self, now_ms: u64) -> Vec<PeerId> {
+        self.peers
+            .sorted()
+            .iter()
+            .filter(|p| p.model_ready && !p.is_stale(now_ms) && p.load < super::leases::MAX_LOAD)
+            .take(DEFAULT_MAX_FANOUT)
+            .map(|p| p.peer_id.clone())
+            .collect()
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    fn send_offers(
+        &mut self,
+        task_id: &str,
+        root_id: &str,
+        attempt: u32,
+        deadline: u64,
+        peers: &[PeerId],
+        text: &str,
+        now_ms: u64,
+    ) -> Vec<Action> {
+        let _ = now_ms;
+        let mut out = Vec::with_capacity(peers.len());
+        for peer in peers {
+            out.push(Action::Publish(Envelope {
+                msg_id: self.next_id("o"),
+                task_id: task_id.to_owned(),
+                root_id: root_id.to_owned(),
+                kind: Kind::Offer,
+                origin: self.peer_id.clone(),
+                target: Some(peer.clone()),
+                hops: 0,
+                max_hops: DEFAULT_MAX_HOPS,
+                deadline,
+                path: vec![self.peer_id.clone()],
+                payload: Payload::Offer {
+                    text: text.to_owned(),
+                    caps: self.caps.clone(),
+                    max_ctx: 0,
+                    deadline,
+                    attempt,
+                },
+            }));
+        }
+        out
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    fn offer_work(
+        &mut self,
+        task_id: &str,
+        root_id: &str,
+        text: &str,
+        now_ms: u64,
+    ) -> Option<Vec<Action>> {
+        let peers = self.offer_candidates(now_ms);
+        if peers.is_empty() {
+            // No known peer: keep the legacy direct-task path.
+            return None;
+        }
+        let deadline = now_ms + DEFAULT_DEADLINE_MS;
+        let actions = self.send_offers(task_id, root_id, 1, deadline, &peers, text, now_ms);
+        self.pending.insert(
+            task_id.to_owned(),
+            PendingOffer {
+                task_id: task_id.to_owned(),
+                root_id: root_id.to_owned(),
+                attempt: 1,
+                deadline,
+                text: text.to_owned(),
+                offered: peers,
+                bids: std::collections::HashMap::new(),
+                assigned: None,
+            },
+        );
+        Some(actions)
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    fn self_offer(&self, inf: &dyn Inference) -> super::leases::Offer {
+        super::leases::Offer {
+            peer: self.peer_id.clone(),
+            model: self.model_id.clone(),
+            load: inf.load(),
+            tok_per_s: inf.tok_per_s(),
+            max_ctx: u32::MAX,
+        }
+    }
+
+    /// A peer that received an offer answers with a bid and remembers the offer
+    /// so an Assign can reconstruct the work envelope.
+    #[cfg(feature = "swarm-leases")]
+    fn on_offer(&mut self, env: Envelope, inf: &mut dyn Inference, now_ms: u64) -> Vec<Action> {
+        if self.closed_roots.contains(&env.root_id) || env.path.contains(&self.peer_id) {
+            return Vec::new();
+        }
+        let Payload::Offer {
+            deadline, attempt, ..
+        } = &env.payload
+        else {
+            return Vec::new();
+        };
+        if now_ms >= *deadline {
+            return Vec::new();
+        }
+        let accept = inf.is_ready() && inf.load() < super::leases::MAX_LOAD;
+        let bid = Envelope {
+            msg_id: self.next_id("b"),
+            task_id: env.task_id.clone(),
+            root_id: env.root_id.clone(),
+            kind: Kind::Bid,
+            origin: self.peer_id.clone(),
+            target: Some(env.origin.clone()),
+            hops: env.hops,
+            max_hops: env.max_hops,
+            deadline: *deadline,
+            path: env.path.clone(),
+            payload: Payload::Bid {
+                peer: self.peer_id.clone(),
+                model_id: self.model_id.clone(),
+                tok_per_s: inf.tok_per_s(),
+                load: inf.load(),
+                max_ctx: u32::MAX,
+                accept,
+                reason: if accept {
+                    None
+                } else {
+                    Some(RejectReason::Busy)
+                },
+                attempt: *attempt,
+            },
+        };
+        self.my_offers.insert(env.task_id.clone(), env);
+        vec![Action::Publish(bid)]
+    }
+
+    /// Root side: record a bid and, if this is the first usable one, grant a
+    /// lease through the pure policy and send the assignment.
+    #[cfg(feature = "swarm-leases")]
+    fn on_bid(&mut self, env: Envelope, now_ms: u64) -> Vec<Action> {
+        let Payload::Bid {
+            peer,
+            accept,
+            attempt,
+            ..
+        } = &env.payload
+        else {
+            return Vec::new();
+        };
+        let (task_id, root_id, pending_attempt, deadline) = match self.pending.get(&env.task_id) {
+            Some(p) if p.attempt == *attempt => {
+                (p.task_id.clone(), p.root_id.clone(), p.attempt, p.deadline)
+            }
+            _ => return Vec::new(),
+        };
+        if !*accept {
+            if let Some(p) = self.pending.get_mut(&task_id) {
+                p.bids.remove(peer);
+            }
+            return Vec::new();
+        }
+        if let Some(p) = self.pending.get_mut(&task_id) {
+            if p.assigned.is_some() {
+                return Vec::new();
+            }
+            p.bids.insert(peer.clone(), env.payload.clone());
+        }
+
+        let bids: Vec<Payload> = self
+            .pending
+            .get(&task_id)
+            .map(|p| p.bids.values().cloned().collect())
+            .unwrap_or_default();
+        for bid in &bids {
+            if let Payload::Bid {
+                peer,
+                model_id,
+                tok_per_s,
+                load,
+                max_ctx,
+                accept: true,
+                ..
+            } = bid
+            {
+                self.lease_plan.add_offer(super::leases::Offer {
+                    peer: peer.clone(),
+                    model: model_id.clone(),
+                    load: *load,
+                    tok_per_s: *tok_per_s,
+                    max_ctx: *max_ctx,
+                });
+            }
+        }
+
+        let task = super::leases::Task {
+            id: task_id.clone(),
+            // Prompt length isn't known here; 0 means "don't gate on context".
+            // The peer still applies its own budget before executing.
+            prompt_tokens: 0,
+        };
+        let assignment = match self.lease_plan.grant(&task, pending_attempt, now_ms) {
+            Ok(a) => a,
+            Err(_) => return Vec::new(),
+        };
+        if let Some(p) = self.pending.get_mut(&task_id) {
+            p.assigned = Some(assignment.peer.clone());
+        }
+        let target = assignment.peer.clone();
+        vec![Action::Publish(Envelope {
+            msg_id: self.next_id("a"),
+            task_id,
+            root_id,
+            kind: Kind::Assign,
+            origin: self.peer_id.clone(),
+            target: Some(target.clone()),
+            hops: 0,
+            max_hops: 0,
+            deadline,
+            path: vec![self.peer_id.clone(), target.clone()],
+            payload: Payload::Assign {
+                attempt: pending_attempt,
+                lease_ms: super::leases::DEFAULT_LEASE_MS,
+            },
+        })]
+    }
+
+    /// Peer side: an Assign is a lease. Reconstruct the task from the offer,
+    /// grant the local lease through the policy, and start generation.
+    #[cfg(feature = "swarm-leases")]
+    fn on_assign(&mut self, env: Envelope, inf: &mut dyn Inference, now_ms: u64) -> Vec<Action> {
+        let Payload::Assign { attempt, lease_ms } = &env.payload else {
+            return Vec::new();
+        };
+        if env.is_expired(now_ms) {
+            return Vec::new();
+        }
+        let Some(offer) = self.my_offers.get(&env.task_id).cloned() else {
+            return Vec::new();
+        };
+        let Payload::Offer {
+            text,
+            attempt: offer_attempt,
+            ..
+        } = &offer.payload
+        else {
+            return Vec::new();
+        };
+        if *offer_attempt != *attempt || offer.path.contains(&self.peer_id) {
+            return Vec::new();
+        }
+
+        let text = text.clone();
+        let mut task = offer;
+        task.kind = Kind::Task;
+        task.target = Some(self.peer_id.clone());
+        task.hops = task.hops.saturating_add(1);
+        let mut path = task.path.clone();
+        path.push(self.peer_id.clone());
+        task.path = path;
+        task.payload = Payload::Opine {
+            topic: text.clone(),
+        };
+
+        self.lease_plan.add_offer(self.self_offer(inf));
+        let meta = super::leases::Task {
+            id: env.task_id.clone(),
+            prompt_tokens: 0,
+        };
+        let assignment = match self
+            .lease_plan
+            .grant_with_lease(&meta, *attempt, *lease_ms, now_ms)
+        {
+            Ok(a) => a,
+            Err(_) => return Vec::new(),
+        };
+        let lease = Lease {
+            attempt: *attempt,
+            peer: self.peer_id.clone(),
+            expires_ms: assignment.expires_ms,
+        };
+        let ack = Envelope {
+            msg_id: self.next_id("a"),
+            task_id: env.task_id.clone(),
+            root_id: env.root_id.clone(),
+            kind: Kind::Ack,
+            origin: self.peer_id.clone(),
+            target: Some(env.origin.clone()),
+            hops: env.hops,
+            max_hops: env.max_hops,
+            deadline: env.deadline,
+            path: env.path.clone(),
+            payload: Payload::Ack { attempt: *attempt },
+        };
+        self.begin(task, inf, Some(lease));
+        vec![Action::Publish(ack)]
+    }
+
+    /// Root side: expire dead leases and unanswered offers, then re-offer with
+    /// the next attempt (bounded by `MAX_ATTEMPTS`).
+    #[cfg(feature = "swarm-leases")]
+    fn tick_leases(&mut self, now_ms: u64) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let stale: Vec<TaskId> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| {
+                if p.assigned.is_some() {
+                    self.lease_plan
+                        .live(&p.task_id)
+                        .is_some_and(|l| l.expires_ms <= now_ms)
+                } else {
+                    p.deadline <= now_ms
+                }
+            })
+            .map(|(t, _)| t.clone())
+            .collect();
+
+        for task_id in stale {
+            let (root_id, attempt, deadline, offered, text) = match self.pending.get_mut(&task_id) {
+                Some(p) => (
+                    p.root_id.clone(),
+                    p.attempt,
+                    p.deadline,
+                    p.offered.clone(),
+                    p.text.clone(),
+                ),
+                None => continue,
+            };
+            if let Some(lease) = self.lease_plan.live(&task_id) {
+                if lease.expires_ms <= now_ms {
+                    self.lease_plan.release(&task_id);
+                }
+            }
+            if attempt >= super::leases::MAX_ATTEMPTS || deadline <= now_ms {
+                self.pending.remove(&task_id);
+                self.closed_roots.insert(task_id.clone());
+                actions.push(Action::Publish(
+                    self.close_envelope(&root_id, CloseReason::Expired),
+                ));
+                actions.push(Action::Closed {
+                    root_id,
+                    reason: CloseReason::Expired,
+                });
+                continue;
+            }
+            let attempt = attempt + 1;
+            if let Some(p) = self.pending.get_mut(&task_id) {
+                p.attempt = attempt;
+                p.bids.clear();
+                p.assigned = None;
+            }
+            actions.extend(self.send_offers(
+                &task_id, &root_id, attempt, deadline, &offered, &text, now_ms,
+            ));
+        }
+        actions
     }
 
     pub fn cancel(&mut self, root_id: &str) -> Vec<Action> {
@@ -297,6 +711,17 @@ impl Agent {
                 // Abandon anything still queued or running for this root.
                 self.deferred.retain(|(_, e)| e.root_id != env.root_id);
                 self.in_flight.retain(|f| f.env.root_id != env.root_id);
+                #[cfg(feature = "swarm-leases")]
+                {
+                    for f in self
+                        .in_flight
+                        .iter()
+                        .filter(|f| f.env.root_id == env.root_id)
+                    {
+                        self.lease_plan.release(&f.env.task_id);
+                    }
+                    self.my_offers.retain(|_, e| e.root_id != env.root_id);
+                }
                 let reason = match env.payload {
                     Payload::Close { reason } => reason,
                     _ => CloseReason::Cancelled,
@@ -308,7 +733,10 @@ impl Agent {
             }
 
             Kind::Result => {
-                let Payload::Result { text, by, .. } = env.payload.clone() else {
+                let Payload::Result {
+                    text, by, attempt, ..
+                } = env.payload.clone()
+                else {
                     return Vec::new();
                 };
                 let mut actions = vec![Action::Show {
@@ -324,9 +752,26 @@ impl Agent {
                     let Payload::Result { text, .. } = env.payload else {
                         return actions;
                     };
+                    #[cfg(feature = "swarm-leases")]
+                    {
+                        // A result from a superseded attempt (or one whose lease
+                        // already expired) must not count toward quorum.
+                        let stale = match self.lease_plan.live(&env.task_id) {
+                            Some(lease) => lease.attempt != attempt || lease.expires_ms <= now_ms,
+                            None => self.pending.contains_key(&env.task_id),
+                        };
+                        if stale {
+                            return actions;
+                        }
+                    }
                     if let Some(root) = self.roots.iter_mut().find(|r| r.root_id == env.root_id) {
                         if let Some(reason) = root.record_result(&env.task_id, by, text) {
                             self.closed_roots.insert(env.root_id.clone());
+                            #[cfg(feature = "swarm-leases")]
+                            {
+                                self.lease_plan.release(&env.task_id);
+                                self.pending.remove(&env.task_id);
+                            }
                             actions
                                 .push(Action::Publish(self.close_envelope(&env.root_id, reason)));
                             actions.push(Action::Closed {
@@ -356,7 +801,7 @@ impl Agent {
 
                 if env.target.is_some() {
                     // Addressed work is mine alone; no one else will race me.
-                    self.begin(env, inf);
+                    self.begin(env, inf, None);
                 } else {
                     // Unaddressed: wait out a load-weighted backoff so idle peers
                     // do not all start the same task at once.
@@ -367,10 +812,23 @@ impl Agent {
             }
 
             Kind::Claim => Vec::new(),
+
+            #[cfg(feature = "swarm-leases")]
+            Kind::Offer => self.on_offer(env, inf, now_ms),
+            #[cfg(feature = "swarm-leases")]
+            Kind::Bid => self.on_bid(env, now_ms),
+            #[cfg(feature = "swarm-leases")]
+            Kind::Assign => self.on_assign(env, inf, now_ms),
+            #[cfg(feature = "swarm-leases")]
+            Kind::Ack | Kind::Reject => Vec::new(),
+
+            #[cfg(not(feature = "swarm-leases"))]
+            // Lease messages don't exist in the default build; ignore them.
+            _ => Vec::new(),
         }
     }
 
-    fn begin(&mut self, env: Envelope, inf: &mut dyn Inference) {
+    fn begin(&mut self, env: Envelope, inf: &mut dyn Inference, lease: Option<Lease>) {
         let Some(text) = task_text(&env.payload) else {
             return;
         };
@@ -385,12 +843,15 @@ impl Agent {
             Job::Route => route_prompt(&text, env.hops_remaining()),
         };
         inf.start(&env.task_id, job, &prompt);
-        self.in_flight.push(InFlight { env, job });
+        self.in_flight.push(InFlight { env, job, lease });
     }
 
     /// Periodic work: gossip, expiry, deferred claims, finished generations.
     pub fn tick(&mut self, inf: &mut dyn Inference, now_ms: u64) -> Vec<Action> {
         let mut actions = Vec::new();
+
+        #[cfg(feature = "swarm-leases")]
+        actions.extend(self.tick_leases(now_ms));
 
         let due = self
             .last_hello_ms
@@ -413,7 +874,7 @@ impl Agent {
             if self.closed_roots.contains(&env.root_id) || env.is_expired(now_ms) {
                 continue;
             }
-            self.begin(env, inf);
+            self.begin(env, inf, None);
         }
 
         // Roots that ran out of time.
@@ -448,7 +909,8 @@ impl Agent {
         let Some(idx) = self.in_flight.iter().position(|f| f.env.task_id == task_id) else {
             return Vec::new();
         };
-        let InFlight { env, job } = self.in_flight.remove(idx);
+        let InFlight { env, job, lease } = self.in_flight.remove(idx);
+        let attempt = lease.as_ref().map(|l| l.attempt).unwrap_or(0);
 
         if self.closed_roots.contains(&env.root_id) {
             return Vec::new();
@@ -459,21 +921,23 @@ impl Agent {
             // A failed generation still has to produce something, or the
             // originator waits out the full deadline for no reason.
             Completed::Failed(err) => {
-                return vec![Action::Publish(
-                    self.result_envelope(&env, format!("error: {err}")),
-                )];
+                return vec![Action::Publish(self.result_envelope(
+                    &env,
+                    format!("error: {err}"),
+                    attempt,
+                ))];
             }
         };
 
         if job == Job::Answer {
-            return vec![Action::Publish(self.result_envelope(&env, text))];
+            return vec![Action::Publish(self.result_envelope(&env, text, attempt))];
         }
 
         match parse_decision(&text, env.hops_remaining(), DEFAULT_MAX_FANOUT) {
             Decision::Answer => {
                 // The routing reply is not an answer, so run the real generation
                 // now. Nothing is published until that finishes.
-                self.answer_locally(env, inf);
+                self.answer_locally(env, inf, lease.clone());
                 Vec::new()
             }
             Decision::Split(subtasks) => {
@@ -485,7 +949,7 @@ impl Agent {
 
                 if !budget_ok {
                     // Out of budget: stop delegating and answer it here instead.
-                    self.answer_locally(env, inf);
+                    self.answer_locally(env, inf, lease.clone());
                     return Vec::new();
                 }
 
@@ -513,7 +977,7 @@ impl Agent {
     }
 
     /// Start a plain answer generation for a task the router chose to keep.
-    pub fn answer_locally(&mut self, env: Envelope, inf: &mut dyn Inference) {
+    pub fn answer_locally(&mut self, env: Envelope, inf: &mut dyn Inference, lease: Option<Lease>) {
         let mut env = env;
         env.kind = Kind::Task;
         let Some(text) = task_text(&env.payload) else {
@@ -523,10 +987,11 @@ impl Agent {
         self.in_flight.push(InFlight {
             env,
             job: Job::Answer,
+            lease,
         });
     }
 
-    fn result_envelope(&mut self, env: &Envelope, text: String) -> Envelope {
+    fn result_envelope(&mut self, env: &Envelope, text: String, attempt: u32) -> Envelope {
         let msg_id = self.next_id("m");
         Envelope {
             msg_id,
@@ -543,6 +1008,7 @@ impl Agent {
                 text,
                 by: self.peer_id.clone(),
                 partial: false,
+                attempt,
             },
         }
     }
@@ -881,6 +1347,7 @@ mod tests {
                 text: format!("answer {n}"),
                 by: by.into(),
                 partial: false,
+                attempt: 0,
             },
         };
 
@@ -926,6 +1393,7 @@ mod tests {
                 text: "hi".into(),
                 by: "p1".into(),
                 partial: false,
+                attempt: 0,
             },
         };
         let actions = agent.on_envelope(foreign, &mut model, 0, 0.0);
@@ -965,5 +1433,184 @@ mod tests {
         model.load = 0.99;
         agent.on_envelope(incoming_task("them", None, 0), &mut model, 0, 0.0);
         assert_eq!(agent.declines.last().map(|d| d.1), Some(Decline::Busy));
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    struct LeaseNode {
+        agent: Agent,
+        model: ScriptedModel,
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    impl LeaseNode {
+        fn new(id: &str, script: Vec<&str>) -> Self {
+            Self {
+                agent: Agent::new(id.to_owned(), id.to_owned(), "qwen".into()),
+                model: ScriptedModel::ready(script),
+            }
+        }
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    fn deliver_leases(
+        nodes: &mut [LeaseNode],
+        now: u64,
+        actions: Vec<Action>,
+        skip_assign_to: Option<&str>,
+    ) {
+        let mut queue: std::collections::VecDeque<Action> = actions.into();
+        while let Some(action) = queue.pop_front() {
+            let Action::Publish(env) = action else {
+                continue;
+            };
+            if skip_assign_to
+                .is_some_and(|peer| env.kind == Kind::Assign && env.target.as_deref() == Some(peer))
+            {
+                continue;
+            }
+            for node in nodes.iter_mut() {
+                if node.agent.peer_id == env.origin {
+                    continue;
+                }
+                if let Some(target) = &env.target {
+                    if target != &node.agent.peer_id {
+                        continue;
+                    }
+                }
+                let out = node
+                    .agent
+                    .on_envelope(env.clone(), &mut node.model, now, 0.0);
+                queue.extend(out);
+            }
+        }
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    fn lease_swarm(skip_assign: Option<&str>) -> (Vec<LeaseNode>, String) {
+        let mut nodes = vec![
+            LeaseNode::new("root", vec![]),
+            LeaseNode::new("p1", vec![r#"{"action":"answer"}"#, "p1 answer"]),
+            LeaseNode::new("p2", vec![r#"{"action":"answer"}"#, "p2 answer"]),
+        ];
+
+        let mut actions = Vec::new();
+        for node in &mut nodes {
+            actions.extend(node.agent.tick(&mut node.model, 0));
+        }
+        deliver_leases(&mut nodes, 0, actions, None);
+
+        let actions = nodes[0].agent.submit("what is wasm?".into(), None, 100);
+        let task_id = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Publish(env) if env.kind == Kind::Offer => Some(env.task_id.clone()),
+                _ => None,
+            })
+            .expect("offer");
+        nodes[0]
+            .agent
+            .roots
+            .last_mut()
+            .expect("root tracker")
+            .set_quorum(1);
+        deliver_leases(&mut nodes, 100, actions, skip_assign);
+        (nodes, task_id)
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    fn settle_leases(nodes: &mut [LeaseNode], mut now: u64) {
+        for _ in 0..20 {
+            let mut actions = Vec::new();
+            for node in nodes.iter_mut() {
+                actions.extend(node.agent.tick(&mut node.model, now));
+            }
+            let was_empty = actions.is_empty();
+            let in_flight: usize = nodes.iter().map(|n| n.agent.in_flight().len()).sum();
+            deliver_leases(nodes, now, actions, None);
+            let after: usize = nodes.iter().map(|n| n.agent.in_flight().len()).sum();
+            if after == 0 && (was_empty || in_flight == 0) {
+                return;
+            }
+            now += 1;
+        }
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn offer_bid_assign_runs_the_task_and_records_the_attempt() {
+        let (mut nodes, task_id) = lease_swarm(None);
+        assert!(!nodes[0].agent.root(&task_id).is_some_and(|r| r.is_closed()));
+
+        settle_leases(&mut nodes, 200);
+
+        assert!(
+            nodes[0].agent.root(&task_id).is_some_and(|r| r.is_closed()),
+            "root should close on the leased result"
+        );
+        assert!(
+            nodes[1].agent.in_flight().is_empty(),
+            "assigned peer should be idle after finishing"
+        );
+        assert_eq!(
+            nodes[1].model.started.len(),
+            2,
+            "peer should route then answer, not just answer"
+        );
+        assert_eq!(
+            nodes[2].model.started.len(),
+            0,
+            "a bidding peer that was not assigned should not run"
+        );
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn a_stale_attempt_result_does_not_close_the_root() {
+        let (mut nodes, task_id) = lease_swarm(Some("p1"));
+        assert!(!nodes[0].agent.root(&task_id).is_some_and(|r| r.is_closed()));
+
+        // Root has a live lease on p1 for attempt 1, but p1 never received the
+        // assignment. Past the lease, the root must reassign rather than close.
+        let mut root_actions = Vec::new();
+        {
+            let root = &mut nodes[0];
+            root_actions.extend(root.agent.tick(&mut root.model, 25_000));
+        }
+        deliver_leases(&mut nodes, 25_000, root_actions, None);
+
+        let stale = Action::Publish(Envelope {
+            msg_id: "stale-1".into(),
+            task_id: task_id.clone(),
+            root_id: task_id.clone(),
+            kind: Kind::Result,
+            origin: "p1".into(),
+            target: Some("root".into()),
+            hops: 0,
+            max_hops: 0,
+            deadline: u64::MAX,
+            path: vec!["p1".into()],
+            payload: Payload::Result {
+                text: "stale attempt".into(),
+                by: "p1".into(),
+                partial: false,
+                attempt: 1,
+            },
+        });
+        deliver_leases(&mut nodes, 25_100, vec![stale], None);
+        assert!(
+            !nodes[0].agent.root(&task_id).is_some_and(|r| r.is_closed()),
+            "a result from a superseded attempt must not count toward quorum"
+        );
+
+        settle_leases(&mut nodes, 26_000);
+        assert!(
+            nodes[0].agent.root(&task_id).is_some_and(|r| r.is_closed()),
+            "the current attempt should complete the root"
+        );
+        assert_eq!(
+            nodes[1].model.started.len(),
+            2,
+            "only the reassigned attempt should have executed"
+        );
     }
 }

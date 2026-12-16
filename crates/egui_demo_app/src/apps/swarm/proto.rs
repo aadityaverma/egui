@@ -55,6 +55,16 @@ pub enum Kind {
     Hello,
     Result,
     Task,
+    /// Root invitation: here is the work, bid if you can take it.
+    Offer,
+    /// Peer response to an `Offer`: accept with capabilities, or decline.
+    Bid,
+    /// Root assignment: this peer owns this attempt for `lease_ms`.
+    Assign,
+    /// Peer acknowledgement of an `Assign`.
+    Ack,
+    /// Peer decline with a reason (used by `Bid` and by `Assign` rejections).
+    Reject,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -105,9 +115,47 @@ pub enum Payload {
         text: String,
         by: PeerId,
         partial: bool,
+        /// Attempt that produced this result; 0 for pre-lease peers.
+        #[serde(default)]
+        attempt: u32,
     },
     Close {
         reason: CloseReason,
+    },
+    /// Root invitation to bid on a task.
+    Offer {
+        text: String,
+        caps: Vec<Cap>,
+        max_ctx: u32,
+        deadline: u64,
+        attempt: u32,
+    },
+    /// Peer response: capabilities and an accept/decline decision.
+    Bid {
+        peer: PeerId,
+        model_id: String,
+        tok_per_s: f32,
+        load: f32,
+        max_ctx: u32,
+        accept: bool,
+        reason: Option<RejectReason>,
+        /// Which offer attempt this bid answers; older peers omit it (0).
+        #[serde(default)]
+        attempt: u32,
+    },
+    /// Root assignment: peer runs this attempt for `lease_ms`.
+    Assign {
+        attempt: u32,
+        lease_ms: u64,
+    },
+    /// Peer ack that it accepted the assignment.
+    Ack {
+        attempt: u32,
+    },
+    /// Decline with a reason (also carries an attempt so stale rejects are ignored).
+    Reject {
+        attempt: u32,
+        reason: RejectReason,
     },
 }
 
@@ -318,6 +366,19 @@ pub enum Decline {
     NotReady,
 }
 
+/// Why a peer declined an explicit assignment. Wire-safe and distinct from
+/// `Decline`, which also covers routing decisions that don't apply to an assignment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectReason {
+    Busy,
+    Overloaded,
+    NoContext,
+    NoCap,
+    NotReady,
+    Failed,
+}
+
 /// Everything a peer knows about itself when deciding whether to take work.
 pub struct LocalState<'a> {
     pub peer_id: &'a str,
@@ -388,6 +449,12 @@ impl RootTracker {
             results: HashMap::new(),
             closed: None,
         }
+    }
+
+    /// Test/ops hook: the root may decide a single result is enough for a
+    /// smoke run; production keeps the default quorum of two.
+    pub fn set_quorum(&mut self, quorum: usize) {
+        self.quorum = quorum.max(1);
     }
 
     #[inline]
@@ -797,11 +864,9 @@ mod tests {
             1,
             "a peer busy loading its model is stale, not gone"
         );
-        assert!(
-            table
-                .get("peer-a")
-                .is_some_and(|p| p.is_stale(PEER_TTL_MS + 1))
-        );
+        assert!(table
+            .get("peer-a")
+            .is_some_and(|p| p.is_stale(PEER_TTL_MS + 1)));
 
         table.expire(PEER_FORGET_MS + 1);
         assert!(table.is_empty(), "forgotten once genuinely silent");

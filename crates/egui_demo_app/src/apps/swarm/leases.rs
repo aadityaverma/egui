@@ -75,21 +75,55 @@ impl Plan {
         &self.offers
     }
 
+    /// Add a peer's advertised capabilities, replacing any earlier offer from
+    /// the same peer (a newer Hello/bid should win).
+    pub fn add_offer(&mut self, offer: Offer) {
+        if let Some(existing) = self.offers.iter_mut().find(|o| o.peer == offer.peer) {
+            *existing = offer;
+        } else {
+            self.offers.push(offer);
+        }
+    }
+
     pub fn live(&self, task_id: &str) -> Option<&Assignment> {
         self.live.get(task_id)
     }
 
-    pub fn grant(&mut self, task: &Task, attempt: u32, now_ms: u64) -> Result<Assignment, Reject> {
+    /// Grant with an explicit lease length (the Assign message's `lease_ms`).
+    /// If the task already has a live lease for the same attempt, return it so
+    /// a duplicate Assign is idempotent; a different attempt supersedes.
+    pub fn grant_with_lease(
+        &mut self,
+        task: &Task,
+        attempt: u32,
+        lease_ms: u64,
+        now_ms: u64,
+    ) -> Result<Assignment, Reject> {
+        if let Some(existing) = self.live.get(&task.id) {
+            if existing.attempt == attempt && !existing.is_expired(now_ms) {
+                return Ok((*existing).clone());
+            }
+            if !existing.is_expired(now_ms) {
+                // A live lease from another attempt is still owned: don't steal it.
+                return Err(Reject::Busy);
+            }
+            // Expired: supersede before choosing.
+            self.live.remove(&task.id);
+        }
         let peer = self.choose(task, now_ms)?.peer.clone();
         let assignment = Assignment {
             task_id: task.id.clone(),
             attempt,
             peer,
-            expires_ms: now_ms + DEFAULT_LEASE_MS,
+            expires_ms: now_ms + lease_ms,
         };
         // Superseding is explicit: the previous attempt is no longer live.
         self.live.insert(task.id.clone(), assignment.clone());
         Ok(assignment)
+    }
+
+    pub fn grant(&mut self, task: &Task, attempt: u32, now_ms: u64) -> Result<Assignment, Reject> {
+        self.grant_with_lease(task, attempt, DEFAULT_LEASE_MS, now_ms)
     }
 
     pub fn renew(&mut self, task_id: &str, attempt: u32, now_ms: u64) -> bool {
@@ -133,11 +167,13 @@ impl Plan {
             .collect();
         if capable.is_empty() {
             // Distinguish "too small" from "too loaded" for the UI and logs.
-            return Err(if self.offers.iter().any(|o| o.max_ctx < task.prompt_tokens) {
-                Reject::NoContext
-            } else {
-                Reject::Overloaded
-            });
+            return Err(
+                if self.offers.iter().any(|o| o.max_ctx < task.prompt_tokens) {
+                    Reject::NoContext
+                } else {
+                    Reject::Overloaded
+                },
+            );
         }
 
         // Fastest first, then deterministic by peer id so replays agree.
@@ -260,5 +296,29 @@ mod tests {
         plan.release("t1");
         assert!(plan.live("t1").is_none());
         assert_eq!(plan.grant(&task(10), 2, 100).unwrap().peer, "a");
+    }
+
+    #[test]
+    fn add_offer_replaces_a_peer_and_duplicate_assign_is_idempotent() {
+        let mut plan = Plan::new(vec![
+            offer("a", 10.0, 0.1, 1000),
+            offer("b", 20.0, 0.1, 1000),
+        ]);
+        // A newer bid from "a" makes it the fastest; add_offer replaces it.
+        plan.add_offer(offer("a", 99.0, 0.1, 1000));
+        let t = task(10);
+
+        let first = plan.grant_with_lease(&t, 1, 5_000, 0).unwrap();
+        assert_eq!(first.peer, "a");
+        assert_eq!(first.expires_ms, 5_000);
+
+        // Re-sending the same Assign must not extend the lease or re-pick.
+        let again = plan.grant_with_lease(&t, 1, 5_000, 1_000).unwrap();
+        assert_eq!(again.expires_ms, 5_000);
+
+        // A new attempt after the old lease expired supersedes it.
+        let next = plan.grant_with_lease(&t, 2, 5_000, 6_000).unwrap();
+        assert_eq!(next.attempt, 2);
+        assert_eq!(next.expires_ms, 11_000);
     }
 }
