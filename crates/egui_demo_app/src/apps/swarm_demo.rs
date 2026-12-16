@@ -8,7 +8,7 @@
 use super::swarm::{
     agent::{Action, Agent, Completed, Inference, Job},
     fallback::{Chain, TransportFactory, Unimplemented},
-    proto::{CloseReason, Envelope, Kind, TaskId, short},
+    proto::{CloseReason, Envelope, Kind, Payload, TaskId, short},
     transport::{SwarmTransport, TransportHealth, TransportKind, WsHub, default_hub_url},
 };
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,11 @@ struct TaskNode {
     parent: Option<TaskId>,
     label: String,
     by: Option<String>,
+    /// Lease observability: who holds it, which attempt, and when it expires.
+    assignee: Option<String>,
+    attempt: u32,
+    lease_expires_ms: Option<u64>,
+    event: String,
     state: NodeState,
 }
 
@@ -455,9 +460,11 @@ impl SwarmDemo {
 
         let mut actions = Vec::new();
         for env in transport.drain() {
-            // Record inbound tasks too, not just ones we publish: otherwise a
+            // Record inbound tasks/offers too, not just ones we publish: otherwise a
             // peer doing all the work shows an empty task tree.
             Self::note_publish(&mut self.tree, &env);
+            Self::note_offer(&mut self.tree, &env);
+            Self::note_assign(&mut self.tree, &env, now);
             actions.extend(agent.on_envelope(env, model, now, self.jitter));
         }
         actions.extend(agent.tick(model, now));
@@ -466,6 +473,8 @@ impl SwarmDemo {
             match action {
                 Action::Publish(env) => {
                     Self::note_publish(&mut self.tree, &env);
+                    Self::note_offer(&mut self.tree, &env);
+                    Self::note_assign(&mut self.tree, &env, now);
                     transport.publish(&env);
                 }
                 Action::Show {
@@ -539,21 +548,100 @@ impl SwarmDemo {
     }
 
     fn note_publish(tree: &mut Vec<TaskNode>, env: &Envelope) {
-        if env.kind != Kind::Task {
+        if !matches!(env.kind, Kind::Task | Kind::Offer) {
             return;
         }
-        if tree.iter().any(|n| n.task_id == env.task_id) {
+        if tree
+            .iter()
+            .any(|n| n.root_id == env.root_id && n.task_id == env.task_id)
+        {
             return;
         }
-        let label = super::swarm::agent::task_text(&env.payload).unwrap_or_default();
+        let label = match &env.payload {
+            Payload::Offer { text, .. } => text.clone(),
+            Payload::Opine { topic } => topic.clone(),
+            Payload::Chunk { chunk, instruction } => format!("{instruction}\n\n{chunk}"),
+            Payload::Call { cap, args } => format!("{cap:?}: {args}"),
+            _ => String::new(),
+        };
         tree.push(TaskNode {
             root_id: env.root_id.clone(),
             task_id: env.task_id.clone(),
             parent: env.path.last().cloned().filter(|_| env.hops > 0),
             label: label.chars().take(60).collect(),
             by: None,
+            assignee: None,
+            attempt: 0,
+            lease_expires_ms: None,
+            event: String::new(),
             state: NodeState::Pending,
         });
+    }
+
+    fn task_node<'a>(
+        tree: &'a mut Vec<TaskNode>,
+        root_id: &str,
+        task_id: &str,
+    ) -> &'a mut TaskNode {
+        let index = match tree
+            .iter()
+            .position(|n| n.root_id == root_id && n.task_id == task_id)
+        {
+            Some(i) => i,
+            None => {
+                tree.push(TaskNode {
+                    root_id: root_id.to_owned(),
+                    task_id: task_id.to_owned(),
+                    parent: None,
+                    label: String::new(),
+                    by: None,
+                    assignee: None,
+                    attempt: 0,
+                    lease_expires_ms: None,
+                    event: String::new(),
+                    state: NodeState::Pending,
+                });
+                tree.len() - 1
+            }
+        };
+        &mut tree[index]
+    }
+
+    /// An Offer starts a node. A higher attempt means the previous lease
+    /// expired and the root is reassigning, so clear the old lease/assignee.
+    fn note_offer(tree: &mut Vec<TaskNode>, env: &Envelope) {
+        let Payload::Offer { text, attempt, .. } = &env.payload else {
+            return;
+        };
+        let node = Self::task_node(tree, &env.root_id, &env.task_id);
+        if node.label.is_empty() {
+            node.label = text.chars().take(60).collect();
+        }
+        if *attempt > node.attempt {
+            node.event = if node.attempt > 0 {
+                format!("lease expired → reassigned attempt {attempt}")
+            } else {
+                format!("offered attempt {attempt}")
+            };
+            node.attempt = *attempt;
+            node.assignee = None;
+            node.lease_expires_ms = None;
+        }
+    }
+
+    fn note_assign(tree: &mut Vec<TaskNode>, env: &Envelope, now_ms: u64) {
+        let Payload::Assign { attempt, lease_ms } = &env.payload else {
+            return;
+        };
+        let assignee = env.target.clone().unwrap_or_else(|| env.origin.clone());
+        let node = Self::task_node(tree, &env.root_id, &env.task_id);
+        node.assignee = Some(short(&assignee).to_owned());
+        node.attempt = *attempt;
+        node.lease_expires_ms = Some(now_ms.saturating_add(*lease_ms));
+        node.event = format!("assigned attempt {attempt} to {}", short(&assignee));
+        if !matches!(node.state, NodeState::Closed(_)) {
+            node.state = NodeState::Pending;
+        }
     }
 
     fn note_result(tree: &mut [TaskNode], task_id: &str, by: &str) {
@@ -608,6 +696,7 @@ impl SwarmDemo {
             if let Action::Publish(env) = action {
                 root_id = Some(env.root_id.clone());
                 Self::note_publish(&mut self.tree, env);
+                Self::note_offer(&mut self.tree, env);
                 if let Some(chain) = self.chain.as_mut() {
                     chain.active().publish(env);
                 }
@@ -821,6 +910,22 @@ impl SwarmDemo {
                         if let Some(by) = &node.by {
                             ui.weak(egui::RichText::new(format!("by {by}")).small());
                         }
+                        if let Some(assignee) = &node.assignee {
+                            ui.weak(
+                                egui::RichText::new(format!(
+                                    "→ {assignee} attempt {}",
+                                    node.attempt
+                                ))
+                                .small(),
+                            );
+                        }
+                        if let Some(expires) = node.lease_expires_ms {
+                            let secs = expires.saturating_sub(self.last_now_ms) / 1000;
+                            ui.weak(egui::RichText::new(format!("lease {secs}s")).small());
+                        }
+                        if !node.event.is_empty() {
+                            ui.weak(egui::RichText::new(&node.event).small());
+                        }
                     });
                 }
             });
@@ -975,5 +1080,69 @@ impl SwarmDemo {
 impl crate::DemoApp for SwarmDemo {
     fn demo_ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.ui(ui);
+    }
+}
+
+#[cfg(test)]
+mod lease_tree_tests {
+    use super::*;
+    use crate::apps::swarm::proto::{Envelope, Kind, Payload};
+
+    fn env(kind: Kind, attempt: u32, target: Option<&str>, lease_ms: u64) -> Envelope {
+        Envelope {
+            msg_id: format!("{kind:?}-{attempt}"),
+            task_id: "t1".into(),
+            root_id: "root".into(),
+            kind,
+            origin: "root".into(),
+            target: target.map(str::to_owned),
+            hops: 0,
+            max_hops: 4,
+            deadline: u64::MAX,
+            path: vec!["root".into()],
+            payload: match kind {
+                Kind::Offer => Payload::Offer {
+                    text: "What is WebAssembly?".into(),
+                    caps: vec![],
+                    max_ctx: 0,
+                    deadline: u64::MAX,
+                    attempt,
+                },
+                Kind::Assign => Payload::Assign { attempt, lease_ms },
+                _ => Payload::Opine { topic: "x".into() },
+            },
+        }
+    }
+
+    #[test]
+    fn offer_assign_and_reassign_update_the_tree() {
+        let mut tree = Vec::new();
+        let offer1 = env(Kind::Offer, 1, Some("p1"), 0);
+        SwarmDemo::note_publish(&mut tree, &offer1);
+        SwarmDemo::note_offer(&mut tree, &offer1);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].attempt, 1);
+        assert!(tree[0].assignee.is_none());
+        assert!(tree[0].event.contains("offered attempt 1"));
+
+        let assign1 = env(Kind::Assign, 1, Some("p1"), 10_000);
+        SwarmDemo::note_assign(&mut tree, &assign1, 1_000);
+        assert_eq!(tree[0].assignee.as_deref(), Some("p1"));
+        assert_eq!(tree[0].lease_expires_ms, Some(11_000));
+        assert!(tree[0].event.contains("assigned attempt 1 to p1"));
+
+        // The lease expires; the root re-offers as attempt 2.
+        let offer2 = env(Kind::Offer, 2, Some("p2"), 0);
+        SwarmDemo::note_offer(&mut tree, &offer2);
+        assert_eq!(tree[0].attempt, 2);
+        assert!(tree[0].assignee.is_none());
+        assert_eq!(tree[0].lease_expires_ms, None);
+        assert!(tree[0].event.contains("reassigned attempt 2"));
+
+        let assign2 = env(Kind::Assign, 2, Some("p2"), 5_000);
+        SwarmDemo::note_assign(&mut tree, &assign2, 2_000);
+        assert_eq!(tree[0].assignee.as_deref(), Some("p2"));
+        assert_eq!(tree[0].lease_expires_ms, Some(7_000));
+        assert!(tree[0].event.contains("assigned attempt 2 to p2"));
     }
 }
