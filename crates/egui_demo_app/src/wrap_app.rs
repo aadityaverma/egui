@@ -153,6 +153,46 @@ impl std::fmt::Display for Anchor {
     }
 }
 
+/// Minimal global access without `eval`: reads/writes `window.<name>` through
+/// `js_sys::Reflect`, which works where eval may be restricted.
+#[cfg(target_arch = "wasm32")]
+fn js_target() -> wasm_bindgen::JsValue {
+    web_sys::window()
+        .map(|win| wasm_bindgen::JsValue::from(win))
+        .unwrap_or_else(|| wasm_bindgen::JsValue::from(js_sys::global()))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn js_get(name: &str) -> wasm_bindgen::JsValue {
+    js_sys::Reflect::get(&js_target(), &wasm_bindgen::JsValue::from_str(name))
+        .unwrap_or_else(|_| wasm_bindgen::JsValue::NULL)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn js_set(name: &str, value: wasm_bindgen::JsValue) {
+    let _ = js_sys::Reflect::set(&js_target(), &wasm_bindgen::JsValue::from_str(name), &value);
+}
+
+/// `?anchor=swarm` (or `#swarm`) selects a demo without clicking the top bar.
+/// Read from `location` directly so it works on the first frame and after hash
+/// changes; eframe's cached web info can lag.
+#[cfg(target_arch = "wasm32")]
+fn anchor_from_url() -> Option<Anchor> {
+    let win = web_sys::window()?;
+    let hash = win.location().hash().ok()?;
+    if let Some(name) = hash.strip_prefix('#')
+        && let Some(anchor) = Anchor::from_str_case_insensitive(name)
+    {
+        return Some(anchor);
+    }
+    let search = win.location().search().ok()?;
+    let query = search.strip_prefix('?').unwrap_or(&search);
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("anchor="))
+        .and_then(Anchor::from_str_case_insensitive)
+}
+
 impl From<Anchor> for egui::WidgetText {
     fn from(value: Anchor) -> Self {
         Self::from(value.to_string())
@@ -352,6 +392,13 @@ impl eframe::App for WrapApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Read the anchor straight from location: eframe's cached web info can
+        // lag a hash/query change, and the demo URL is the simplest way to pin
+        // an anchor (used by the smoke test: ?anchor=swarm).
+        #[cfg(target_arch = "wasm32")]
+        if let Some(anchor) = anchor_from_url() {
+            self.state.selected_anchor = anchor;
+        }
         // Run background logic for every app, even the ones not currently shown,
         // so they keep working while the app is hidden (e.g. a backgrounded tab).
         for (_name, _anchor, app) in self.apps_iter_mut() {
@@ -361,6 +408,30 @@ impl eframe::App for WrapApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(target_arch = "wasm32")]
+        {
+            js_set(
+                "__wrapUi",
+                wasm_bindgen::JsValue::from_f64(ui.input(|i| i.time)),
+            );
+            js_set(
+                "__anchorFound",
+                wasm_bindgen::JsValue::from(anchor_from_url().is_some()),
+            );
+            if let Some(window) = web_sys::window()
+                && let Some(document) = window.document()
+            {
+                document.set_title("WRAP_UI_OK");
+            }
+            if let Some(anchor) = anchor_from_url() {
+                self.state.selected_anchor = anchor;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(anchor) = anchor_from_url() {
+            self.state.selected_anchor = anchor;
+        }
+
+        #[cfg(target_arch = "wasm32")]
         if let Some(anchor) = frame
             .info()
             .web_info
@@ -368,6 +439,19 @@ impl eframe::App for WrapApp {
             .hash
             .strip_prefix('#')
             .and_then(Anchor::from_str_case_insensitive)
+        {
+            self.state.selected_anchor = anchor;
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if let Some(rest) = frame
+            .info()
+            .web_info
+            .location
+            .query_map
+            .get("anchor")
+            .and_then(|values| values.first())
+            && let Some(anchor) = Anchor::from_str_case_insensitive(rest)
         {
             self.state.selected_anchor = anchor;
         }

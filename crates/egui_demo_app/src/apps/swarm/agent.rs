@@ -6,9 +6,9 @@
 //! browser implementation lives in `swarm_demo`.
 
 use super::proto::{
-    claim_delay_ms, derive_subtask, parse_decision, should_execute, Cap, CloseReason, Decision,
-    Decline, Envelope, Kind, LocalState, Payload, PeerId, PeerTable, RejectReason, RootTracker,
-    TaskId, DEFAULT_DEADLINE_MS, DEFAULT_MAX_FANOUT, DEFAULT_MAX_HOPS, HELLO_INTERVAL_MS,
+    Cap, CloseReason, DEFAULT_DEADLINE_MS, DEFAULT_MAX_FANOUT, DEFAULT_MAX_HOPS, Decision, Decline,
+    Envelope, HELLO_INTERVAL_MS, Kind, LocalState, Payload, PeerId, PeerTable, RejectReason,
+    RootTracker, TaskId, claim_delay_ms, derive_subtask, parse_decision, should_execute,
 };
 
 /// What the local model is being asked to do for a given task.
@@ -178,6 +178,9 @@ pub struct Agent {
     /// not one full interval after it starts.
     last_hello_ms: Option<u64>,
     counter: u64,
+    /// Lease length granted by this root. Test/demo runs use a longer window so
+    /// background tabs can still answer inside the lease.
+    lease_ms: u64,
     pub declines: Vec<(TaskId, Decline)>,
     /// Stage 1: offer/assign/lease state. Empty and inert unless the feature is on.
     #[cfg(feature = "swarm-leases")]
@@ -205,6 +208,7 @@ impl Agent {
             last_hello_ms: None,
             counter: 0,
             declines: Vec::new(),
+            lease_ms: 20_000,
             #[cfg(feature = "swarm-leases")]
             lease_plan: super::leases::Plan::new(Vec::new()),
             #[cfg(feature = "swarm-leases")]
@@ -519,7 +523,7 @@ impl Agent {
             path: vec![self.peer_id.clone(), target.clone()],
             payload: Payload::Assign {
                 attempt: pending_attempt,
-                lease_ms: super::leases::DEFAULT_LEASE_MS,
+                lease_ms: self.lease_ms,
             },
         })]
     }
@@ -1011,6 +1015,18 @@ impl Agent {
                 attempt,
             },
         }
+    }
+}
+
+/// Test/demo hook: lower the root quorum so a single responder can close a
+/// root. Production keeps the default quorum of two.
+pub fn set_lease_ms(agent: &mut Agent, lease_ms: u64) {
+    agent.lease_ms = lease_ms;
+}
+
+pub fn set_root_quorum(agent: &mut Agent, quorum: usize) {
+    if let Some(root) = agent.roots.last_mut() {
+        root.set_quorum(quorum);
     }
 }
 

@@ -864,9 +864,11 @@ mod tests {
             1,
             "a peer busy loading its model is stale, not gone"
         );
-        assert!(table
-            .get("peer-a")
-            .is_some_and(|p| p.is_stale(PEER_TTL_MS + 1)));
+        assert!(
+            table
+                .get("peer-a")
+                .is_some_and(|p| p.is_stale(PEER_TTL_MS + 1))
+        );
 
         table.expire(PEER_FORGET_MS + 1);
         assert!(table.is_empty(), "forgotten once genuinely silent");

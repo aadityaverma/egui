@@ -59,6 +59,9 @@ enum NodeState {
 /// Browser-backed generation. On the host this is a stub so the screen can be
 /// developed and driven with `cargo run` without a browser or a model.
 struct LocalModel {
+    /// Test mode: a canned, ready "model" so the real transport can be exercised
+    /// in a browser without downloading a weight. Only enabled by the debug hook.
+    test_mode: bool,
     running: usize,
     done: Vec<(TaskId, Completed)>,
     /// Shared with the async init so the UI learns the model finished loading.
@@ -74,12 +77,15 @@ struct LocalModel {
 }
 
 impl LocalModel {
-    fn new() -> Self {
+    fn new(test_mode: bool) -> Self {
         Self {
+            test_mode,
             running: 0,
             rate: Default::default(),
             done: Vec::new(),
-            ready: std::rc::Rc::new(std::cell::Cell::new(cfg!(not(target_arch = "wasm32")))),
+            ready: std::rc::Rc::new(std::cell::Cell::new(
+                test_mode || cfg!(not(target_arch = "wasm32")),
+            )),
             status: std::rc::Rc::new(std::cell::RefCell::new(
                 if cfg!(target_arch = "wasm32") {
                     "model not loaded"
@@ -94,6 +100,9 @@ impl LocalModel {
     }
 
     fn status(&self) -> String {
+        if self.test_mode {
+            return "test model ready".to_owned();
+        }
         self.status.borrow().clone()
     }
 
@@ -142,6 +151,21 @@ impl LocalModel {
 impl Inference for LocalModel {
     #[cfg(target_arch = "wasm32")]
     fn start(&mut self, task_id: &str, job: Job, prompt: &str) {
+        #[cfg(target_arch = "wasm32")]
+        if self.test_mode {
+            // Canned, synchronous completion: enough to exercise the offer/
+            // assign/lease/result path without a model download.
+            let text = match job {
+                Job::Route => {
+                    r#"{"action":"split","subtasks":["part one","part two"]}"#.to_string()
+                }
+                Job::Answer => format!("[stub] {prompt}"),
+            };
+            self.inbox
+                .borrow_mut()
+                .push((task_id.to_owned(), Completed::Text(text)));
+            return;
+        }
         use wasm_bindgen::{JsCast as _, closure::Closure};
         use wasm_bindgen_futures::JsFuture;
 
@@ -221,6 +245,9 @@ impl Inference for LocalModel {
     }
 
     fn load(&self) -> f32 {
+        if self.test_mode {
+            return 0.0;
+        }
         // The bridge owns the single admission queue, so every surface reports
         // the same load. On the host (no worker) fall back to the old heuristic.
         #[cfg(target_arch = "wasm32")]
@@ -235,10 +262,13 @@ impl Inference for LocalModel {
     }
 
     fn is_ready(&self) -> bool {
-        self.ready.get()
+        self.test_mode || self.ready.get()
     }
 
     fn tok_per_s(&self) -> f32 {
+        if self.test_mode {
+            return 120.0;
+        }
         // Never advertise a speed that has not been measured.
         self.rate.borrow().tok_per_s().unwrap_or(0.0)
     }
@@ -328,6 +358,10 @@ pub struct SwarmDemo {
     jitter: f32,
     #[serde(skip)]
     last_now_ms: u64,
+    #[cfg(target_arch = "wasm32")]
+    debug_last_time: f64,
+    #[serde(skip)]
+    last_cmd: String,
 }
 
 impl Default for SwarmDemo {
@@ -357,6 +391,9 @@ impl Default for SwarmDemo {
             started_at_ms: 0.0,
             jitter: 0.37,
             last_now_ms: 0,
+            #[cfg(target_arch = "wasm32")]
+            debug_last_time: 0.0,
+            last_cmd: String::new(),
         }
     }
 }
@@ -421,13 +458,21 @@ impl SwarmDemo {
 
     fn connect(&mut self) {
         let peer_id = persistent_peer_id();
-        self.agent = Some(Agent::new(
+        // Test mode injects a ready canned model so the transport/lease path can
+        // be driven in a browser without downloading weights.
+        let test_mode = Self::swarm_test_mode();
+        let mut agent = Agent::new(
             peer_id.clone(),
             self.nickname.clone(),
             // Must match what is actually loaded: peers route on this.
             super::llm::ModelConfig::default().model_id,
-        ));
-        self.model = Some(LocalModel::new());
+        );
+        if Self::swarm_test_mode() {
+            // Give background tabs room to answer before the lease expires.
+            super::swarm::agent::set_lease_ms(&mut agent, 60_000);
+        }
+        self.agent = Some(agent);
+        self.model = Some(LocalModel::new(test_mode));
         let mut rungs = Rungs {
             hub_url: self.hub_url.clone(),
             relay_addr: self.relay_addr.clone(),
@@ -672,6 +717,167 @@ impl SwarmDemo {
         }
     }
 
+    fn swarm_test_mode() -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let Some(win) = web_sys::window() else {
+                return false;
+            };
+            let search = win.location().search().ok().unwrap_or_default();
+            search.split('&').any(|pair| pair == "test=1")
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            false
+        }
+    }
+
+    fn url_param<'a>(search: &'a str, key: &str) -> Option<String> {
+        search.trim_start_matches('?').split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == key).then(|| Self::percent_decode(v))
+        })
+    }
+
+    fn percent_decode(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'+' {
+                out.push(b' ');
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(byte) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
+                    out.push(byte);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// JSON snapshot for the browser smoke test: peers, task tree, logs.
+    #[cfg(target_arch = "wasm32")]
+    fn debug_snapshot_json(&self, search: &str) -> String {
+        let peers = self
+            .agent
+            .as_ref()
+            .map(|a| {
+                a.peers
+                    .sorted()
+                    .iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "id": p.peer_id,
+                            "nickname": p.nickname,
+                            "model_ready": p.model_ready,
+                            "load": p.load,
+                            "tok_per_s": p.tok_per_s,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let tree = self
+            .tree
+            .iter()
+            .map(|n| {
+                let state = if matches!(n.state, NodeState::Pending) {
+                    "pending"
+                } else if matches!(n.state, NodeState::Answered) {
+                    "answered"
+                } else {
+                    "closed"
+                };
+                serde_json::json!({
+                    "label": n.label,
+                    "assignee": n.assignee,
+                    "attempt": n.attempt,
+                    "lease_expires_ms": n.lease_expires_ms,
+                    "event": n.event,
+                    "state": state,
+                })
+            })
+            .collect::<Vec<_>>();
+        let sessions = self
+            .sessions
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "root_id": s.root_id,
+                    "log": s.log.iter().map(|l| serde_json::json!({
+                        "who": l.who,
+                        "text": l.text,
+                        "local": l.local,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_string(&serde_json::json!({
+            "status": self.status,
+            "has_agent": self.agent.is_some(),
+            "has_chain": self.chain.is_some(),
+            "action": Self::url_param(&search, "action"),
+            "last_cmd": self.last_cmd.clone(),
+            "search": search,
+            "peers": peers,
+            "tree": tree,
+            "sessions": sessions,
+        }))
+        .unwrap_or_default()
+    }
+
+    /// Drives the debug hooks and refreshes the snapshot for browser tests.
+    ///
+    /// Commands and snapshots travel through location (query/hash) instead of
+    /// JS globals: this works without eval/Reflect and is visible to the test
+    /// harness with plain DOM reads. The app clears the action query after use.
+    #[cfg(target_arch = "wasm32")]
+    fn poll_test_ui(&mut self, ctx: &egui::Context) {
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let search = win.location().search().ok().unwrap_or_default();
+        let is_test = search.split('&').any(|pair| pair == "test=1");
+        let has_action = Self::url_param(&search, "action").is_some();
+        if !is_test && !has_action {
+            return;
+        }
+        if let Some(hub) = Self::url_param(&search, "hub") {
+            self.hub_url = hub;
+        }
+        if has_action && search != self.last_cmd {
+            self.last_cmd = search.clone();
+            if let Some(action) = Self::url_param(&search, "action") {
+                match action.as_str() {
+                    "connect" => self.connect(),
+                    "submit" => {
+                        if let Some(text) = Self::url_param(&search, "text") {
+                            if !text.trim().is_empty() {
+                                if let Some(session) = self.sessions.get_mut(0) {
+                                    session.input = text;
+                                }
+                                self.send(0, ctx);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                // Keep the command in the URL: the app dedupes on last_cmd and
+                // a clear here would force a navigation and drop the connection.
+            }
+        }
+
+        let json = self.debug_snapshot_json(&search);
+        let _ = win.location().set_hash(&format!("snap={json}"));
+    }
+
     fn send(&mut self, index: usize, ctx: &egui::Context) {
         let now = self.now_ms(ctx);
         let Some(session) = self.sessions.get(index) else {
@@ -690,6 +896,9 @@ impl SwarmDemo {
             return;
         };
         let actions = agent.submit(text.clone(), target.clone(), now);
+        if Self::swarm_test_mode() {
+            super::swarm::agent::set_root_quorum(agent, 1);
+        }
 
         let mut root_id = None;
         for action in &actions {
@@ -719,6 +928,13 @@ impl SwarmDemo {
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        #[cfg(target_arch = "wasm32")]
+        crate::wrap_app::js_set("__swarmUi", wasm_bindgen::JsValue::from("yes"));
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.poll_test_ui(&ctx);
+            ctx.request_repaint();
+        }
         if self.started_at_ms == 0.0 {
             // Any stable epoch-ish base; only differences matter.
             self.started_at_ms = 1_700_000_000_000.0;
