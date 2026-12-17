@@ -194,9 +194,22 @@ pub struct Agent {
     /// aggregates their results before reporting one final Result upward.
     #[cfg(feature = "swarm-leases")]
     fanouts: std::collections::HashMap<TaskId, Fanout>,
+    #[cfg(feature = "swarm-leases")]
+    root_fanouts: std::collections::HashMap<TaskId, RootFanout>,
+    /// Route locally before delegating (test mode / root-side planning).
+    plan_first: bool,
+    last_root_id: Option<TaskId>,
 }
 
 /// Worker-side fan-out state: children of a delegated root and their results.
+/// Root-side fan-out: children spawned by the root and their results.
+#[cfg(feature = "swarm-leases")]
+struct RootFanout {
+    root_id: TaskId,
+    children: Vec<TaskId>,
+    results: Vec<(TaskId, String)>,
+}
+
 #[cfg(feature = "swarm-leases")]
 struct Fanout {
     root_id: TaskId,
@@ -232,6 +245,10 @@ impl Agent {
             my_offers: std::collections::HashMap::new(),
             #[cfg(feature = "swarm-leases")]
             fanouts: std::collections::HashMap::new(),
+            #[cfg(feature = "swarm-leases")]
+            root_fanouts: std::collections::HashMap::new(),
+            plan_first: false,
+            last_root_id: None,
         }
     }
 
@@ -286,12 +303,45 @@ impl Agent {
     }
 
     /// Start a task from this peer. `target` is the resolved `@mention`, if any.
+    pub fn set_plan_first(&mut self, enabled: bool) {
+        self.plan_first = enabled;
+    }
+
+    pub fn last_root_id(&self) -> Option<&str> {
+        self.last_root_id.as_deref()
+    }
+
     pub fn submit(&mut self, text: String, target: Option<PeerId>, now_ms: u64) -> Vec<Action> {
         let root_id = self.next_id("r");
         let task_id = root_id.clone();
         let mut tracker = RootTracker::new(root_id.clone());
         tracker.try_spawn(1);
         self.roots.push(tracker);
+
+        let plan_first = self.plan_first && target.is_none() && !self.peers.sorted().is_empty();
+
+        if plan_first {
+            // The root routes locally before delegating: a split root owns
+            // its children and aggregates them, while an answer-only root
+            // falls back to offering the whole task.
+            let env = Envelope {
+                msg_id: self.next_id("m"),
+                task_id: root_id.clone(),
+                root_id: root_id.clone(),
+                kind: Kind::Task,
+                origin: self.peer_id.clone(),
+                target: None,
+                hops: 0,
+                max_hops: DEFAULT_MAX_HOPS,
+                deadline: now_ms + DEFAULT_DEADLINE_MS,
+                path: vec![self.peer_id.clone()],
+                payload: Payload::Opine { topic: text },
+            };
+            // Defer the route until the tick loop starts it with the model.
+            self.last_root_id = Some(root_id.clone());
+            self.deferred.push((now_ms, env));
+            return Vec::new();
+        }
 
         #[cfg(feature = "swarm-leases")]
         if target.is_none() {
@@ -788,6 +838,46 @@ impl Agent {
                     return Vec::new();
                 };
                 #[cfg(feature = "swarm-leases")]
+                if let Some(rf) = self.root_fanouts.get_mut(&env.root_id) {
+                    if rf.children.iter().any(|c| c == &env.task_id) {
+                        if let Payload::Result { text, .. } = &env.payload {
+                            if !rf.results.iter().any(|(tid, _)| tid == &env.task_id) {
+                                rf.results.push((env.task_id.clone(), text.clone()));
+                            }
+                        }
+                        if rf.results.len() < rf.children.len() {
+                            return Vec::new();
+                        }
+                        let text = rf
+                            .children
+                            .iter()
+                            .filter_map(|c| {
+                                rf.results
+                                    .iter()
+                                    .find(|(tid, _)| tid == c)
+                                    .map(|(_, t)| t.clone())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        let root_id = env.root_id.clone();
+                        self.root_fanouts.remove(&root_id);
+                        return vec![
+                            Action::Show {
+                                root_id: root_id.clone(),
+                                task_id: root_id.clone(),
+                                by: self.peer_id.clone(),
+                                text: format!("(aggregated: {text})"),
+                            },
+                            Action::Publish(self.close_envelope(&root_id, CloseReason::Quorum)),
+                            Action::Closed {
+                                root_id: root_id.clone(),
+                                reason: CloseReason::Quorum,
+                            },
+                        ];
+                    }
+                }
+
+                #[cfg(feature = "swarm-leases")]
                 if let Some(fanout) = self.fanouts.get_mut(&env.root_id) {
                     if fanout.children.iter().any(|c| c == &env.task_id) {
                         if let Payload::Result { text, .. } = &env.payload {
@@ -1040,6 +1130,28 @@ impl Agent {
             return vec![Action::Publish(self.result_envelope(&env, text, attempt))];
         }
 
+        let is_root = self.roots.iter().any(|r| r.root_id == env.root_id);
+        if job == Job::Route && is_root {
+            #[cfg(feature = "swarm-leases")]
+            {
+                let decision = parse_decision(&text, env.hops_remaining(), DEFAULT_MAX_FANOUT);
+                if matches!(decision, Decision::Answer) {
+                    // Answer-only root: fall back to offering the whole task.
+                    let root_text = task_text(&env.payload).unwrap_or_default();
+                    if let Some(actions) =
+                        self.offer_work(&env.root_id, &env.root_id, &root_text, now_ms)
+                    {
+                        return actions;
+                    }
+                }
+            }
+            #[cfg(not(feature = "swarm-leases"))]
+            {
+                self.answer_locally(env, inf, lease.clone());
+                return Vec::new();
+            }
+        }
+
         match parse_decision(&text, env.hops_remaining(), DEFAULT_MAX_FANOUT) {
             Decision::Answer => {
                 // The routing reply is not an answer, so run the real generation
@@ -1123,25 +1235,76 @@ impl Agent {
                     return Vec::new();
                 }
 
-                let mut out = Vec::with_capacity(subtasks.len() + 1);
-                for instruction in subtasks {
-                    let msg_id = self.next_id("m");
-                    let task_id = self.next_id("t");
-                    out.push(Action::Publish(derive_subtask(
-                        &env,
-                        &self.peer_id,
-                        msg_id,
-                        task_id,
-                        instruction,
-                    )));
+                #[cfg(feature = "swarm-leases")]
+                {
+                    // Root-side fan-out: the root owns the children, targets
+                    // each one at a worker, and aggregates all results before
+                    // closing.
+                    let delegates: Vec<PeerId> = self
+                        .peers
+                        .sorted()
+                        .iter()
+                        .map(|p| p.peer_id.clone())
+                        .filter(|p| *p != self.peer_id)
+                        .collect();
+                    if delegates.is_empty() {
+                        self.answer_locally(env, inf, lease.clone());
+                        return Vec::new();
+                    }
+                    let mut out = Vec::with_capacity(subtasks.len() + 1);
+                    let mut children = Vec::new();
+                    for (i, instruction) in subtasks.iter().enumerate() {
+                        let msg_id = self.next_id("m");
+                        let task_id = self.next_id("t");
+                        let mut sub = derive_subtask(
+                            &env,
+                            &self.peer_id,
+                            msg_id,
+                            task_id.clone(),
+                            instruction.clone(),
+                        );
+                        sub.target = Some(delegates[i % delegates.len()].clone());
+                        children.push(task_id.clone());
+                        out.push(Action::Publish(sub));
+                    }
+                    self.root_fanouts.insert(
+                        env.root_id.clone(),
+                        RootFanout {
+                            root_id: env.root_id.clone(),
+                            children,
+                            results: Vec::new(),
+                        },
+                    );
+                    out.push(Action::Show {
+                        root_id: env.root_id.clone(),
+                        task_id: env.task_id.clone(),
+                        by: self.peer_id.clone(),
+                        text: format!("(fan-out to {} at t={now_ms})", delegates.join(", ")),
+                    });
+                    out
                 }
-                out.push(Action::Show {
-                    root_id: env.root_id.clone(),
-                    task_id: env.task_id.clone(),
-                    by: self.peer_id.clone(),
-                    text: format!("(delegated at t={now_ms})"),
-                });
-                out
+                #[cfg(not(feature = "swarm-leases"))]
+                {
+                    let mut out = Vec::with_capacity(subtasks.len() + 1);
+                    for instruction in &subtasks {
+                        let msg_id = self.next_id("m");
+                        let task_id = self.next_id("t");
+                        out.push(Action::Publish(derive_subtask(
+                            &env,
+                            &self.peer_id,
+                            msg_id,
+                            task_id,
+                            instruction.clone(),
+                        )));
+                    }
+                    out.push(Action::Show {
+                        root_id: env.root_id.clone(),
+                        task_id: env.task_id.clone(),
+                        by: self.peer_id.clone(),
+                        text: format!("(delegated at t={now_ms})"),
+                    });
+                    out
+                }
             }
         }
     }
@@ -1474,12 +1637,35 @@ mod tests {
         assert_eq!(model.started[0].1, Job::Answer, "must not ask it to split");
     }
 
+    #[cfg(feature = "swarm-leases")]
     #[test]
     fn root_split_publishes_bounded_subtasks_that_extend_the_path() {
         let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
         let mut model = ScriptedModel::ready(vec![
             r#"{"action":"split","subtasks":["a","b","c","d"]}"#.into(),
         ]);
+        // Register a peer so the root has a delegate for its fan-out.
+        let hello = Envelope {
+            msg_id: "them-hello".into(),
+            task_id: "-".into(),
+            root_id: "-".into(),
+            kind: Kind::Hello,
+            origin: "them".into(),
+            target: None,
+            hops: 0,
+            max_hops: 0,
+            deadline: u64::MAX,
+            path: vec![],
+            payload: Payload::Hello {
+                nickname: "them".into(),
+                model_id: "qwen".into(),
+                model_ready: true,
+                caps: vec![Cap::Answer],
+                load: 0.0,
+                tok_per_s: 1.0,
+            },
+        };
+        agent.on_envelope(hello, &mut model, 0, 0.0);
         // Register the root so the agent is allowed to fan out.
         let submitted = agent.submit("root".into(), None, 0);
         let root_id = submitted
@@ -1514,6 +1700,86 @@ mod tests {
             assert_eq!(sub.deadline, 100_000, "deadline not extended by delegation");
             assert_eq!(sub.root_id, root_id);
         }
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn root_plan_first_splits_and_aggregates() {
+        let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
+        agent.set_plan_first(true);
+        let mut model =
+            ScriptedModel::ready(vec![r#"{"action":"split","subtasks":["a","b"]}"#.into()]);
+        let hello = Envelope {
+            msg_id: "them-hello".into(),
+            task_id: "-".into(),
+            root_id: "-".into(),
+            kind: Kind::Hello,
+            origin: "them".into(),
+            target: None,
+            hops: 0,
+            max_hops: 0,
+            deadline: u64::MAX,
+            path: vec![],
+            payload: Payload::Hello {
+                nickname: "them".into(),
+                model_id: "qwen".into(),
+                model_ready: true,
+                caps: vec![Cap::Answer],
+                load: 0.0,
+                tok_per_s: 1.0,
+            },
+        };
+        agent.on_envelope(hello, &mut model, 0, 0.0);
+
+        let submitted = agent.submit("split test".into(), None, 0);
+        assert!(
+            submitted.is_empty(),
+            "root plans locally instead of offering"
+        );
+        let mut actions = Vec::new();
+        let mut subs: Vec<Envelope> = Vec::new();
+        for tick in 0..10 {
+            actions.extend(agent.tick(&mut model, 1 + tick as u64));
+            subs = actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::Publish(e) if e.kind == Kind::Task => Some(e.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !subs.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(subs.len(), 2, "root split into two children");
+        assert!(subs.iter().all(|s| s.target.as_deref() == Some("them")));
+
+        let mut all_out: Vec<Action> = Vec::new();
+        for (i, sub) in subs.iter().enumerate() {
+            let res = Envelope {
+                msg_id: format!("res-{i}"),
+                task_id: sub.task_id.clone(),
+                root_id: sub.root_id.clone(),
+                kind: Kind::Result,
+                origin: "them".into(),
+                target: Some("me".into()),
+                hops: 1,
+                max_hops: sub.max_hops,
+                deadline: sub.deadline,
+                path: vec!["them".into()],
+                payload: Payload::Result {
+                    text: format!("answer {i}"),
+                    by: "them".into(),
+                    partial: false,
+                    attempt: 1,
+                },
+            };
+            all_out.extend(agent.on_envelope(res, &mut model, 10u64 + i as u64, 0.0));
+        }
+        assert!(
+            all_out.iter().any(|a| matches!(a, Action::Closed { .. })),
+            "root closes after all children answer"
+        );
     }
 
     #[test]

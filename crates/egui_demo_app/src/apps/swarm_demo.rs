@@ -476,6 +476,9 @@ impl SwarmDemo {
         if Self::swarm_test_mode() {
             // Give background tabs room to answer before the lease expires.
             super::swarm::agent::set_lease_ms(&mut agent, 60_000);
+            // Root-side planning: the root routes locally, then owns its
+            // children (or falls back to offering an answer-only task).
+            agent.set_plan_first(true);
         }
         self.agent = Some(agent);
         self.model = Some(LocalModel::new(test_mode));
@@ -921,7 +924,7 @@ impl SwarmDemo {
             super::swarm::agent::set_root_quorum(agent, 1);
         }
 
-        let mut root_id = None;
+        let mut root_id = agent.last_root_id().map(str::to_owned);
         for action in &actions {
             if let Action::Publish(env) = action {
                 root_id = Some(env.root_id.clone());
