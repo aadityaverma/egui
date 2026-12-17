@@ -553,7 +553,15 @@ impl Agent {
         else {
             return Vec::new();
         };
-        if *offer_attempt != *attempt || offer.path.contains(&self.peer_id) {
+        // The offer's path includes the assignee (it was sent to them), so it
+        // must not be used here to reject the Assign. Reject only a self-offer
+        // and an Assign addressed somewhere else.
+        if *offer_attempt != *attempt || offer.origin == self.peer_id {
+            return Vec::new();
+        }
+        if let Some(target) = &env.target
+            && target != &self.peer_id
+        {
             return Vec::new();
         }
 

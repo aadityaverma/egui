@@ -156,9 +156,7 @@ impl Inference for LocalModel {
             // Canned, synchronous completion: enough to exercise the offer/
             // assign/lease/result path without a model download.
             let text = match job {
-                Job::Route => {
-                    r#"{"action":"split","subtasks":["part one","part two"]}"#.to_string()
-                }
+                Job::Route => r#"{"action":"answer"}"#.to_string(),
                 Job::Answer => format!("[stub] {prompt}"),
             };
             self.inbox
@@ -796,6 +794,8 @@ impl SwarmDemo {
                     "closed"
                 };
                 serde_json::json!({
+                    "root_id": n.root_id,
+                    "task_id": n.task_id,
                     "label": n.label,
                     "assignee": n.assignee,
                     "attempt": n.attempt,
