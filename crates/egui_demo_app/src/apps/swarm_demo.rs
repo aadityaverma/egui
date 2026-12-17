@@ -157,7 +157,13 @@ impl Inference for LocalModel {
             // assign/lease/result path without a model download.
             let text = match job {
                 Job::Route => {
-                    r#"{"action":"split","subtasks":["part one","part two"]}"#.to_string()
+                    // Children are leaves in the canned model; only the root
+                    // prompt splits, so the E2E can exercise fan-out/aggregation.
+                    if prompt.contains("part one") || prompt.contains("part two") {
+                        format!("[stub] {prompt}")
+                    } else {
+                        r#"{"action":"split","subtasks":["part one","part two"]}"#.to_string()
+                    }
                 }
                 Job::Answer => format!("[stub] {prompt}"),
             };

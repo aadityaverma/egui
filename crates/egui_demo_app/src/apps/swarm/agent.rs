@@ -190,6 +190,21 @@ pub struct Agent {
     /// Offers this peer has received and may be assigned.
     #[cfg(feature = "swarm-leases")]
     my_offers: std::collections::HashMap<TaskId, Envelope>,
+    /// Worker-side fan-out: a delegated root that splits into children and
+    /// aggregates their results before reporting one final Result upward.
+    #[cfg(feature = "swarm-leases")]
+    fanouts: std::collections::HashMap<TaskId, Fanout>,
+}
+
+/// Worker-side fan-out state: children of a delegated root and their results.
+#[cfg(feature = "swarm-leases")]
+struct Fanout {
+    root_id: TaskId,
+    parent_task: TaskId,
+    origin: PeerId,
+    children: Vec<TaskId>,
+    results: Vec<(TaskId, String)>,
+    attempt: u32,
 }
 
 impl Agent {
@@ -215,6 +230,8 @@ impl Agent {
             pending: std::collections::HashMap::new(),
             #[cfg(feature = "swarm-leases")]
             my_offers: std::collections::HashMap::new(),
+            #[cfg(feature = "swarm-leases")]
+            fanouts: std::collections::HashMap::new(),
         }
     }
 
@@ -755,6 +772,65 @@ impl Agent {
                 else {
                     return Vec::new();
                 };
+                #[cfg(feature = "swarm-leases")]
+                if let Some(fanout) = self.fanouts.get_mut(&env.root_id) {
+                    if fanout.children.iter().any(|c| c == &env.task_id) {
+                        if let Payload::Result { text, .. } = &env.payload {
+                            if !fanout.results.iter().any(|(tid, _)| tid == &env.task_id) {
+                                fanout.results.push((env.task_id.clone(), text.clone()));
+                            }
+                        }
+                        if fanout.results.len() < fanout.children.len() {
+                            return Vec::new();
+                        }
+                        let text = fanout
+                            .children
+                            .iter()
+                            .filter_map(|c| {
+                                fanout
+                                    .results
+                                    .iter()
+                                    .find(|(tid, _)| tid == c)
+                                    .map(|(_, t)| t.clone())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        let attempt = fanout.attempt;
+                        let origin = fanout.origin.clone();
+                        let parent = fanout.parent_task.clone();
+                        let root_id = env.root_id.clone();
+                        self.fanouts.remove(&env.root_id);
+                        self.lease_plan.release(&root_id);
+                        let final_env = Envelope {
+                            msg_id: self.next_id("m"),
+                            task_id: parent.clone(),
+                            root_id: root_id.clone(),
+                            kind: Kind::Result,
+                            origin: self.peer_id.clone(),
+                            target: Some(origin.clone()),
+                            hops: env.hops.saturating_add(1),
+                            max_hops: env.max_hops,
+                            deadline: env.deadline,
+                            path: vec![origin.clone(), self.peer_id.clone()],
+                            payload: Payload::Result {
+                                text: text.clone(),
+                                by: self.peer_id.clone(),
+                                partial: false,
+                                attempt,
+                            },
+                        };
+                        return vec![
+                            Action::Publish(final_env),
+                            Action::Show {
+                                root_id,
+                                task_id: parent,
+                                by: self.peer_id.clone(),
+                                text: format!("(aggregated: {text})"),
+                            },
+                        ];
+                    }
+                }
+
                 let mut actions = vec![Action::Show {
                     root_id: env.root_id.clone(),
                     task_id: env.task_id.clone(),
@@ -957,14 +1033,68 @@ impl Agent {
                 Vec::new()
             }
             Decision::Split(subtasks) => {
-                // Stage 1: only the root fans out. A worker that splits the
-                // root would publish subtasks back into the same root and
-                // bounce them between peers (Loop declines). Root-side
-                // fan-out with aggregation is Stage 2.
                 let is_root = self.roots.iter().any(|r| r.root_id == env.root_id);
                 if !is_root {
-                    self.answer_locally(env, inf, lease.clone());
-                    return Vec::new();
+                    #[cfg(feature = "swarm-leases")]
+                    {
+                        // A worker may fan out, but it must own the children
+                        // and aggregate their results before replying upward.
+                        // Pick a delegate that is neither the original root
+                        // nor this worker; with no such peer, answer locally.
+                        let delegate = self
+                            .peers
+                            .sorted()
+                            .iter()
+                            .map(|p| p.peer_id.clone())
+                            .find(|p| *p != env.origin && *p != self.peer_id);
+                        let Some(delegate) = delegate else {
+                            self.answer_locally(env, inf, lease.clone());
+                            return Vec::new();
+                        };
+
+                        let attempt = lease.as_ref().map(|l| l.attempt).unwrap_or(1);
+                        let mut actions = Vec::new();
+                        let mut children = Vec::new();
+                        for instruction in &subtasks {
+                            let msg_id = self.next_id("m");
+                            let task_id = self.next_id("t");
+                            let mut sub = derive_subtask(
+                                &env,
+                                &self.peer_id,
+                                msg_id,
+                                task_id.clone(),
+                                instruction.clone(),
+                            );
+                            // Address the child at the delegate so the root
+                            // does not also execute it and bounce it back.
+                            sub.target = Some(delegate.clone());
+                            children.push(task_id.clone());
+                            actions.push(Action::Publish(sub));
+                        }
+                        self.fanouts.insert(
+                            env.root_id.clone(),
+                            Fanout {
+                                root_id: env.root_id.clone(),
+                                parent_task: env.task_id.clone(),
+                                origin: env.origin.clone(),
+                                children,
+                                results: Vec::new(),
+                                attempt,
+                            },
+                        );
+                        actions.push(Action::Show {
+                            root_id: env.root_id.clone(),
+                            task_id: env.task_id.clone(),
+                            by: self.peer_id.clone(),
+                            text: format!("(delegated to {delegate} at t={now_ms})"),
+                        });
+                        return actions;
+                    }
+                    #[cfg(not(feature = "swarm-leases"))]
+                    {
+                        self.answer_locally(env, inf, lease.clone());
+                        return Vec::new();
+                    }
                 }
                 let budget_ok = self
                     .roots
@@ -1387,7 +1517,10 @@ mod tests {
             .iter()
             .filter(|a| matches!(a, Action::Publish(e) if e.kind == Kind::Task))
             .count();
-        assert_eq!(publishes, 0, "splitting a delegated root publishes no subtasks");
+        assert_eq!(
+            publishes, 0,
+            "splitting a delegated root publishes no subtasks"
+        );
         assert_eq!(model.started.len(), 2, "route then answer");
         assert_eq!(model.started[1].1, Job::Answer);
         let _ = routed;
