@@ -733,6 +733,21 @@ impl Agent {
             return Vec::new();
         }
 
+        // A targeted envelope for another peer must not be executed or
+        // recorded here. A worker's fan-out is the exception: it needs the
+        // child Results addressed back to it even though the root does not.
+        let targeted_elsewhere = env.target.as_ref().is_some_and(|t| t != &self.peer_id);
+        #[cfg(feature = "swarm-leases")]
+        let fanout_child = self
+            .fanouts
+            .get(&env.root_id)
+            .is_some_and(|f| f.children.contains(&env.task_id));
+        #[cfg(not(feature = "swarm-leases"))]
+        let fanout_child = false;
+        if targeted_elsewhere && !fanout_child {
+            return Vec::new();
+        }
+
         match env.kind {
             Kind::Hello => {
                 self.peers.observe(&env, now_ms);
