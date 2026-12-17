@@ -200,6 +200,8 @@ pub struct Agent {
     /// Route locally before delegating (test mode / root-side planning).
     plan_first: bool,
     last_root_id: Option<TaskId>,
+    /// Context chars this peer can accept; advertised in Hello/bids.
+    max_ctx: u32,
 }
 
 /// Worker-side fan-out state: children of a delegated root and their results.
@@ -250,6 +252,7 @@ impl Agent {
             root_fanouts: std::collections::HashMap::new(),
             plan_first: false,
             last_root_id: None,
+            max_ctx: 8192,
         }
     }
 
@@ -299,6 +302,7 @@ impl Agent {
                 caps: self.caps.clone(),
                 load: inf.load(),
                 tok_per_s: inf.tok_per_s(),
+                max_ctx: self.max_ctx,
             },
         }
     }
@@ -455,7 +459,7 @@ impl Agent {
             model: self.model_id.clone(),
             load: inf.load(),
             tok_per_s: inf.tok_per_s(),
-            max_ctx: u32::MAX,
+            max_ctx: self.max_ctx,
         }
     }
 
@@ -492,7 +496,7 @@ impl Agent {
                 model_id: self.model_id.clone(),
                 tok_per_s: inf.tok_per_s(),
                 load: inf.load(),
-                max_ctx: u32::MAX,
+                max_ctx: self.max_ctx,
                 accept,
                 reason: if accept {
                     None
@@ -1255,20 +1259,28 @@ impl Agent {
                     let mut out = Vec::with_capacity(subtasks.len() + 1);
                     let mut children = Vec::new();
                     let root_text = task_text(&env.payload).unwrap_or_default();
+                    // Pack shared context once; each child references the same
+                    // "root" fragment and adds only its own instruction.
+                    let base_fragments = vec![Fragment::new("root", root_text.clone())];
                     for (i, instruction) in subtasks.iter().enumerate() {
                         let msg_id = self.next_id("m");
                         let task_id = self.next_id("t");
-                        // Stage 3: assemble each child prompt under a budget,
-                        // with the root text as a provenance-addressed fragment.
-                        let fragments = vec![
-                            Fragment::new("root", root_text.clone()),
-                            Fragment::new("child", instruction.clone()),
-                        ];
+                        let target = delegates[i % delegates.len()].clone();
+                        // Per-peer budget from Hello; fall back to the default
+                        // when a peer did not advertise one (older build).
+                        let budget = self
+                            .peers
+                            .get(&target)
+                            .filter(|p| p.max_ctx > 0)
+                            .map(|p| (p.max_ctx as usize).min(context::DEFAULT_BUDGET_CHARS))
+                            .unwrap_or(context::DEFAULT_BUDGET_CHARS);
+                        let mut fragments = base_fragments.clone();
+                        fragments.push(Fragment::new("child", instruction.clone()));
                         let assembled = context::assemble(
                             "You are a worker in a swarm. Complete the task using the context.",
                             instruction,
                             &fragments,
-                            context::DEFAULT_BUDGET_CHARS,
+                            budget,
                         );
                         let mut sub = derive_subtask(
                             &env,
@@ -1277,7 +1289,7 @@ impl Agent {
                             task_id.clone(),
                             assembled.prompt,
                         );
-                        sub.target = Some(delegates[i % delegates.len()].clone());
+                        sub.target = Some(target.clone());
                         children.push(task_id.clone());
                         out.push(Action::Publish(sub));
                     }
@@ -1538,6 +1550,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: 1.0,
+                max_ctx: 8192,
             },
         };
 
@@ -1677,6 +1690,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: 1.0,
+                max_ctx: 8192,
             },
         };
         agent.on_envelope(hello, &mut model, 0, 0.0);
@@ -1741,6 +1755,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: 1.0,
+                max_ctx: 8192,
             },
         };
         agent.on_envelope(hello, &mut model, 0, 0.0);
@@ -1794,6 +1809,75 @@ mod tests {
             all_out.iter().any(|a| matches!(a, Action::Closed { .. })),
             "root closes after all children answer"
         );
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn root_fanout_uses_per_peer_budgets() {
+        let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
+        agent.set_plan_first(true);
+        let hello = |id: &str, max_ctx: u32| Envelope {
+            msg_id: format!("{id}-hello").into(),
+            task_id: "-".into(),
+            root_id: "-".into(),
+            kind: Kind::Hello,
+            origin: id.into(),
+            target: None,
+            hops: 0,
+            max_hops: 0,
+            deadline: u64::MAX,
+            path: vec![],
+            payload: Payload::Hello {
+                nickname: id.into(),
+                model_id: "qwen".into(),
+                model_ready: true,
+                caps: vec![Cap::Answer],
+                load: 0.0,
+                tok_per_s: 1.0,
+                max_ctx,
+            },
+        };
+        let mut model =
+            ScriptedModel::ready(vec![r#"{"action":"split","subtasks":["a","b"]}"#.into()]);
+        agent.on_envelope(hello("low", 120), &mut model, 0, 0.0);
+        agent.on_envelope(hello("high", 5000), &mut model, 0, 0.0);
+        let submitted = agent.submit("root context".into(), None, 0);
+        assert!(submitted.is_empty());
+        let mut subs: Vec<Envelope> = Vec::new();
+        for tick in 0..10 {
+            let actions = agent.tick(&mut model, 1 + tick as u64);
+            subs = actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::Publish(e) if e.kind == Kind::Task => Some(e.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !subs.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(subs.len(), 2);
+        for sub in &subs {
+            let budget = match sub.target.as_deref() {
+                Some("low") => 120usize,
+                Some("high") => 4096usize,
+                _ => panic!("unexpected target"),
+            };
+            let text = match &sub.payload {
+                Payload::Opine { topic } => topic.clone(),
+                _ => String::new(),
+            };
+            assert!(
+                text.chars().count() <= budget,
+                "child {:?} exceeds its peer budget",
+                sub.target
+            );
+            assert!(text.contains("Template: swarm-prompt/1"));
+            if sub.target.as_deref() == Some("high") {
+                assert!(text.contains("root context"));
+            }
+        }
     }
 
     #[test]

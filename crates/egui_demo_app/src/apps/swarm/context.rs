@@ -8,6 +8,11 @@
 /// tokenizers do not map characters to tokens one-to-one.
 pub const DEFAULT_BUDGET_CHARS: usize = 4096;
 
+/// Prompt template identity. Bumping this invalidates peers that cached the
+/// old rendering; the root should re-render rather than guess.
+pub const PROMPT_TEMPLATE_ID: &str = "swarm-prompt";
+pub const PROMPT_TEMPLATE_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fragment {
     pub id: String,
@@ -67,7 +72,10 @@ pub fn assemble(
         }
     }
 
-    let mut prompt = format!("Task: {task}\nSystem: {system}\n");
+    let mut prompt = format!(
+        "Template: {}/{}\nTask: {task}\nSystem: {system}\n",
+        PROMPT_TEMPLATE_ID, PROMPT_TEMPLATE_VERSION
+    );
     let mut omitted = Vec::new();
     for f in &unique {
         let candidate = format!("{prompt}[{}]\n{}\n", f.id, f.text);
@@ -137,6 +145,27 @@ mod tests {
         assert!(!out.lossy);
         assert!(out.prompt.contains("[a]"));
         assert!(out.prompt.contains("[b]"));
+    }
+
+    #[test]
+    fn prompt_template_is_versioned() {
+        let out = assemble("sys", "task", &[], 1000);
+        assert!(out.prompt.contains("Template: swarm-prompt/1"));
+    }
+
+    #[test]
+    fn three_nodes_get_their_own_budget_compliant_prompts() {
+        let fragments = vec![frag("root", "r".repeat(200))];
+        let budgets = [80usize, 160, 400];
+        for (i, budget) in budgets.iter().enumerate() {
+            let task = format!("task-{i}");
+            let mut fs = fragments.clone();
+            fs.push(frag("child", &task));
+            let out = assemble("sys", &task, &fs, *budget);
+            assert!(out.prompt.chars().count() <= *budget);
+            assert!(out.prompt.contains("Template: swarm-prompt/1"));
+            assert!(out.prompt.contains(&task));
+        }
     }
 
     #[test]

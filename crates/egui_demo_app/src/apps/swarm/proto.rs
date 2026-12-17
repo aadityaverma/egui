@@ -90,6 +90,9 @@ pub enum Payload {
         caps: Vec<Cap>,
         load: f32,
         tok_per_s: f32,
+        /// Context chars the peer can accept; older peers omit it (0).
+        #[serde(default)]
+        max_ctx: u32,
     },
     /// Free-form "what do you think about X".
     Opine {
@@ -252,6 +255,8 @@ pub struct PeerInfo {
     pub caps: Vec<Cap>,
     pub load: f32,
     pub tok_per_s: f32,
+    /// Context chars advertised by the peer; 0 means "unknown".
+    pub max_ctx: u32,
     pub last_seen_ms: u64,
 }
 
@@ -286,6 +291,7 @@ impl PeerTable {
             caps,
             load,
             tok_per_s,
+            max_ctx,
         } = &env.payload
         else {
             return;
@@ -301,6 +307,7 @@ impl PeerTable {
                 caps: caps.clone(),
                 load: *load,
                 tok_per_s: *tok_per_s,
+                max_ctx: *max_ctx,
                 last_seen_ms: now_ms,
             },
         );
@@ -853,6 +860,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.1,
                 tok_per_s: 12.0,
+                max_ctx: 8192,
             },
         };
         table.observe(&hello, 0);
@@ -897,6 +905,7 @@ mod tests {
                         caps: vec![Cap::Answer],
                         load: 0.0,
                         tok_per_s: 1.0,
+                        max_ctx: 8192,
                     },
                 },
                 0,
@@ -941,6 +950,7 @@ mod tests {
                         caps: vec![],
                         load: 0.0,
                         tok_per_s: 0.0,
+                        max_ctx: 8192,
                     },
                 },
                 0,
