@@ -5,6 +5,7 @@
 //! the decision logic here is exercised on the host with a scripted model. The
 //! browser implementation lives in `swarm_demo`.
 
+use super::context::{self, Fragment};
 use super::proto::{
     Cap, CloseReason, DEFAULT_DEADLINE_MS, DEFAULT_MAX_FANOUT, DEFAULT_MAX_HOPS, Decision, Decline,
     Envelope, HELLO_INTERVAL_MS, Kind, LocalState, Payload, PeerId, PeerTable, RejectReason,
@@ -1253,15 +1254,28 @@ impl Agent {
                     }
                     let mut out = Vec::with_capacity(subtasks.len() + 1);
                     let mut children = Vec::new();
+                    let root_text = task_text(&env.payload).unwrap_or_default();
                     for (i, instruction) in subtasks.iter().enumerate() {
                         let msg_id = self.next_id("m");
                         let task_id = self.next_id("t");
+                        // Stage 3: assemble each child prompt under a budget,
+                        // with the root text as a provenance-addressed fragment.
+                        let fragments = vec![
+                            Fragment::new("root", root_text.clone()),
+                            Fragment::new("child", instruction.clone()),
+                        ];
+                        let assembled = context::assemble(
+                            "You are a worker in a swarm. Complete the task using the context.",
+                            instruction,
+                            &fragments,
+                            context::DEFAULT_BUDGET_CHARS,
+                        );
                         let mut sub = derive_subtask(
                             &env,
                             &self.peer_id,
                             msg_id,
                             task_id.clone(),
-                            instruction.clone(),
+                            assembled.prompt,
                         );
                         sub.target = Some(delegates[i % delegates.len()].clone());
                         children.push(task_id.clone());

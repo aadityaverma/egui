@@ -7,6 +7,7 @@
 //! - `proto` -- the protocol itself: pure, no I/O, no clock, host-testable.
 
 pub mod agent;
+pub mod context;
 pub mod fallback;
 
 // Stage 1: offer/assign/lease policy, behind a flag so the live path stays put.

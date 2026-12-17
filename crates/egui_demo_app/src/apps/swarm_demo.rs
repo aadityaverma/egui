@@ -157,31 +157,34 @@ impl Inference for LocalModel {
             // assign/lease/result path without a model download.
             let text = match job {
                 Job::Route => {
-                    // Canned nested router: root "nested test" splits into
+                    // Canned nested router. Root "nested test" splits into
                     // alpha/beta; alpha splits again; beta and the alpha
-                    // leaves answer. This exercises worker-side nested
-                    // fan-out/aggregation without a model download.
-                    if prompt.contains("nested test") {
-                        r#"{"action":"split","subtasks":["alpha","beta"]}"#.to_string()
+                    // leaves answer. Context fragments include the root text,
+                    // so leaf checks come before the root split.
+                    if prompt.contains("alpha 1") || prompt.contains("alpha 2") {
+                        r#"{"action":"answer"}"#.to_string()
                     } else if prompt.contains("alpha")
                         && !prompt.contains("alpha 1")
                         && !prompt.contains("alpha 2")
                     {
                         r#"{"action":"split","subtasks":["alpha 1","alpha 2"]}"#.to_string()
-                    } else if prompt.contains("alpha 1")
-                        || prompt.contains("alpha 2")
-                        || prompt.contains("beta")
-                        || prompt.contains("part one")
-                        || prompt.contains("part two")
-                    {
-                        format!("[stub] {prompt}")
+                    } else if prompt.contains("beta") {
+                        r#"{"action":"answer"}"#.to_string()
+                    } else if prompt.contains("nested test") {
+                        r#"{"action":"split","subtasks":["alpha","beta"]}"#.to_string()
+                    } else if prompt.contains("part one") || prompt.contains("part two") {
+                        r#"{"action":"answer"}"#.to_string()
                     } else if prompt.contains("split test") {
                         r#"{"action":"split","subtasks":["part one","part two"]}"#.to_string()
                     } else {
                         r#"{"action":"split","subtasks":["part one","part two"]}"#.to_string()
                     }
                 }
-                Job::Answer => format!("[stub] {prompt}"),
+                Job::Answer => {
+                    // Echo the child instruction, not the assembled context.
+                    let answer = prompt.rsplit("[child]\n").next().unwrap_or(prompt).trim();
+                    format!("[stub] {answer}")
+                }
             };
             self.inbox
                 .borrow_mut()
