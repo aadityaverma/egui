@@ -823,6 +823,19 @@ impl SwarmDemo {
             "status": self.status,
             "has_agent": self.agent.is_some(),
             "has_chain": self.chain.is_some(),
+            "in_flight": self.agent.as_ref().map(|a| a.in_flight().len()).unwrap_or(0),
+            "declines": self
+                .agent
+                .as_ref()
+                .map(|a| {
+                    a.declines
+                        .iter()
+                        .rev()
+                        .take(5)
+                        .map(|(t, r)| (t.clone(), format!("{r:?}")))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
             "action": Self::url_param(&search, "action"),
             "last_cmd": self.last_cmd.clone(),
             "search": search,

@@ -502,10 +502,14 @@ impl Agent {
             // The peer still applies its own budget before executing.
             prompt_tokens: 0,
         };
-        let assignment = match self.lease_plan.grant(&task, pending_attempt, now_ms) {
-            Ok(a) => a,
-            Err(_) => return Vec::new(),
-        };
+        let assignment =
+            match self
+                .lease_plan
+                .grant_with_lease(&task, pending_attempt, self.lease_ms, now_ms)
+            {
+                Ok(a) => a,
+                Err(_) => return Vec::new(),
+            };
         if let Some(p) = self.pending.get_mut(&task_id) {
             p.assigned = Some(assignment.peer.clone());
         }
