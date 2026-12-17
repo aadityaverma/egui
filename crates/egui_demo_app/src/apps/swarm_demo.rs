@@ -156,7 +156,9 @@ impl Inference for LocalModel {
             // Canned, synchronous completion: enough to exercise the offer/
             // assign/lease/result path without a model download.
             let text = match job {
-                Job::Route => r#"{"action":"answer"}"#.to_string(),
+                Job::Route => {
+                    r#"{"action":"split","subtasks":["part one","part two"]}"#.to_string()
+                }
                 Job::Answer => format!("[stub] {prompt}"),
             };
             self.inbox

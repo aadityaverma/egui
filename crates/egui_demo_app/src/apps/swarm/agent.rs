@@ -957,6 +957,15 @@ impl Agent {
                 Vec::new()
             }
             Decision::Split(subtasks) => {
+                // Stage 1: only the root fans out. A worker that splits the
+                // root would publish subtasks back into the same root and
+                // bounce them between peers (Loop declines). Root-side
+                // fan-out with aggregation is Stage 2.
+                let is_root = self.roots.iter().any(|r| r.root_id == env.root_id);
+                if !is_root {
+                    self.answer_locally(env, inf, lease.clone());
+                    return Vec::new();
+                }
                 let budget_ok = self
                     .roots
                     .iter_mut()
@@ -1321,12 +1330,25 @@ mod tests {
     }
 
     #[test]
-    fn split_publishes_bounded_subtasks_that_extend_the_path() {
+    fn root_split_publishes_bounded_subtasks_that_extend_the_path() {
         let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
         let mut model = ScriptedModel::ready(vec![
             r#"{"action":"split","subtasks":["a","b","c","d"]}"#.into(),
         ]);
-        agent.on_envelope(incoming_task("them", Some("me"), 0), &mut model, 0, 0.0);
+        // Register the root so the agent is allowed to fan out.
+        let submitted = agent.submit("root".into(), None, 0);
+        let root_id = submitted
+            .iter()
+            .find_map(|a| match a {
+                Action::Publish(e) => Some(e.root_id.clone()),
+                _ => None,
+            })
+            .expect("root publish");
+        let mut task = incoming_task("them", Some("me"), 0);
+        task.root_id = root_id.clone();
+        task.task_id = format!("{root_id}-child");
+        task.path = vec!["them".into()];
+        agent.on_envelope(task, &mut model, 0, 0.0);
         let actions = agent.tick(&mut model, 1);
 
         let subs: Vec<&Envelope> = actions
@@ -1345,8 +1367,30 @@ mod tests {
                 "path records this peer"
             );
             assert_eq!(sub.deadline, 100_000, "deadline not extended by delegation");
-            assert_eq!(sub.root_id, "r-remote");
+            assert_eq!(sub.root_id, root_id);
         }
+    }
+
+    #[test]
+    fn non_root_worker_answers_instead_of_reopening_the_root() {
+        let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
+        let mut model = ScriptedModel::ready(vec![
+            r#"{"action":"split","subtasks":["a","b"]}"#.into(),
+            "the answer".into(),
+        ]);
+        // A worker that was delegated the root must not republish subtasks
+        // under the same root (that loops back to the root/peers). Stage 1:
+        // it answers locally until root-side aggregation exists.
+        let routed = agent.on_envelope(incoming_task("them", Some("me"), 0), &mut model, 0, 0.0);
+        let ticked = agent.tick(&mut model, 1);
+        let publishes = ticked
+            .iter()
+            .filter(|a| matches!(a, Action::Publish(e) if e.kind == Kind::Task))
+            .count();
+        assert_eq!(publishes, 0, "splitting a delegated root publishes no subtasks");
+        assert_eq!(model.started.len(), 2, "route then answer");
+        assert_eq!(model.started[1].1, Job::Answer);
+        let _ = routed;
     }
 
     #[test]
