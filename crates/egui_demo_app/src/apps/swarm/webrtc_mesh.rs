@@ -10,6 +10,17 @@
 //! some peers and not others -- which is why [`super::proto`] is idempotent and
 //! assumes loss.
 //!
+//! Signalling has two modes, chosen by [`super::fallback::signal_spec::resolve`]
+//! from the `signal=` URL parameter / `signal_url` setting:
+//!
+//! - **Decentralised (default).** All negotiation is done in JS by
+//!   `pocagi/src/signal_trystero.js` (Trystero over Nostr, `BitTorrent` trackers
+//!   and MQTT, plus our libp2p relay), reached through `globalThis.pocagiSignal`.
+//!   This file is then a thin wrapper: it hands JS the identity's sign/verify
+//!   hooks, receives envelopes through a callback, and calls `broadcast`.
+//! - **Mac dev fallback.** A `ws(s)://` URL selects the original WebSocket
+//!   signalling against `signal/server.ts` with Rust-side negotiation below.
+//!
 //! wasm only.
 
 use std::cell::RefCell;
@@ -56,6 +67,26 @@ impl Shared {
 
 pub struct WebRtcMesh {
     shared: Rc<RefCell<Shared>>,
+    /// Present in decentralised mode.
+    js: Option<JsSignal>,
+}
+
+/// The JS signalling handle plus what must stay alive with it.
+struct JsSignal {
+    handle: JsValue,
+    /// libp2p relay used only to carry signalling frames (backend `relay`).
+    relay: Rc<RefCell<Option<super::libp2p_relay::Libp2pRelay>>>,
+}
+
+impl Drop for JsSignal {
+    fn drop(&mut self) {
+        if let Ok(close) = js_sys::Reflect::get(&self.handle, &JsValue::from_str("close"))
+            && let Some(f) = close.dyn_ref::<js_sys::Function>()
+        {
+            let _ = f.call0(&self.handle);
+        }
+        self.relay.borrow_mut().take();
+    }
 }
 
 /// Deterministic tie-break so two peers never both offer ("glare"). The lower
@@ -73,11 +104,42 @@ fn send_signal(shared: &Rc<RefCell<Shared>>, msg: &serde_json::Value) {
     }
 }
 
+fn location_search() -> String {
+    web_sys::window()
+        .and_then(|w| w.location().search().ok())
+        .unwrap_or_default()
+}
+
+/// Value of `key` in a `?a=b&c=d` string (percent-decoded, `+` as space).
+fn param(search: &str, key: &str) -> Option<String> {
+    let q = search.strip_prefix('?').unwrap_or(search);
+    q.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        (k == key).then(|| {
+            js_sys::decode_uri_component(&v.replace('+', " "))
+                .ok()
+                .and_then(|s| s.as_string())
+                .unwrap_or_else(|| v.to_owned())
+        })
+    })
+}
+
 impl WebRtcMesh {
-    /// `signal_url` is the independent signalling endpoint, e.g.
-    /// `wss://<mac>.<tailnet>.ts.net:8443/signal`.
+    /// `signal_url` is the signalling setting: `auto` / a backend list
+    /// (`nostr`, `torrent`, `mqtt`, `relay`) for the decentralised stack, or a
+    /// `ws(s)://` URL for the Mac dev server (the old `wss://<mac>...`
+    /// placeholder means `auto`). The `signal=` URL parameter overrides it.
     pub fn connect(signal_url: &str, me: &str) -> Self {
-        let shared = Rc::new(RefCell::new(Shared {
+        use super::fallback::signal_spec::{SignalMode, resolve};
+        let search = location_search();
+        match resolve(signal_url, param(&search, "signal").as_deref()) {
+            SignalMode::Legacy(url) => Self::connect_legacy(&url, me),
+            SignalMode::Backends(backends) => Self::connect_js(&backends, me, &search),
+        }
+    }
+
+    fn empty_shared(me: &str) -> Rc<RefCell<Shared>> {
+        Rc::new(RefCell::new(Shared {
             me: me.to_owned(),
             inbox: Vec::new(),
             channels: HashMap::new(),
@@ -86,14 +148,137 @@ impl WebRtcMesh {
             last_error: None,
             dropped: 0,
             signal_open: false,
-        }));
+        }))
+    }
+
+    fn connect_js(backends: &[&'static str], me: &str, search: &str) -> Self {
+        let shared = Self::empty_shared(me);
+        let relay: Rc<RefCell<Option<super::libp2p_relay::Libp2pRelay>>> =
+            Rc::new(RefCell::new(None));
+
+        let global = js_sys::global();
+        let hook = js_sys::Reflect::get(&global, &JsValue::from_str("pocagiSignal"))
+            .ok()
+            .filter(|h| !h.is_undefined() && !h.is_null());
+        let start = hook
+            .as_ref()
+            .and_then(|h| js_sys::Reflect::get(h, &JsValue::from_str("start")).ok())
+            .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+        let (Some(hook), Some(start)) = (hook, start) else {
+            shared.borrow_mut().last_error =
+                Some("signalling unavailable: pocagiSignal missing (webllm_bridge.js not loaded)".to_owned());
+            return Self { shared, js: None };
+        };
+
+        let opts = js_sys::Object::new();
+        let set = |k: &str, v: &JsValue| {
+            let _ = js_sys::Reflect::set(&opts, &JsValue::from_str(k), v);
+        };
+        set("me", &JsValue::from_str(me));
+        let list = js_sys::Array::new();
+        for b in backends {
+            list.push(&JsValue::from_str(b));
+        }
+        set("backends", &list);
+
+        // Identity hooks. The signing key never leaves Rust; JS only ever sees
+        // proofs (a signed envelope carrying a binding string).
+        let me_owned = me.to_owned();
+        let sign = Closure::<dyn FnMut(String) -> String>::new(move |binding: String| {
+            super::fallback::link_proof::make(&me_owned, &binding)
+        });
+        set("signLink", sign.as_ref());
+        sign.forget();
+        let verify = Closure::<dyn FnMut(String) -> JsValue>::new(move |proof: String| {
+            match super::fallback::link_proof::verify(&proof) {
+                Some((pid, binding)) => {
+                    let o = js_sys::Object::new();
+                    let _ = js_sys::Reflect::set(&o, &"pid".into(), &JsValue::from_str(&pid));
+                    let _ = js_sys::Reflect::set(&o, &"binding".into(), &JsValue::from_str(&binding));
+                    o.into()
+                }
+                None => JsValue::NULL,
+            }
+        });
+        set("verifyLink", verify.as_ref());
+        verify.forget();
+
+        // Envelopes from authenticated links; each is still signature-checked.
+        {
+            let shared = Rc::clone(&shared);
+            let on_msg = Closure::<dyn FnMut(String, String)>::new(move |_pid: String, text: String| {
+                match super::identity::wire::decode(&text) {
+                    super::identity::wire::Decoded::Accept(env) => shared.borrow_mut().inbox.push(env),
+                    super::identity::wire::Decoded::Dropped => {}
+                    super::identity::wire::Decoded::NotEnvelope => shared.borrow_mut().dropped += 1,
+                }
+            });
+            set("onMessage", on_msg.as_ref());
+            on_msg.forget();
+        }
+
+        // Backend `relay`: the libp2p relay carries our signalling frames. The
+        // JS handle does not exist until `start` returns, so route through a cell.
+        let handle_cell: Rc<RefCell<Option<JsValue>>> = Rc::new(RefCell::new(None));
+        if backends.contains(&"relay") {
+            let host = web_sys::window()
+                .and_then(|w| w.location().hostname().ok())
+                .unwrap_or_default();
+            let addr = super::fallback::signal_spec::relay_addr(&host, param(search, "relay").as_deref());
+            let cell = Rc::clone(&handle_cell);
+            let on_raw = Closure::<dyn FnMut(String)>::new(move |text: String| {
+                let Some(h) = cell.borrow().clone() else {
+                    return;
+                };
+                if let Ok(f) = js_sys::Reflect::get(&h, &"relayIn".into())
+                    && let Some(f) = f.dyn_ref::<js_sys::Function>()
+                {
+                    let _ = f.call1(&h, &JsValue::from_str(&text));
+                }
+            });
+            let transport = super::libp2p_relay::Libp2pRelay::connect_with_raw(
+                &addr,
+                Some(on_raw.as_ref().unchecked_ref::<js_sys::Function>().clone()),
+            );
+            on_raw.forget();
+            *relay.borrow_mut() = Some(transport);
+
+            let relay_for_send = Rc::clone(&relay);
+            let send = Closure::<dyn FnMut(String)>::new(move |text: String| {
+                if let Some(r) = relay_for_send.borrow().as_ref() {
+                    r.publish_raw(&text);
+                }
+            });
+            let relay_obj = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&relay_obj, &"send".into(), send.as_ref());
+            send.forget();
+            set("relay", &relay_obj);
+        }
+
+        match start.call1(&hook, &opts) {
+            Ok(handle) => {
+                *handle_cell.borrow_mut() = Some(handle.clone());
+                Self {
+                    shared,
+                    js: Some(JsSignal { handle, relay }),
+                }
+            }
+            Err(err) => {
+                shared.borrow_mut().last_error = Some(format!("signalling start failed: {err:?}"));
+                Self { shared, js: None }
+            }
+        }
+    }
+
+    fn connect_legacy(signal_url: &str, me: &str) -> Self {
+        let shared = Self::empty_shared(me);
 
         let url = format!("{signal_url}?peer={me}");
         let ws = match WebSocket::new(&url) {
             Ok(ws) => ws,
             Err(err) => {
                 shared.borrow_mut().last_error = Some(format!("signalling unreachable: {err:?}"));
-                return Self { shared };
+                return Self { shared, js: None };
             }
         };
 
@@ -141,7 +326,7 @@ impl WebRtcMesh {
         }
 
         shared.borrow_mut().signal = Some(ws);
-        Self { shared }
+        Self { shared, js: None }
     }
 }
 
@@ -452,6 +637,13 @@ fn add_ice(
     }
 }
 
+/// `handle[name](arg)`; `None` if the handle has no such function or it throws.
+fn call_method(handle: &JsValue, name: &str, arg: &JsValue) -> Option<JsValue> {
+    let f = js_sys::Reflect::get(handle, &JsValue::from_str(name)).ok()?;
+    let f = f.dyn_ref::<js_sys::Function>()?;
+    f.call1(handle, arg).ok()
+}
+
 impl SwarmTransport for WebRtcMesh {
     fn name(&self) -> &'static str {
         "webrtc-mesh"
@@ -459,6 +651,16 @@ impl SwarmTransport for WebRtcMesh {
 
     fn publish(&mut self, env: &Envelope) {
         let text = super::identity::wire::encode(env);
+        if let Some(js) = &self.js {
+            // One logical link per remote peer; JS picks the best open backend.
+            let sent = call_method(&js.handle, "broadcast", &JsValue::from_str(&text))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            if sent < 1.0 {
+                self.shared.borrow_mut().dropped += 1;
+            }
+            return;
+        }
         let mut shared = self.shared.borrow_mut();
         let mut sent = 0usize;
         // Per-peer, not broadcast: a channel that is not open yet simply misses
@@ -492,6 +694,22 @@ impl SwarmTransport for WebRtcMesh {
     }
 
     fn health(&self) -> TransportHealth {
+        if let Some(js) = &self.js {
+            let status = call_method(&js.handle, "status", &JsValue::UNDEFINED).unwrap_or(JsValue::NULL);
+            let get = |k: &str| js_sys::Reflect::get(&status, &JsValue::from_str(k)).ok();
+            let peers = get("peers").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+            if peers > 0 {
+                return TransportHealth::Up { peers };
+            }
+            if get("allFailed").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let reason = get("error")
+                    .and_then(|v| v.as_string())
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(|| "every signalling backend failed".to_owned());
+                return TransportHealth::Down { reason };
+            }
+            return TransportHealth::Connecting;
+        }
         let shared = self.shared.borrow();
         let open = shared.open_channels();
         if open > 0 {
