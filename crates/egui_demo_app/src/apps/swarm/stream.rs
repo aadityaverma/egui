@@ -667,7 +667,7 @@ mod agent_tests {
             msg_id: "res".into(),
             kind: Kind::Result,
             origin: "w".into(),
-            payload: Payload::Result {
+            payload: Payload::Result { grounded: false,
                 text: "abc".into(),
                 by: "w".into(),
                 partial: false,

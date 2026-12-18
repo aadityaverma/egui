@@ -48,6 +48,9 @@ pub struct Merged {
     /// Groups tied for most votes (length 1 means no tie); pattern or cluster seed.
     pub ties: Vec<String>,
     pub mode: Mode,
+    /// Voters whose answer came from their private files, when the vote was
+    /// restricted to those (see [`merge_grounded`]); 0 otherwise.
+    pub grounded_voters: usize,
 }
 
 impl Merged {
@@ -58,7 +61,8 @@ impl Merged {
     /// e.g. "3/3 agree", "2/3 agree", "1/2 agree (tie)".
     pub fn label(&self) -> String {
         let tie = if self.is_tie() { " (tie)" } else { "" };
-        format!("{}/{} agree{tie}", self.agree, self.voters)
+        let g = if self.grounded_voters > 0 { " from files" } else { "" };
+        format!("{}/{} agree{tie}{g}", self.agree, self.voters)
     }
 }
 
@@ -242,7 +246,32 @@ fn finish(
         total: results.len(),
         ties,
         mode,
+        grounded_voters: 0,
     }
+}
+
+/// Vote that prefers answers generated from peers' private files.
+///
+/// A peer without relevant files replies [`NO_RELEVANT`](super::files::NO_RELEVANT)
+/// or guesses; its reply should not outvote a peer that actually read a file.
+/// So: "nothing relevant" replies never vote (unless nobody else replied), and
+/// when at least one reply is grounded only grounded replies vote. `grounded[i]`
+/// says whether `results[i]` is file-grounded (missing entries count as not).
+pub fn merge_grounded(results: &[String], grounded: &[bool]) -> Merged {
+    let is_g = |i: usize| grounded.get(i).copied().unwrap_or(false);
+    let usable: Vec<usize> =
+        (0..results.len()).filter(|&i| results[i] != super::files::NO_RELEVANT).collect();
+    let g: Vec<usize> = usable.iter().copied().filter(|&i| is_g(i)).collect();
+    let pool = if g.is_empty() { usable } else { g.clone() };
+    if pool.is_empty() || pool.len() == results.len() {
+        return merge(results);
+    }
+    let sub: Vec<String> = pool.iter().map(|&i| results[i].clone()).collect();
+    let mut m = merge(&sub);
+    m.winner_index = m.winner_index.map(|w| pool[w]);
+    m.total = results.len();
+    m.grounded_voters = g.len();
+    m
 }
 
 /// Vote over `results` (one reply per voter, in arrival order).
@@ -256,6 +285,7 @@ pub fn merge(results: &[String]) -> Merged {
         total: results.len(),
         ties: Vec::new(),
         mode: Mode::None,
+        grounded_voters: 0,
     };
     let widgets: Vec<Option<Value>> = results.iter().map(|r| parse_widget(r)).collect();
     if widgets.iter().any(Option::is_some) {
@@ -424,5 +454,33 @@ mod tests {
         // no shared types; tokens {rust,is,fast,go} vs {speed}: both jaccards 0.
         assert_eq!(similarity(&a, &b), 0.0);
         assert_eq!(pattern_of(&a), "button,section,text");
+    }
+
+    #[test]
+    fn grounded_answers_win_the_vote_over_a_larger_ungrounded_group() {
+        let r: Vec<String> = ["The budget is 4.2 million.", "I do not know the budget.", "No idea what budget you mean."]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let m = merge_grounded(&r, &[true, false, false]);
+        assert_eq!(m.reply, r[0]);
+        assert_eq!(m.winner_index, Some(0));
+        assert_eq!((m.voters, m.grounded_voters, m.total), (1, 1, 3));
+        assert!(m.label().ends_with("from files"));
+        // Without any grounded reply it is the ordinary vote.
+        assert_eq!(merge_grounded(&r, &[false; 3]), merge(&r));
+    }
+
+    #[test]
+    fn nothing_relevant_replies_do_not_vote() {
+        use crate::apps::swarm::files::NO_RELEVANT;
+        let r = vec![NO_RELEVANT.to_owned(), "Fees are 0.26 percent.".to_owned(), NO_RELEVANT.to_owned()];
+        let m = merge_grounded(&r, &[false, true, false]);
+        assert_eq!(m.reply, r[1]);
+        assert_eq!(m.winner_index, Some(1));
+        let ungrounded = merge_grounded(&r, &[false, false, false]);
+        assert_eq!(ungrounded.winner_index, Some(1), "an honest guess beats nothing");
+        let none = merge_grounded(&[NO_RELEVANT.to_owned()], &[false]);
+        assert_eq!(none.reply, NO_RELEVANT);
     }
 }

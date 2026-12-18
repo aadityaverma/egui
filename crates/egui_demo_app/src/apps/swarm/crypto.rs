@@ -358,7 +358,7 @@ mod tests {
     #[test]
     fn sealable_kinds() {
         assert!(is_sealable(&opine()));
-        assert!(is_sealable(&Payload::Result { text: "x".into(), by: "p".into(), partial: false, attempt: 0 }));
+        assert!(is_sealable(&Payload::Result { grounded: false, text: "x".into(), by: "p".into(), partial: false, attempt: 0 }));
         assert!(is_sealable(&Payload::Token { attempt: 0, seq: 0, text: "x".into(), is_final: false }));
         assert!(!is_sealable(&Payload::Hello {
             nickname: "n".into(),
@@ -416,7 +416,7 @@ mod tests {
         note_peer(&c.peer_id(), &c.public_key_bytes());
         wire::set_identity(seed(&a));
         let text = wire::encode(&env(&a, None, opine()));
-        let direct = wire::encode(&env(&a, Some(&b), Payload::Result { text: PROMPT.into(), by: a.peer_id(), partial: false, attempt: 0 }));
+        let direct = wire::encode(&env(&a, Some(&b), Payload::Result { grounded: false, text: PROMPT.into(), by: a.peer_id(), partial: false, attempt: 0 }));
         for t in [&text, &direct] {
             assert!(!t.contains("hunter2") && !t.contains("secret prompt"), "plaintext leaked: {t}");
         }
@@ -467,5 +467,49 @@ mod tests {
         let text = wire::encode(&env(&a, Some(&b), opine()));
         assert!(!text.contains(PROMPT));
         assert_eq!(stats().seal_no_recipient, 1);
+    }
+
+    #[test]
+    fn file_grounded_task_and_result_are_sealed_to_the_task_group() {
+        use crate::apps::swarm::files;
+        setup(true);
+        let (a, b, x) = (Identity::generate(), Identity::generate(), Identity::generate());
+        let seed = |i: &Identity| Identity::from_bytes(&i.to_bytes());
+        note_peer(&b.peer_id(), &b.public_key_bytes());
+        wire::set_identity(seed(&a));
+        let question = "which zeppelin hangar budget did hunter2 approve?";
+        let task = Payload::Opine { topic: files::mark(question) };
+        let t = wire::encode(&env(&a, Some(&b), task.clone()));
+        wire::clear_identities();
+        note_peer(&a.peer_id(), &a.public_key_bytes());
+        wire::set_identity(seed(&b));
+        let answer = Payload::Result {
+            text: "grounded answer: 4.2 million".into(),
+            by: b.peer_id(),
+            partial: false,
+            attempt: 1,
+            grounded: true,
+        };
+        let mut result_env = env(&b, Some(&a), answer.clone());
+        result_env.kind = Kind::Result;
+        let r = wire::encode(&result_env);
+        for (wire_text, secrets) in [(&t, ["zeppelin", "swarm:files"]), (&r, ["4.2 million", "\"grounded\":true"])] {
+            for secret in secrets {
+                assert!(!wire_text.contains(secret), "leaked {secret}: {wire_text}");
+            }
+            assert!(wire_text.contains("\"sealed\""), "sealed on the wire");
+        }
+        // Only the addressed peer opens the task; an outsider and the hub cannot.
+        wire::clear_identities();
+        wire::set_identity(seed(&x));
+        assert!(matches!(wire::decode(&t), Decoded::Dropped));
+        wire::clear_identities();
+        wire::set_identity(seed(&b));
+        let Decoded::Accept(opened) = wire::decode(&t) else { panic!("{:?}", stats()) };
+        assert_eq!(opened.payload, task);
+        wire::clear_identities();
+        wire::set_identity(seed(&a));
+        let Decoded::Accept(res) = wire::decode(&r) else { panic!("{:?}", stats()) };
+        assert_eq!(res.payload, answer);
     }
 }
