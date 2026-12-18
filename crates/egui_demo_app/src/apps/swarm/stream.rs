@@ -139,6 +139,28 @@ mod tests {
     }
 
     #[test]
+    fn lossy_link_with_replay_reorder_and_delay_reassembles() {
+        // A lossy link drops seq 1, reorders seq 2 ahead of seq 0, duplicates
+        // seq 0, and delays the final chunk. The receiver must reassemble the
+        // original stream once the retransmitted seq 1 and delayed final arrive.
+        let frames = [
+            chunk(2, "c", false),
+            chunk(0, "a", false),
+            chunk(0, "a", false),
+            chunk(1, "b", false),
+            chunk(3, "d", true),
+        ];
+        let mut s = StreamAccumulator::new();
+        for frame in frames {
+            if let Some(text) = s.push(frame) {
+                assert_eq!(text, "abcd");
+            }
+        }
+        assert!(s.is_done());
+        assert_eq!(s.text(), "abcd");
+    }
+
+    #[test]
     fn reordered_final_buffered_until_gap_fills() {
         let mut s = StreamAccumulator::new();
         assert_eq!(s.push(chunk(1, "b", true)), None);

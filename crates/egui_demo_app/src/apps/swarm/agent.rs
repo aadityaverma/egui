@@ -2831,12 +2831,19 @@ mod tests {
     }
 
     #[cfg(feature = "swarm-leases")]
-    fn lease_swarm(skip_assign: Option<&str>) -> (Vec<LeaseNode>, String) {
+    #[cfg(feature = "swarm-leases")]
+    fn lease_swarm_with_lease(
+        lease_ms: u64,
+        skip_assign: Option<&str>,
+    ) -> (Vec<LeaseNode>, String) {
         let mut nodes = vec![
             LeaseNode::new("root", vec![]),
             LeaseNode::new("p1", vec![r#"{"action":"answer"}"#, "p1 answer"]),
             LeaseNode::new("p2", vec![r#"{"action":"answer"}"#, "p2 answer"]),
         ];
+        for node in &mut nodes {
+            set_lease_ms(&mut node.agent, lease_ms);
+        }
 
         let mut actions = Vec::new();
         for node in &mut nodes {
@@ -2860,6 +2867,11 @@ mod tests {
             .set_quorum(1);
         deliver_leases(&mut nodes, 100, actions, skip_assign);
         (nodes, task_id)
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    fn lease_swarm(skip_assign: Option<&str>) -> (Vec<LeaseNode>, String) {
+        lease_swarm_with_lease(super::super::leases::DEFAULT_LEASE_MS, skip_assign)
     }
 
     #[cfg(feature = "swarm-leases")]
@@ -3039,6 +3051,71 @@ mod tests {
             nodes[2].model.started.len(),
             0,
             "a bidding peer that was not assigned should not run"
+        );
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn expired_lease_reassigns_within_the_short_lease_window() {
+        let (mut nodes, task_id) = lease_swarm_with_lease(3_000, None);
+        assert_eq!(nodes[0].agent.pending[&task_id].attempt, 1);
+
+        // p1 was assigned but never ran; its 3 s lease expires at 3 100 ms.
+        // Make it unattractive for the reassignment, then let the root re-offer
+        // attempt 2; the spare peer should pick it up.
+        nodes[0]
+            .agent
+            .lease_plan
+            .add_offer(super::super::leases::Offer {
+                peer: "p1".into(),
+                model: "qwen".into(),
+                load: 0.99,
+                tok_per_s: 10.0,
+                max_ctx: 8192,
+            });
+        let root_actions = {
+            let root = &mut nodes[0];
+            root.agent.tick(&mut root.model, 4_000)
+        };
+        // Simulate p1 being unreachable: drop its offers/acks so the root
+        // cannot silently reuse the dead peer for attempt 2.
+        let root_actions: Vec<Action> = root_actions
+            .into_iter()
+            .filter(|a| match a {
+                Action::Publish(env) => env.origin != "p1" && env.target.as_deref() != Some("p1"),
+                _ => true,
+            })
+            .collect();
+        deliver_leases(&mut nodes, 4_000, root_actions, None);
+
+        assert_eq!(
+            nodes[0].agent.pending[&task_id].attempt, 2,
+            "expired lease must reassign instead of waiting for the deadline"
+        );
+        assert!(
+            nodes[2]
+                .agent
+                .in_flight()
+                .iter()
+                .any(|f| f.env.task_id == task_id),
+            "p2 should run the reassigned attempt"
+        );
+        assert!(
+            nodes[2]
+                .agent
+                .in_flight()
+                .iter()
+                .any(|f| f.env.task_id == task_id
+                    && f.lease.as_ref().is_some_and(|l| l.attempt == 2)),
+            "p2 should hold attempt 2"
+        );
+        assert!(
+            nodes[1]
+                .agent
+                .in_flight()
+                .iter()
+                .all(|f| f.lease.as_ref().is_some_and(|l| l.attempt != 2)),
+            "p1 must not hold the reassigned attempt"
         );
     }
 
