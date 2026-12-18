@@ -1536,6 +1536,10 @@ impl SwarmDemo {
         if let Some(hub) = query_param(&search, "hub") {
             self.hub_url = hub;
         }
+        // Lets e2e point transport A at a locally run pocagi-relay.
+        if let Some(relay) = query_param(&search, "relay") {
+            self.relay_addr = relay;
+        }
         if has_action && search != self.last_cmd {
             self.last_cmd = search.clone();
             if let Some(action) = query_param(&search, "action") {
