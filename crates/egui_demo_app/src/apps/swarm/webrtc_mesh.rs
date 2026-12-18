@@ -276,9 +276,11 @@ fn wire_channel(shared: &Rc<RefCell<Shared>>, other: &str, channel: &RtcDataChan
         let Some(text) = ev.data().as_string() else {
             return;
         };
-        match serde_json::from_str::<Envelope>(&text) {
-            Ok(env) => shared_msg.borrow_mut().inbox.push(env),
-            Err(_) => shared_msg.borrow_mut().dropped += 1,
+        match super::identity::wire::decode(&text) {
+            super::identity::wire::Decoded::Accept(env) => shared_msg.borrow_mut().inbox.push(env),
+            // Policy drops are counted in the wire stats.
+            super::identity::wire::Decoded::Dropped => {}
+            super::identity::wire::Decoded::NotEnvelope => shared_msg.borrow_mut().dropped += 1,
         }
     });
     channel.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
@@ -429,10 +431,7 @@ impl SwarmTransport for WebRtcMesh {
     }
 
     fn publish(&mut self, env: &Envelope) {
-        let Ok(text) = serde_json::to_string(env) else {
-            self.shared.borrow_mut().dropped += 1;
-            return;
-        };
+        let text = super::identity::wire::encode(env);
         let mut shared = self.shared.borrow_mut();
         let mut sent = 0usize;
         // Per-peer, not broadcast: a channel that is not open yet simply misses

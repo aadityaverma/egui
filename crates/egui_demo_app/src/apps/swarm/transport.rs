@@ -100,10 +100,7 @@ impl WsHub {
     }
 
     fn send_now(&mut self, env: &Envelope) {
-        let Ok(text) = serde_json::to_string(env) else {
-            self.dropped += 1;
-            return;
-        };
+        let text = super::identity::wire::encode(env);
         match &mut self.sender {
             Some(sender) => sender.send(ewebsock::WsMessage::Text(text)),
             None => self.dropped += 1,
@@ -141,12 +138,15 @@ impl SwarmTransport for WsHub {
                 ewebsock::WsEvent::Message(ewebsock::WsMessage::Text(text)) => {
                     // The hub interleaves its own control frames with relayed
                     // envelopes. Control frames are not protocol messages.
-                    if let Ok(env) = serde_json::from_str::<Envelope>(&text) {
-                        out.push(env);
-                    } else if let Ok(ctl) = serde_json::from_str::<serde_json::Value>(&text) {
+                    use super::identity::wire::{decode, Decoded};
+                    match decode(&text) {
+                        Decoded::Accept(env) => out.push(env),
+                        Decoded::Dropped => {}
+                        Decoded::NotEnvelope => if let Ok(ctl) = serde_json::from_str::<serde_json::Value>(&text) {
                         if let Some(n) = ctl.get("members").and_then(serde_json::Value::as_u64) {
                             self.members = n as usize;
                         }
+                    }
                     }
                 }
                 ewebsock::WsEvent::Message(_) => {}
