@@ -9,7 +9,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Stable, persisted peer identity. Short hex derived from the peer's keypair.
+/// Stable, persisted peer identity: 16 hex chars.
+///
+/// In signed mode (`swarm::identity`, enforced by the `swarm-signed` feature)
+/// this is the first 8 bytes of SHA-256(ed25519 public key), so an envelope's
+/// `origin` can be checked against the key that signed it. Without signing,
+/// it is only a self-asserted label (currently a random value kept in
+/// sessionStorage) and `origin`, `target` and `by` can be spoofed by anyone on
+/// the hub.
 pub type PeerId = String;
 
 /// Ties every message to the work it belongs to.

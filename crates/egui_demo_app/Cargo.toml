@@ -27,6 +27,9 @@ default = ["wgpu", "persistence", "wayland", "x11"]
 
 web_app = ["http", "persistence"]
 swarm-leases = []
+# Drop unsigned or forged envelopes (see swarm/identity.rs `Verifier`). Off: signatures are
+# still verifiable but nothing is enforced.
+swarm-signed = []
 
 accessibility_inspector = ["dep:accesskit", "dep:accesskit_consumer", "eframe/accesskit"]
 easymark = [] # easymark is off by default, because it a pretty shitty markup language
@@ -66,6 +69,11 @@ profiling.workspace = true
 # Not wasm-only: the swarm protocol carries its own serialization and is
 # unit-tested on the host, where the browser transports do not exist.
 serde_json = "1.0"
+# Peer identity (swarm/identity.rs). Seeds come from getrandom 0.3 (wasm_js on web), not
+# from rand_core, so no extra RNG backend is needed.
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+sha2 = "0.10"
+getrandom_03 = { package = "getrandom", version = "0.3" }
 
 # Optional dependencies:
 accesskit = { workspace = true, optional = true }
