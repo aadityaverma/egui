@@ -4,6 +4,9 @@
 //! it does not have -- how many times a session may re-ask, and what to say
 //! differently each time.
 
+// Built and unit-tested but not wired into the running app yet.
+#![cfg_attr(not(test), expect(dead_code))]
+
 use crate::apps::llm::SessionId;
 use std::collections::HashMap;
 

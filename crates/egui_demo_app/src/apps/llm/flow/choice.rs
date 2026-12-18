@@ -6,6 +6,9 @@
 //! 50% routable and a deterministic fallback covers the rest. A wrong branch is
 //! recoverable; a stalled flow is not.
 
+// Built and unit-tested but not (fully) wired into the running app yet.
+#![expect(dead_code)]
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChoiceOutcome {
     /// The reply was exactly one option.

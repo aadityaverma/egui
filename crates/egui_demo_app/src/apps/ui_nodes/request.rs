@@ -63,6 +63,7 @@ impl Msg {
 /// `profile` is `"full"` (all 28 node types) or `"core"` (the original 11):
 /// measured on 30 prompts, core passed validation 97% vs 87% and was ~1 s
 /// faster, while full offers far more variety.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
 pub fn options_json(constrain: bool, profile: &str) -> String {
     serde_json::json!({
         "ui": "json",

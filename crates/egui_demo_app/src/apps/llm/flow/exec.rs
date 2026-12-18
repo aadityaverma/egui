@@ -8,6 +8,9 @@
 //! The stepping is pure -- no egui, no wasm -- so the state machine is tested on
 //! the host and the browser glue stays thin.
 
+// Built and unit-tested but not wired into the running app yet.
+#![cfg_attr(not(test), expect(dead_code))]
+
 use std::collections::HashMap;
 
 use super::{Flow, FlowError, NodeOutcome, NodeType, Schedule, loop_count, render_template};

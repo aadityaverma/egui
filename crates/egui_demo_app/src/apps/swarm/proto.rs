@@ -397,6 +397,7 @@ impl PeerTable {
             .retain(|_, p| now_ms.saturating_sub(p.last_seen_ms) <= PEER_FORGET_MS);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get(&self, peer_id: &str) -> Option<&PeerInfo> {
         self.peers.get(peer_id)
     }
@@ -408,10 +409,12 @@ impl PeerTable {
         out
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn len(&self) -> usize {
         self.peers.len()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_empty(&self) -> bool {
         self.peers.is_empty()
     }
@@ -521,6 +524,7 @@ pub struct RootTracker {
     /// it without the caller having to remember when it started.
     pub deadline_hint: u64,
     spawned: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     seen_msgs: HashMap<String, ()>,
     results: HashMap<TaskId, Vec<(PeerId, String)>>,
     /// `(task, peer)` results that were generated from the peer's private files.
@@ -566,12 +570,14 @@ impl RootTracker {
     }
 
     #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn close_reason(&self) -> Option<CloseReason> {
         self.closed
     }
 
     /// True the first time this `msg_id` is seen. Transports duplicate; this is
     /// the single place that is allowed to care.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn accept_once(&mut self, msg_id: &str) -> bool {
         self.seen_msgs.insert(msg_id.to_owned(), ()).is_none()
     }
@@ -589,6 +595,7 @@ impl RootTracker {
     }
 
     #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn spawned(&self) -> usize {
         self.spawned
     }

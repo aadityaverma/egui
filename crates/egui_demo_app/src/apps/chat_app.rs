@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 #[derive(Debug)]
+#[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))]
 enum LlmEvent {
     Progress {
         text: String,

@@ -5,12 +5,14 @@
 //! the decision logic here is exercised on the host with a scripted model. The
 //! browser implementation lives in `swarm_demo`.
 
+#[cfg(feature = "swarm-leases")]
 use super::context::{self, Fragment};
 use super::proto::{
     Cap, CloseReason, DEFAULT_DEADLINE_MS, DEFAULT_MAX_FANOUT, DEFAULT_MAX_HOPS, Decision, Decline,
-    Envelope, HELLO_INTERVAL_MS, Kind, LocalState, Payload, PeerId, PeerTable, RejectReason,
-    RootTracker, TaskId, claim_delay_ms, derive_subtask, parse_decision, should_execute,
+    Envelope, HELLO_INTERVAL_MS, Kind, LocalState, Payload, PeerId, PeerTable, RootTracker, TaskId, claim_delay_ms, derive_subtask, parse_decision, should_execute,
 };
+#[cfg(feature = "swarm-leases")]
+use super::proto::RejectReason;
 use super::stream::{StreamAccumulator, StreamLinks, TokenChunk};
 
 /// What the local model is being asked to do for a given task.
@@ -25,6 +27,7 @@ pub enum Job {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Completed {
     Text(String),
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
     Failed(String),
 }
 
@@ -32,6 +35,7 @@ pub enum Completed {
 /// deltas are optional; implementations that cannot stream still return Done.
 #[derive(Clone, Debug, PartialEq)]
 pub enum InferenceEvent {
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
     Token { delta: String },
     Done(Completed),
 }
@@ -99,6 +103,7 @@ pub fn task_text(payload: &Payload) -> Option<String> {
 
 /// Renew a lease this early in its final window so a delayed ack cannot
 /// expire the assignment before the worker finishes.
+#[cfg(feature = "swarm-leases")]
 const RENEW_MARGIN_MS: u64 = 5_000;
 
 /// A lease this peer holds (or the root granted it). `None` on the legacy
@@ -106,7 +111,9 @@ const RENEW_MARGIN_MS: u64 = 5_000;
 #[derive(Clone, Debug)]
 pub struct Lease {
     pub attempt: u32,
+    #[expect(dead_code)]
     pub peer: PeerId,
+    #[cfg_attr(not(feature = "swarm-leases"), expect(dead_code))]
     pub expires_ms: u64,
 }
 
@@ -320,6 +327,7 @@ pub struct Agent {
 /// Root-side fan-out: children spawned by the root and their results.
 #[cfg(feature = "swarm-leases")]
 struct RootFanout {
+    #[expect(dead_code)]
     root_id: TaskId,
     children: Vec<TaskId>,
     results: Vec<(TaskId, String)>,
@@ -346,6 +354,7 @@ impl RootFanout {
 
 #[cfg(feature = "swarm-leases")]
 struct Fanout {
+    #[expect(dead_code)]
     root_id: TaskId,
     parent_task: TaskId,
     origin: PeerId,
@@ -406,10 +415,12 @@ impl Agent {
         self.files = lib;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn library(&self) -> &super::files::SharedLibrary {
         &self.files
     }
 
+    #[allow(dead_code)]
     pub fn set_quote_cap_words(&mut self, n: usize) {
         self.quote_cap_words = n.max(1);
     }
@@ -420,6 +431,7 @@ impl Agent {
     }
 
     /// Answers generated from private files so far.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn grounded_answers(&self) -> usize {
         self.grounded_answers
     }
@@ -435,11 +447,13 @@ impl Agent {
         )
     }
 
+    #[allow(dead_code)]
     pub fn root(&self, root_id: &str) -> Option<&RootTracker> {
         self.roots.iter().find(|r| r.root_id == root_id)
     }
 
     /// Close envelopes ignored because they did not come from the root's owner.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn foreign_closes_dropped(&self) -> u64 {
         self.foreign_closes_dropped
     }
@@ -473,16 +487,19 @@ impl Agent {
         self.root_owners.insert(env.root_id.clone(), owner);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn in_flight(&self) -> &[InFlight] {
         &self.in_flight
     }
 
     /// Debug/tests: number of live token streams (partials seen but not final).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn stream_count(&self) -> usize {
         self.streams.len()
     }
 
     /// Debug/tests: count of partial actions published by this agent.
+    #[allow(dead_code)]
     pub fn partials_seen(&self) -> usize {
         self.partials_seen
     }
@@ -597,6 +614,7 @@ impl Agent {
 
     /// The role of one peer (`None` if unknown or stale).
     #[cfg(feature = "swarm-leases")]
+    #[cfg_attr(not(test), expect(dead_code))]
     pub fn role_of(&self, peer: &str, now_ms: u64) -> Option<super::leases::Role> {
         self.roles(now_ms)
             .into_iter()
@@ -1578,6 +1596,7 @@ impl Agent {
             }
 
             Kind::Result => {
+                #[cfg_attr(not(feature = "swarm-leases"), expect(unused_variables))]
                 let Payload::Result {
                     text, by, attempt, grounded, ..
                 } = env.payload.clone()
@@ -2003,7 +2022,7 @@ impl Agent {
         let Some(idx) = self.in_flight.iter().position(|f| f.env.task_id == task_id) else {
             return Vec::new();
         };
-        let (aggregator, attempt, env_for_token, final_text, seq) = {
+        let (aggregator, attempt, env_for_token, seq) = {
             let flight = &self.in_flight[idx];
             if flight.job != Job::Answer {
                 return Vec::new();
@@ -2018,13 +2037,11 @@ impl Agent {
             let aggregator = fanout_origin.unwrap_or_else(|| flight.env.origin.clone());
             let attempt = flight.lease.as_ref().map(|l| l.attempt).unwrap_or(0);
             let stream = self.streams.get(&(task_id.to_owned(), attempt));
-            let (final_text, seq) = match stream {
-                Some(stream) if !stream.text().is_empty() => {
-                    (stream.text().to_owned(), stream.seq())
-                }
+            let seq = match stream {
+                Some(stream) if !stream.text().is_empty() => stream.seq(),
                 _ => return Vec::new(),
             };
-            (aggregator, attempt, flight.env.clone(), final_text, seq)
+            (aggregator, attempt, flight.env.clone(), seq)
         };
         if aggregator == self.peer_id {
             return Vec::new();
@@ -4675,7 +4692,7 @@ mod tests {
     }
 
     fn agent_with_file(name: &str, text: &str) -> Agent {
-        let mut a = Agent::new("me".into(), "mine".into(), "qwen".into());
+        let a = Agent::new("me".into(), "mine".into(), "qwen".into());
         a.library().borrow_mut().add_text(name, text).unwrap();
         a
     }

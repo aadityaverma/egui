@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub const DEFAULT_LEASE_MS: u64 = 20_000;
 pub const MAX_ATTEMPTS: u32 = 3;
 /// Load above which a peer declines new work (matches `LOAD_ACCEPT_THRESHOLD`).
@@ -74,6 +75,7 @@ impl Plan {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn offers(&self) -> &[Offer] {
         &self.offers
     }
@@ -132,6 +134,7 @@ impl Plan {
         Ok(assignment)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn grant(&mut self, task: &Task, attempt: u32, now_ms: u64) -> Result<Assignment, Reject> {
         self.grant_with_lease(task, attempt, DEFAULT_LEASE_MS, now_ms)
     }
@@ -151,6 +154,7 @@ impl Plan {
     }
 
     /// Leases that should have expired; callers reassign these (new attempt).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn expired(&self, now_ms: u64) -> Vec<Assignment> {
         self.live
             .values()

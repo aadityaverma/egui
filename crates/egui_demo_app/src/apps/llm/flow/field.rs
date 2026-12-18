@@ -10,6 +10,9 @@
 //! object is assembled here. It costs one generation per field instead of one
 //! per node -- the trade is latency for actually working.
 
+// Built and unit-tested but not wired into the running app yet.
+#![cfg_attr(not(test), expect(dead_code))]
+
 /// The prompt for a single field of a multi-field request.
 pub fn field_prompt(question: &str, field: &str) -> String {
     format!(

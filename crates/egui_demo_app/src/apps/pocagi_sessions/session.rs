@@ -1,6 +1,9 @@
 //! A chat session: transcript, streaming reveal, and the state block that
 //! carries widget values back to the model.
 
+// Built and unit-tested but not wired into the running app yet.
+#![cfg_attr(not(test), expect(dead_code))]
+
 use super::dsl::{self, Accepted, RejectedTag};
 use super::widgets::WidgetInstance;
 use crate::apps::llm::{SessionId, SessionWindow};

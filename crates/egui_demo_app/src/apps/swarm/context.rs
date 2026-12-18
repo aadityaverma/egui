@@ -4,8 +4,12 @@
 //! provenance; deduplication is by id (first copy wins). Truncation is explicit
 //! and lossy — it never claims to be lossless.
 
+// Only the lease-based fan-out assembles prompts.
+#![cfg_attr(not(any(test, feature = "swarm-leases")), expect(dead_code))]
+
 /// Default prompt budget in characters, not bytes. Keep this conservative:
 /// tokenizers do not map characters to tokens one-to-one.
+#[cfg_attr(not(feature = "swarm-leases"), expect(dead_code))]
 pub const DEFAULT_BUDGET_CHARS: usize = 4096;
 
 /// Prompt template identity. Bumping this invalidates peers that cached the
@@ -27,6 +31,7 @@ impl Fragment {
         }
     }
 
+    #[expect(dead_code)]
     pub fn bytes(&self) -> usize {
         self.text.len()
     }

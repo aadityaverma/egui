@@ -810,6 +810,7 @@ pub fn value_entries(nodes: &[NodeInstance]) -> Vec<ValueEntry> {
 
 /// The current values of every interactive node, for the model's next turn.
 /// Empty when there is nothing interactive to report.
+#[cfg_attr(not(test), expect(dead_code))]
 pub fn state_summary(nodes: &[NodeInstance]) -> String {
     value_entries(nodes)
         .into_iter()

@@ -5,8 +5,10 @@
 //! model -- so that [`super::swarm::agent`] and [`super::swarm::proto`] stay
 //! testable on the host.
 
+#[cfg(target_arch = "wasm32")]
+use super::swarm::agent::InferenceEvent;
 use super::swarm::{
-    agent::{Action, Agent, Completed, Inference, InferenceEvent, Job},
+    agent::{Action, Agent, Completed, Inference, Job},
     fallback::{Chain, TransportFactory, Unimplemented},
     proto::{CloseReason, Envelope, Kind, Payload, TaskId, short},
     transport::{SwarmTransport, TransportHealth, TransportKind, WsHub, default_hub_url},
@@ -32,7 +34,9 @@ struct Line {
     who: String,
     text: String,
     local: bool,
+    #[expect(dead_code)]
     task_id: Option<String>,
+    #[expect(dead_code)]
     partial: bool,
 }
 
@@ -85,6 +89,7 @@ pub(crate) struct LocalModel {
     rate: std::rc::Rc<std::cell::RefCell<crate::apps::llm::GenQueue>>,
     /// Test-only hold: answers matching `failover me` stay pending until this
     /// many milliseconds pass, so a peer-death E2E can kill the assignee.
+    #[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))]
     hold_ms: u64,
     tok_per_s: f32,
     #[cfg(target_arch = "wasm32")]
@@ -432,8 +437,11 @@ impl Inference for LocalModel {
 /// built, and say so through [`Unimplemented`] rather than appearing to work.
 struct Rungs {
     hub_url: String,
+    #[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))]
     relay_addr: String,
+    #[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))]
     signal_url: String,
+    #[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))]
     peer_id: String,
 }
 
@@ -453,6 +461,7 @@ impl TransportFactory for Rungs {
                 &self.peer_id,
             )),
 
+            #[cfg_attr(target_arch = "wasm32", expect(unreachable_patterns))]
             other => Box::new(Unimplemented::new(other)),
         }
     }

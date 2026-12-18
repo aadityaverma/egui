@@ -5,6 +5,9 @@
 //! travels. Both the raw `color` and the derived `nodeType`/`linkType` are
 //! present in the shipped examples; this reads the derived field.
 
+// Built and unit-tested but not wired into the running app yet.
+#![cfg_attr(not(test), expect(dead_code))]
+
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

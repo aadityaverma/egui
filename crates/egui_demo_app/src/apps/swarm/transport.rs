@@ -41,6 +41,7 @@ pub trait SwarmTransport {
 
     /// Envelopes this transport discarded. Surfaced in the UI so a lossy
     /// transport is visible rather than merely mysterious.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn dropped(&self) -> usize {
         0
     }

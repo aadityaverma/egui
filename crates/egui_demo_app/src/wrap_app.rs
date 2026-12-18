@@ -163,6 +163,7 @@ fn js_target() -> wasm_bindgen::JsValue {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[expect(dead_code)]
 pub(crate) fn js_get(name: &str) -> wasm_bindgen::JsValue {
     js_sys::Reflect::get(&js_target(), &wasm_bindgen::JsValue::from_str(name))
         .unwrap_or_else(|_| wasm_bindgen::JsValue::NULL)

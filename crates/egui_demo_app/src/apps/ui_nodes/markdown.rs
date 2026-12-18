@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn layout_job_carries_the_formatting() {
         let ctx = egui::Context::default();
-        ctx.run_ui(Default::default(), |ui| {
+        let _ = ctx.run_ui(Default::default(), |ui| {
             let job = to_layout_job("a **b** ==c== `d` *e* ~~f~~", ui, TextStyle::Body);
             let by_text = |t: &str| {
                 job.sections

@@ -1,3 +1,6 @@
+// Built and unit-tested but not (fully) wired into the running app yet.
+#![expect(dead_code)]
+
 use std::collections::VecDeque;
 
 pub type SessionId = u64;

@@ -3,6 +3,9 @@
 //! The model is reached through a trait, so the whole engine is testable with a
 //! stub and never needs a real model in tests.
 
+// Built and unit-tested but not wired into the running app yet.
+#![cfg_attr(not(test), expect(dead_code))]
+
 use std::collections::HashMap;
 
 use super::{Flow, FlowError, NodeType, Schedule, render_template};

@@ -58,6 +58,7 @@ pub struct Chain {
 }
 
 impl Chain {
+    #[cfg_attr(not(test), expect(dead_code))]
     pub fn start(factory: &mut dyn TransportFactory) -> Self {
         Self::start_at(TransportKind::WsHub, factory)
     }
@@ -108,7 +109,7 @@ impl Chain {
 /// Signalling-spec resolution and link-proof helpers for transport C
 /// ([`super::webrtc_mesh`], wasm only). They live here, next to the chain, so the
 /// logic is host-testable even though the transport itself is not.
-#[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))] // consumed by the wasm-only transport
+#[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))] // consumed by the wasm-only transport
 pub mod signal_spec {
     /// Which signalling stack transport C uses.
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -187,7 +188,7 @@ pub mod signal_spec {
 /// traffic (`deadline` 0 means expired everywhere, and the id is not a message
 /// id) and cannot be confused with a real envelope: [`verify`] insists on the
 /// binding prefix and an expired deadline.
-#[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))]
+#[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
 pub mod link_proof {
     use super::super::identity::{parse_and_verify, wire};
     use super::super::proto::{Envelope, Kind, Payload, PeerId};

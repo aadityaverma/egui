@@ -97,6 +97,7 @@ fn displayable(s: &str) -> String {
 
 /// Should this host open on the CV tab? `adityav.dev` and its subdomains do;
 /// everything else (pocagi.com, localhost, the tailnet name) keeps its default.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
 pub fn host_lands_on_cv(hostname: &str) -> bool {
     let h = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
     h == "adityav.dev" || h.ends_with(".adityav.dev")
