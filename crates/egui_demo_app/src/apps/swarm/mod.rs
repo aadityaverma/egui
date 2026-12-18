@@ -10,6 +10,9 @@ pub mod agent;
 pub mod context;
 pub mod fallback;
 
+#[cfg(feature = "swarm-leases")]
+pub mod fault;
+
 // Stage 1: offer/assign/lease policy, behind a flag so the live path stays put.
 #[cfg(feature = "swarm-leases")]
 pub mod leases;
