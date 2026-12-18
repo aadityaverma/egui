@@ -272,11 +272,23 @@ pub fn grid_request(id: &str, sheet: Option<&str>, highlight: Option<CellRange>)
 }
 
 pub fn text_request(id: &str, page: Option<u32>) -> String {
+    text_request_at(id, page, None)
+}
+
+/// Text preview; with no page, `block` asks the worker for the page holding that block.
+pub fn text_request_at(id: &str, page: Option<u32>, block: Option<&str>) -> String {
     let mut v = serde_json::json!({ "id": id });
     if let Some(p) = page {
         v["page"] = p.into();
+    } else if let Some(b) = block {
+        v["block"] = b.into();
     }
     v.to_string()
+}
+
+/// Grid preview of a defined name: the worker resolves it and returns `highlight`.
+pub fn name_request(id: &str, name: &str) -> String {
+    serde_json::json!({ "id": id, "name": name }).to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +333,9 @@ pub struct PreviewData {
     pub grid: Vec<Vec<PCell>>,
     #[serde(default)]
     pub sheets: Vec<String>,
+    /// The cells to highlight when the request named a defined name, e.g. "B2" or "B2:B9".
+    #[serde(default)]
+    pub highlight: Option<String>,
     #[serde(default)]
     pub page: Option<u32>,
     #[serde(default)]
@@ -366,6 +381,8 @@ struct PreviewState {
     highlight: Option<CellRange>,
     highlight_block: Option<String>,
     highlight_section: Option<String>,
+    /// A defined-name citation still to be resolved by the worker.
+    name_ref: Option<String>,
     data: Option<PreviewData>,
     loading: bool,
     error: Option<String>,
@@ -447,7 +464,18 @@ impl State {
                     match res.map(|j| serde_json::from_str::<PreviewData>(&j)) {
                         Ok(Ok(d)) => {
                             self.preview.error = None;
-                            self.preview.data = Some(d);
+                            let p = &mut self.preview;
+                            if p.highlight.is_none() {
+                                if let Some(h) = d.highlight.as_deref().and_then(parse_range) {
+                                    p.highlight = Some(h);
+                                    p.sheet = d.sheet.clone();
+                                    p.scrolled = false;
+                                }
+                            }
+                            if p.page.is_none() {
+                                p.page = d.page;
+                            }
+                            p.data = Some(d);
                         }
                         Ok(Err(e)) => self.preview.error = Some(format!("bad preview: {e}")),
                         Err(e) => self.preview.error = Some(e),
@@ -472,9 +500,12 @@ impl State {
         p.loading = true;
         p.scrolled = false;
         let json = if p.is_grid {
-            grid_request(&p.file, p.sheet.as_deref(), p.highlight)
+            match (&p.name_ref, p.highlight) {
+                (Some(n), None) => name_request(&p.file, n),
+                _ => grid_request(&p.file, p.sheet.as_deref(), p.highlight),
+            }
         } else {
-            text_request(&p.file, p.page)
+            text_request_at(&p.file, p.page, p.highlight_block.as_deref())
         };
         let seq = p.seq;
         self.enqueue(Call::Preview { seq, json });
@@ -495,8 +526,9 @@ impl State {
                     p.highlight = Some(range);
                 }
                 Some(ParsedRef::Sheet(s)) => p.sheet = Some(s),
-                // A defined name: the worker resolves it when given as range.
-                Some(ParsedRef::Name(_)) | None => {}
+                // A defined name: the worker resolves it and returns `highlight`.
+                Some(ParsedRef::Name(n)) => p.name_ref = Some(n),
+                None => {}
             }
         } else {
             p.page = src.page;
@@ -966,6 +998,12 @@ mod tests {
         assert_eq!(v["range"], "A1:L100");
         let v: serde_json::Value = serde_json::from_str(&grid_request("ab", None, None)).unwrap();
         assert!(v.get("range").is_none() && v.get("sheet").is_none());
+        let v: serde_json::Value = serde_json::from_str(&name_request("ab", "TaxRate")).unwrap();
+        assert_eq!(v["name"], "TaxRate");
+        let v: serde_json::Value = serde_json::from_str(&text_request_at("ab", None, Some("b45"))).unwrap();
+        assert_eq!(v["block"], "b45");
+        let v: serde_json::Value = serde_json::from_str(&text_request_at("ab", Some(2), Some("b45"))).unwrap();
+        assert!(v.get("block").is_none(), "an explicit page wins");
         let v: serde_json::Value = serde_json::from_str(&text_request("ab", Some(3))).unwrap();
         assert_eq!(v["page"], 3);
     }
