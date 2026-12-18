@@ -11,7 +11,7 @@ use super::proto::{
     Envelope, HELLO_INTERVAL_MS, Kind, LocalState, Payload, PeerId, PeerTable, RejectReason,
     RootTracker, TaskId, claim_delay_ms, derive_subtask, parse_decision, should_execute,
 };
-use super::stream::{StreamAccumulator, TokenChunk};
+use super::stream::{StreamAccumulator, StreamLinks, TokenChunk};
 
 /// What the local model is being asked to do for a given task.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -240,6 +240,8 @@ pub struct Agent {
     max_ctx: u32,
     /// Live per-(task, attempt) token streams. Final results remove them.
     streams: std::collections::HashMap<(TaskId, u32), StreamAccumulator>,
+    /// Token ack/resend/attempt-scoping state for `streams` (see `stream.rs`).
+    links: StreamLinks,
     /// Debug/tests: count of partial actions published by this agent.
     partials_seen: usize,
 }
@@ -313,6 +315,7 @@ impl Agent {
             last_root_id: None,
             max_ctx: 8192,
             streams: std::collections::HashMap::new(),
+            links: StreamLinks::default(),
             partials_seen: 0,
         }
     }
@@ -757,7 +760,10 @@ impl Agent {
             max_hops: env.max_hops,
             deadline: env.deadline,
             path: env.path.clone(),
-            payload: Payload::Ack { attempt: *attempt },
+            payload: Payload::Ack {
+                attempt: *attempt,
+                upto: None,
+            },
         };
         self.begin(task, inf, Some(lease));
         vec![Action::Publish(ack)]
@@ -1059,26 +1065,40 @@ impl Agent {
                 else {
                     return Vec::new();
                 };
-                let key = (env.task_id.clone(), *attempt);
-                let cumulative = self.streams.entry(key).or_default().push(TokenChunk {
-                    task_id: env.task_id.clone(),
-                    attempt: *attempt,
-                    seq: *seq,
-                    text: text.clone(),
-                    is_final: *is_final,
-                });
-                match cumulative {
-                    Some(text) => {
-                        self.partials_seen = self.partials_seen.saturating_add(1);
-                        vec![Action::Partial {
-                            root_id: env.root_id.clone(),
-                            task_id: env.task_id.clone(),
-                            by: env.origin.clone(),
-                            text,
-                        }]
-                    }
-                    None => Vec::new(),
+                #[cfg(feature = "swarm-leases")]
+                let expected = self.lease_plan.live(&env.task_id).map(|l| l.attempt);
+                #[cfg(not(feature = "swarm-leases"))]
+                let expected = None;
+                let verdict = self.links.on_token(
+                    &mut self.streams,
+                    TokenChunk {
+                        task_id: env.task_id.clone(),
+                        attempt: *attempt,
+                        seq: *seq,
+                        text: text.clone(),
+                        is_final: *is_final,
+                    },
+                    expected,
+                    now_ms,
+                );
+                let mut actions = Vec::new();
+                if let Some(text) = verdict.partial {
+                    self.partials_seen = self.partials_seen.saturating_add(1);
+                    actions.push(Action::Partial {
+                        root_id: env.root_id.clone(),
+                        task_id: env.task_id.clone(),
+                        by: env.origin.clone(),
+                        text,
+                    });
                 }
+                if let Some(upto) = verdict.ack {
+                    actions.push(Action::Publish(self.token_ack_envelope(&env, *attempt, upto)));
+                }
+                actions
+            }
+
+            Kind::Ack if matches!(env.payload, Payload::Ack { upto: Some(_), .. }) => {
+                self.on_token_ack(&env, now_ms)
             }
 
             Kind::Result => {
@@ -1088,6 +1108,8 @@ impl Agent {
                 else {
                     return Vec::new();
                 };
+                // The Result is authoritative: drop partial state, ignore late tokens.
+                self.links.close_task(&mut self.streams, &env.task_id);
                 #[cfg(feature = "swarm-leases")]
                 if let Some(rf) = self.root_fanouts.get_mut(&env.root_id) {
                     if rf.children.iter().any(|c| c == &env.task_id) {
@@ -1352,7 +1374,7 @@ impl Agent {
     /// Local token delta: append to the per-task accumulator, expose a
     /// cumulative partial, and forward the delta to the root when this peer is
     /// not the root (so the root can render the worker's progress live).
-    fn partial_action(&mut self, task_id: &str, delta: &str) -> Vec<Action> {
+    fn partial_action(&mut self, task_id: &str, delta: &str, now_ms: u64) -> Vec<Action> {
         let Some(idx) = self.in_flight.iter().position(|f| f.env.task_id == task_id) else {
             return Vec::new();
         };
@@ -1388,6 +1410,14 @@ impl Agent {
             text: cumulative,
         }];
         if aggregator != self.peer_id {
+            self.links.record_sent(
+                &(task_id.to_owned(), attempt),
+                &aggregator,
+                seq,
+                delta.to_owned(),
+                false,
+                now_ms,
+            );
             actions.push(Action::Publish(self.token_envelope(
                 &env_for_token,
                 &aggregator,
@@ -1403,7 +1433,7 @@ impl Agent {
     /// When a generation finishes, emit one final token for non-root workers
     /// so the aggregator's stream reaches the final text. The authoritative
     /// Result still follows.
-    fn final_token_action(&mut self, task_id: &str) -> Vec<Action> {
+    fn final_token_action(&mut self, task_id: &str, now_ms: u64) -> Vec<Action> {
         let Some(idx) = self.in_flight.iter().position(|f| f.env.task_id == task_id) else {
             return Vec::new();
         };
@@ -1433,6 +1463,14 @@ impl Agent {
         if aggregator == self.peer_id {
             return Vec::new();
         }
+        self.links.record_sent(
+            &(task_id.to_owned(), attempt),
+            &aggregator,
+            seq,
+            String::new(),
+            true,
+            now_ms,
+        );
         vec![Action::Publish(self.token_envelope(
             &env_for_token,
             &aggregator,
@@ -1443,6 +1481,76 @@ impl Agent {
             String::new(),
             true,
         ))]
+    }
+
+    fn token_ack_envelope(&mut self, token: &Envelope, attempt: u32, upto: u64) -> Envelope {
+        Envelope {
+            msg_id: self.next_id("tack"),
+            task_id: token.task_id.clone(),
+            root_id: token.root_id.clone(),
+            kind: Kind::Ack,
+            origin: self.peer_id.clone(),
+            target: Some(token.origin.clone()),
+            hops: 0,
+            max_hops: token.max_hops,
+            deadline: token.deadline,
+            path: token.path.clone(),
+            payload: Payload::Ack {
+                attempt,
+                upto: Some(upto),
+            },
+        }
+    }
+
+    /// Cumulative token ack from the root: free acked batches, and resend the
+    /// oldest one at once when a repeated ack reveals a gap.
+    fn on_token_ack(&mut self, env: &Envelope, now_ms: u64) -> Vec<Action> {
+        let Payload::Ack {
+            attempt,
+            upto: Some(upto),
+        } = &env.payload
+        else {
+            return Vec::new();
+        };
+        let key = (env.task_id.clone(), *attempt);
+        match self.links.on_ack(&key, *upto, now_ms) {
+            Some((target, items)) => self.resend_actions(&key, &target, items),
+            None => Vec::new(),
+        }
+    }
+
+    /// Resend token batches whose ack timed out; also discard receiver state
+    /// that went silent.
+    fn tick_token_resends(&mut self, now_ms: u64) -> Vec<Action> {
+        self.links.gc(&mut self.streams, now_ms);
+        let mut actions = Vec::new();
+        for (key, target, items) in self.links.due(now_ms) {
+            actions.extend(self.resend_actions(&key, &target, items));
+        }
+        actions
+    }
+
+    fn resend_actions(
+        &mut self,
+        key: &(TaskId, u32),
+        target: &str,
+        items: Vec<super::stream::Resend>,
+    ) -> Vec<Action> {
+        let Some(env) = self
+            .in_flight
+            .iter()
+            .find(|f| f.env.task_id == key.0)
+            .map(|f| f.env.clone())
+        else {
+            self.links.drop_sender(key);
+            return Vec::new();
+        };
+        items
+            .into_iter()
+            .map(|r| {
+                Action::Publish(self.token_envelope(&env, target, key.1, r.seq, r.text, r.is_final))
+            })
+            .collect()
     }
 
     fn token_envelope(
@@ -1482,6 +1590,8 @@ impl Agent {
         actions.extend(self.tick_leases(now_ms));
         #[cfg(feature = "swarm-leases")]
         actions.extend(self.tick_renewals(now_ms));
+
+        actions.extend(self.tick_token_resends(now_ms));
 
         let due = self
             .last_hello_ms
@@ -1542,12 +1652,12 @@ impl Agent {
         for (task_id, event) in inf.poll_events() {
             match event {
                 InferenceEvent::Token { delta } => {
-                    actions.extend(self.partial_action(&task_id, &delta));
+                    actions.extend(self.partial_action(&task_id, &delta, now_ms));
                 }
                 InferenceEvent::Done(outcome) => {
                     // Send a final token so a root that has been collecting
                     // deltas can finalize even if the Result is delayed.
-                    actions.extend(self.final_token_action(&task_id));
+                    actions.extend(self.final_token_action(&task_id, now_ms));
                     actions.extend(self.finish(&task_id, outcome, inf, now_ms));
                 }
             }
@@ -1568,6 +1678,8 @@ impl Agent {
         let InFlight { env, job, lease } = self.in_flight.remove(idx);
         let attempt = lease.as_ref().map(|l| l.attempt).unwrap_or(0);
         self.streams.remove(&(env.task_id.clone(), attempt));
+        // The Result that follows is authoritative; stop resending partials.
+        self.links.drop_sender(&(env.task_id.clone(), attempt));
 
         if self.closed_roots.contains(&env.root_id) {
             return Vec::new();
@@ -2237,8 +2349,8 @@ mod tests {
         assert_eq!(partials.len(), before, "duplicate seq must not re-render");
         assert_eq!(
             partials,
-            vec!["Hello!".to_owned()],
-            "reordered chunks should complete when the gap fills"
+            vec!["Hel".to_owned(), "Hello!".to_owned()],
+            "the gap is never shown; the buffered tail appears once it fills"
         );
     }
 
@@ -2336,7 +2448,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(partials, vec!["Hello!".to_owned()]);
+        assert_eq!(
+            partials,
+            vec!["Hel".to_owned(), "Hello".to_owned(), "Hello!".to_owned()]
+        );
     }
 
     #[cfg(feature = "swarm-leases")]
@@ -2457,7 +2572,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(partials, vec!["ab".to_owned(), "ab".to_owned()]);
+        assert_eq!(partials.len(), 4, "each worker streams a, then ab");
+        assert_eq!(partials.iter().filter(|p| *p == "ab").count(), 2);
     }
 
     #[test]

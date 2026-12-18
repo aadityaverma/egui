@@ -170,9 +170,14 @@ pub enum Payload {
         attempt: u32,
         lease_ms: u64,
     },
-    /// Peer ack that it accepted the assignment.
+    /// Peer ack that it accepted the assignment. With `upto` set it is
+    /// instead a cumulative token ack from a stream's receiver: every `Token`
+    /// batch with `seq < upto` was received in order (`u64::MAX` = stop
+    /// sending, the stream is closed or stale). Absent on old peers.
     Ack {
         attempt: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upto: Option<u64>,
     },
     /// Lease heartbeat from the assignee to the root; the root extends its
     /// grant and replies with `RenewAck`.
