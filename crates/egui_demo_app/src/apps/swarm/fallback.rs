@@ -105,6 +105,119 @@ impl Chain {
     }
 }
 
+/// Signalling-spec resolution and link-proof helpers for transport C
+/// ([`super::webrtc_mesh`], wasm only). They live here, next to the chain, so the
+/// logic is host-testable even though the transport itself is not.
+#[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))] // consumed by the wasm-only transport
+pub mod signal_spec {
+    /// Which signalling stack transport C uses.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum SignalMode {
+        /// Dev fallback: the Mac `signal/server.ts` WebSocket.
+        Legacy(String),
+        /// Decentralised: these backends, in preference order, via
+        /// `pocagi/src/signal_trystero.js`.
+        Backends(Vec<&'static str>),
+    }
+
+    pub const BACKEND_ORDER: [&str; 4] = ["nostr", "torrent", "mqtt", "relay"];
+
+    /// Mirror of `parseSignalParam` in the JS module: `auto`, empty or unknown
+    /// means every backend; otherwise the named ones in the caller's order.
+    pub fn parse_backends(spec: &str) -> Vec<&'static str> {
+        let raw = spec.trim().to_ascii_lowercase();
+        let mut picked: Vec<&'static str> = Vec::new();
+        if !raw.is_empty() && raw != "auto" {
+            for tok in raw.split(|c: char| c == ',' || c == '+' || c.is_whitespace()) {
+                if let Some(b) = BACKEND_ORDER.iter().find(|b| **b == tok)
+                    && !picked.contains(b)
+                {
+                    picked.push(b);
+                }
+            }
+        }
+        if picked.is_empty() {
+            BACKEND_ORDER.to_vec()
+        } else {
+            picked
+        }
+    }
+
+    /// `query` is the `signal=` URL parameter (wins when present); `field` is the
+    /// persisted `signal_url` setting. A real `ws(s)://` URL selects the legacy
+    /// Mac server; the old `wss://<mac>...` placeholder and everything else
+    /// select the decentralised backends.
+    pub fn resolve(field: &str, query: Option<&str>) -> SignalMode {
+        let chosen = query.filter(|q| !q.trim().is_empty()).unwrap_or(field).trim();
+        let is_url = chosen.starts_with("ws://") || chosen.starts_with("wss://");
+        if is_url && !chosen.contains('<') {
+            SignalMode::Legacy(chosen.to_owned())
+        } else {
+            SignalMode::Backends(parse_backends(chosen))
+        }
+    }
+
+    /// libp2p multiaddr of the relay used for signalling (backend `relay`).
+    /// `param` is the `relay=` URL parameter. On a local development host the
+    /// relay is the local one from `cd relay && cargo run`.
+    pub fn relay_addr(host: &str, param: Option<&str>) -> String {
+        if let Some(p) = param.filter(|p| p.starts_with('/')) {
+            return p.to_owned();
+        }
+        let local = host.is_empty()
+            || host == "localhost"
+            || host.ends_with(".localhost")
+            || host == "127.0.0.1";
+        if local {
+            "/ip4/127.0.0.1/tcp/9090/ws".to_owned()
+        } else {
+            format!("/dns4/{host}/tcp/8443/wss")
+        }
+    }
+}
+
+/// Proof that a link (or a setup message) was signed by a swarm identity.
+///
+/// `identity.rs` only exposes envelope signing, so a proof is a signed
+/// [`Envelope`] whose `msg_id` carries the binding string. It is inert as swarm
+/// traffic (`deadline` 0 means expired everywhere, and the id is not a message
+/// id) and cannot be confused with a real envelope: [`verify`] insists on the
+/// binding prefix and an expired deadline.
+#[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))]
+pub mod link_proof {
+    use super::super::identity::{parse_and_verify, wire};
+    use super::super::proto::{Envelope, Kind, Payload, PeerId};
+
+    pub const LINK_PREFIX: &str = "pocagi.link.v1|";
+    pub const SETUP_PREFIX: &str = "pocagi.sig.v1|";
+
+    /// Sign `binding` as `me`. Unsigned output (no identity installed) is
+    /// rejected by [`verify`], so a mis-wired caller fails closed.
+    pub fn make(me: &str, binding: &str) -> String {
+        wire::encode(&Envelope {
+            msg_id: binding.to_owned(),
+            task_id: String::new(),
+            root_id: String::new(),
+            kind: Kind::Close,
+            origin: me.to_owned(),
+            target: None,
+            hops: 0,
+            max_hops: 0,
+            deadline: 0,
+            path: Vec::new(),
+            payload: Payload::Opine { topic: String::new() },
+        })
+    }
+
+    /// The peer id whose key signed `proof`, and the binding it signed.
+    pub fn verify(proof: &str) -> Option<(PeerId, String)> {
+        let (env, res) = parse_and_verify(proof)?;
+        let pid = res.ok()?;
+        let ok_prefix = env.msg_id.starts_with(LINK_PREFIX) || env.msg_id.starts_with(SETUP_PREFIX);
+        (ok_prefix && env.deadline == 0 && env.hops == 0 && env.max_hops == 0).then_some((pid, env.msg_id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +384,56 @@ mod tests {
             panic!("an unbuilt transport must never read as usable");
         };
         assert!(reason.contains("not implemented"));
+    }
+
+    #[test]
+    fn signal_spec_resolution() {
+        use super::signal_spec::{SignalMode, parse_backends, relay_addr, resolve};
+        let all = vec!["nostr", "torrent", "mqtt", "relay"];
+        assert_eq!(parse_backends("auto"), all);
+        assert_eq!(parse_backends(""), all);
+        assert_eq!(parse_backends("junk"), all);
+        assert_eq!(parse_backends("torrent"), vec!["torrent"]);
+        assert_eq!(parse_backends("MQTT, nostr,mqtt"), vec!["mqtt", "nostr"]);
+        // the old placeholder default means "decentralised"
+        assert_eq!(resolve("wss://<mac>.<tailnet>.ts.net:8443/signal", None), SignalMode::Backends(all.clone()));
+        assert_eq!(resolve("auto", Some("nostr")), SignalMode::Backends(vec!["nostr"]));
+        // the URL parameter beats the stored setting; ws(s) URL selects the Mac server
+        assert_eq!(
+            resolve("auto", Some("ws://127.0.0.1:8788/signal")),
+            SignalMode::Legacy("ws://127.0.0.1:8788/signal".to_owned())
+        );
+        assert_eq!(resolve("wss://m.ts.net/signal", Some("")), SignalMode::Legacy("wss://m.ts.net/signal".to_owned()));
+        assert_eq!(relay_addr("pocagi.example", None), "/dns4/pocagi.example/tcp/8443/wss");
+        assert_eq!(relay_addr("p1.pocagi.com.localhost", None), "/ip4/127.0.0.1/tcp/9090/ws");
+        assert_eq!(relay_addr("x", Some("/ip4/1.2.3.4/tcp/1/ws")), "/ip4/1.2.3.4/tcp/1/ws");
+        assert_eq!(relay_addr("x", Some("nonsense")), "/dns4/x/tcp/8443/wss");
+    }
+
+    #[test]
+    fn link_proof_round_trip_and_rejections() {
+        use super::super::identity::{Identity, wire};
+        use super::link_proof::{make, verify};
+        let id = Identity::generate();
+        let me = id.peer_id();
+        wire::set_identity(id);
+        let binding = "pocagi.link.v1|nostr|swarm|a|b|fp1|fp2";
+        let proof = make(&me, binding);
+        assert_eq!(verify(&proof), Some((me.clone(), binding.to_owned())));
+
+        // changing the signed binding invalidates it
+        let tampered = proof.replace("fp2", "fpX");
+        assert_ne!(tampered, proof);
+        assert_eq!(verify(&tampered), None);
+
+        // claiming someone else's peer id fails (origin must be the key's hash)
+        let forged = make("0123456789abcdef", binding);
+        assert_eq!(verify(&forged), None);
+
+        // not a link/setup binding: a real-looking envelope id is refused
+        assert_eq!(verify(&make(&me, "some-message-id")), None);
+        // garbage / unsigned
+        assert_eq!(verify("not json"), None);
+        wire::set_require_signed(None);
     }
 }

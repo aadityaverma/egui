@@ -11,6 +11,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use futures::StreamExt as _;
+use wasm_bindgen::JsCast as _;
+use wasm_bindgen::closure::Closure;
 use futures::channel::mpsc;
 use libp2p::{
     Multiaddr, PeerId, Swarm,
@@ -26,6 +28,9 @@ use super::transport::{SwarmTransport, TransportHealth};
 
 /// Must match `TOPIC` in the relay binary or nothing is forwarded.
 const TOPIC: &str = "pocagi-swarm";
+
+/// How long the first dial may take before the rung reports `Down`.
+const DIAL_TIMEOUT_MS: i32 = 8_000;
 
 /// libp2p's own wasm executor is behind the same broken `wasm-bindgen` feature,
 /// so the swarm gets this one instead. wasm is single-threaded, so handing the
@@ -52,6 +57,16 @@ impl Libp2pRelay {
     /// It must be `wss` in production: the page is HTTPS and a `ws` dial is
     /// blocked as mixed content, which surfaces only as a dial failure.
     pub fn connect(relay_addr: &str) -> Self {
+        Self::connect_with_raw(relay_addr, None)
+    }
+
+    /// Like [`Self::connect`], but also hands every floodsub message that carries
+    /// the signalling discriminator (`"pocagi_sig"`) to `on_raw` instead of the
+    /// envelope decoder. The relay forwards a single topic, so transport C's
+    /// signalling (backend `relay`, see `pocagi/src/signal_trystero.js`) rides
+    /// the same topic as swarm traffic and is told apart by that field. Such
+    /// messages are never treated as envelopes, with or without `on_raw`.
+    pub fn connect_with_raw(relay_addr: &str, on_raw: Option<js_sys::Function>) -> Self {
         let inbox: Rc<RefCell<Vec<Envelope>>> = Rc::new(RefCell::new(Vec::new()));
         let health = Rc::new(RefCell::new(TransportHealth::Connecting));
         let dropped = Rc::new(RefCell::new(0usize));
@@ -71,6 +86,27 @@ impl Libp2pRelay {
                 };
             }
         };
+
+        // A refused or unreachable WebSocket dial can leave libp2p "dialling"
+        // forever without ever reporting `OutgoingConnectionError`, which would
+        // strand the fallback chain on this rung. Bound the wait.
+        {
+            let health = Rc::clone(&health);
+            let give_up = Closure::once_into_js(move || {
+                let mut h = health.borrow_mut();
+                if matches!(*h, TransportHealth::Connecting) {
+                    *h = TransportHealth::Down {
+                        reason: format!("relay dial timed out after {}s", DIAL_TIMEOUT_MS / 1000),
+                    };
+                }
+            });
+            if let Some(win) = web_sys::window() {
+                let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    give_up.unchecked_ref(),
+                    DIAL_TIMEOUT_MS,
+                );
+            }
+        }
 
         let task_inbox = inbox.clone();
         let task_health = health.clone();
@@ -150,7 +186,14 @@ impl Libp2pRelay {
                         }
                         SwarmEvent::Behaviour(FloodsubEvent::Message(message)) => {
                             if let Ok(text) = std::str::from_utf8(&message.data) {
-                                if let super::identity::wire::Decoded::Accept(env) =
+                                if is_signalling(text) {
+                                    if let Some(f) = &on_raw {
+                                        let _ = f.call1(
+                                            &wasm_bindgen::JsValue::NULL,
+                                            &wasm_bindgen::JsValue::from_str(text),
+                                        );
+                                    }
+                                } else if let super::identity::wire::Decoded::Accept(env) =
                                     super::identity::wire::decode(text)
                                 {
                                     task_inbox.borrow_mut().push(env);
@@ -202,4 +245,18 @@ impl SwarmTransport for Libp2pRelay {
     fn dropped(&self) -> usize {
         *self.dropped.borrow()
     }
+}
+
+impl Libp2pRelay {
+    /// Publish pre-encoded text on the swarm topic (signalling messages).
+    pub fn publish_raw(&self, text: &str) {
+        if self.outbound.unbounded_send(text.as_bytes().to_vec()).is_err() {
+            *self.dropped.borrow_mut() += 1;
+        }
+    }
+}
+
+/// True for the signalling frames multiplexed onto the swarm topic.
+pub fn is_signalling(text: &str) -> bool {
+    text.starts_with("{\"pocagi_sig\":")
 }
