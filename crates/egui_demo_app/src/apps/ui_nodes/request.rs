@@ -221,9 +221,67 @@ pub fn human_size(bytes: usize) -> String {
     }
 }
 
+/// Most bytes of one attachment sent inline. Larger files are reduced to this.
+pub const INLINE_ATTACHMENT_MAX: usize = 12 * 1024;
+
+/// Passages sent when retrieval replaces truncation.
+const RETRIEVED_PASSAGES: usize = 3;
+
+fn floor_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// Start and end of `text` with a marker between, at most `max` bytes in total.
+fn head_and_tail(text: &str, max: usize) -> String {
+    let marker = "\n[... middle omitted ...]\n";
+    let keep = max.saturating_sub(marker.len());
+    let head = &text[..floor_boundary(text, keep / 2)];
+    let tail = &text[ceil_boundary(text, text.len() - (keep - keep / 2))..];
+    format!("{head}{marker}{tail}")
+}
+
+/// What goes inside the code fence for one attachment: whole if it fits
+/// [`INLINE_ATTACHMENT_MAX`]; otherwise the top BM25 passages for `question`
+/// under a header; otherwise (no term overlap) the start and end.
+pub fn attachment_body(name: &str, content: &str, question: &str) -> String {
+    if content.len() <= INLINE_ATTACHMENT_MAX {
+        return content.to_owned();
+    }
+    let (n, passages) = super::retrieve::top_k(content, question, RETRIEVED_PASSAGES);
+    if passages.is_empty() {
+        return head_and_tail(content, INLINE_ATTACHMENT_MAX);
+    }
+    let nums: Vec<String> = passages.iter().map(|p| (p.index + 1).to_string()).collect();
+    let mut out = format!("[excerpts from {name}, passages {} of {n}]", nums.join("/"));
+    for p in &passages {
+        out.push_str("\n---\n");
+        out.push_str(&content[p.start..p.end]);
+    }
+    if out.len() > INLINE_ATTACHMENT_MAX {
+        // Multi-byte text can make three 800-char chunks exceed the byte budget.
+        let cut = floor_boundary(&out, INLINE_ATTACHMENT_MAX);
+        out.truncate(cut);
+    }
+    out
+}
+
 /// Attached files go first, then the typed text, then the changes block (which
-/// stays last so the harness can still split on [`CHANGES_MARKER`]).
+/// stays last so the harness can still split on [`CHANGES_MARKER`]). Large files
+/// are reduced to the passages relevant to the typed text.
 pub fn user_content(files: &[Attachment], turn: &str) -> String {
+    let question = turn.split(CHANGES_MARKER).next().unwrap_or(turn);
     let mut out = String::new();
     for f in files {
         if f.content_dropped {
@@ -234,7 +292,8 @@ pub fn user_content(files: &[Attachment], turn: &str) -> String {
         } else {
             out.push_str(&format!(
                 "File \"{}\":\n```\n{}\n```\n\n",
-                f.name, f.content
+                f.name,
+                attachment_body(&f.name, &f.content, question)
             ));
         }
     }
@@ -439,6 +498,38 @@ mod tests {
             .map(|i| Msg::new("user", "x".repeat(5000 + i)))
             .collect();
         assert_eq!(conversation(&long, Msg::new("user", "y")).len(), 11);
+    }
+
+    #[test]
+    fn large_attachments_send_relevant_passages_within_budget() {
+        let mut doc = String::new();
+        for i in 0..400 {
+            doc.push_str(&format!("Paragraph {i} talks about routine harbour scheduling.\n\n"));
+            if i == 200 {
+                doc.push_str("The kraken containment fee is nine credits.\n\n");
+            }
+        }
+        assert!(doc.len() > INLINE_ATTACHMENT_MAX);
+        let body = attachment_body("log.txt", &doc, "what is the kraken fee?");
+        assert!(body.starts_with("[excerpts from log.txt, passages "));
+        assert!(body.contains("kraken containment fee"));
+        assert!(body.len() <= INLINE_ATTACHMENT_MAX);
+        // no overlap with the question: start + end fallback
+        let fb = attachment_body("log.txt", &doc, "quantum chromodynamics");
+        assert!(fb.starts_with("Paragraph 0") && fb.contains("middle omitted"));
+        assert!(fb.trim_end().ends_with("scheduling."));
+        assert!(fb.len() <= INLINE_ATTACHMENT_MAX);
+        // small files stay whole
+        assert_eq!(attachment_body("s.txt", "tiny", "q"), "tiny");
+    }
+
+    #[test]
+    fn multibyte_attachments_stay_bounded_and_valid() {
+        let doc = "日本語のテキストです。".repeat(3000);
+        for q in ["日本語", "zzz"] {
+            let body = attachment_body("jp.txt", &doc, q);
+            assert!(body.len() <= INLINE_ATTACHMENT_MAX);
+        }
     }
 
     #[test]
