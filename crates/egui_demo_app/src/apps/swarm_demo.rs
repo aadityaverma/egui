@@ -89,6 +89,11 @@ pub(crate) struct LocalModel {
     tok_per_s: f32,
     #[cfg(target_arch = "wasm32")]
     held: std::rc::Rc<std::cell::RefCell<Vec<(TaskId, Completed, u64)>>>,
+    /// Test-only pacing: with `tok_per_s` set, stub token pieces are released
+    /// one per `1000 / tok_per_s` ms (and the answer after the last), like a
+    /// real model, instead of all in the same instant.
+    #[cfg(target_arch = "wasm32")]
+    paced: std::rc::Rc<std::cell::RefCell<Vec<(TaskId, String, u64)>>>,
 }
 
 impl LocalModel {
@@ -102,6 +107,8 @@ impl LocalModel {
             done: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             held: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            #[cfg(target_arch = "wasm32")]
+            paced: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             ready: std::rc::Rc::new(std::cell::Cell::new(
                 test_mode || cfg!(not(target_arch = "wasm32")),
             )),
@@ -223,6 +230,26 @@ impl Inference for LocalModel {
                     .push((task_id.to_owned(), Completed::Text(text), ready));
                 return;
             }
+            if self.test_mode && job == Job::Answer && self.tok_per_s > 0.0 {
+                // Paced like a real model: one piece per interval, then the answer.
+                let now = web_sys::window()
+                    .and_then(|win| win.performance())
+                    .map(|p| p.now() as u64)
+                    .unwrap_or(0);
+                let step = (1000.0 / self.tok_per_s).max(1.0) as u64;
+                let chars: Vec<char> = text.chars().collect();
+                let mut at = now;
+                for chunk in chars.chunks(8) {
+                    at += step;
+                    self.paced
+                        .borrow_mut()
+                        .push((task_id.to_owned(), chunk.iter().collect(), at));
+                }
+                self.held
+                    .borrow_mut()
+                    .push((task_id.to_owned(), Completed::Text(text), at + step));
+                return;
+            }
             if self.test_mode && job == Job::Answer {
                 // Emit the answer as token deltas so the UI/stream path is
                 // exercised without a model download. Route jobs stay whole.
@@ -335,6 +362,16 @@ impl Inference for LocalModel {
             for (task_id, done) in due {
                 self.inbox.borrow_mut().push((task_id, done));
             }
+            let mut paced = self.paced.borrow_mut();
+            let mut tokens = self.tokens.borrow_mut();
+            paced.retain(|(task_id, piece, ready)| {
+                if *ready <= now {
+                    tokens.push((task_id.clone(), piece.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
         }
         let tokens = std::mem::take(&mut *self.tokens.borrow_mut());
         out.extend(
