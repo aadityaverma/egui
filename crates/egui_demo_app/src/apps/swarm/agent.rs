@@ -108,6 +108,28 @@ pub struct Lease {
     pub expires_ms: u64,
 }
 
+/// One peer's lease on a task, as the root tracks it.
+#[cfg(feature = "swarm-leases")]
+#[derive(Clone, Debug)]
+struct Holder {
+    peer: PeerId,
+    /// Key of this holder's assignment in `lease_plan` (the task id for the
+    /// first holder, `task#attempt` or `task#n` for the others).
+    key: String,
+    attempt: u32,
+    /// Its Result arrived (a vote cast): the lease no longer needs renewing
+    /// and must not be treated as lapsed.
+    answered: bool,
+}
+
+/// Outcome of the planner election for a plan-first root.
+#[cfg(feature = "swarm-leases")]
+enum PlanChoice {
+    Myself,
+    Delegate(PeerId),
+    Nobody,
+}
+
 /// Stage 1 root-side: offers outstanding for one task, the bids received, and
 /// which peer (if any) currently holds the lease.
 #[cfg(feature = "swarm-leases")]
@@ -120,7 +142,17 @@ struct PendingOffer {
     text: String,
     offered: Vec<PeerId>,
     bids: std::collections::HashMap<PeerId, Payload>,
-    assigned: Option<PeerId>,
+    /// Peers currently holding a lease on this task (up to `holder_target`).
+    /// Each has its own lease in `lease_plan` (under `Holder::key`), its own
+    /// renewals and expiry; the first one is the one whose tokens are shown.
+    holders: Vec<Holder>,
+    /// Holders wanted at most: peers eligible when the task was offered.
+    pool: usize,
+    /// True for a whole-task answer that may be leased to several peers so
+    /// their results are real votes; false for planner hand-offs.
+    votable: bool,
+    /// Slots whose holder lapsed and still need a replacement.
+    vacancies: usize,
     /// Holders whose lease lapsed on this task; never offered or assigned again.
     expired_holders: Vec<PeerId>,
     /// When each expired holder's lease lapsed. A Hello seen after that moment
@@ -238,6 +270,9 @@ pub struct Agent {
     root_fanouts: std::collections::HashMap<TaskId, RootFanout>,
     /// Route locally before delegating (test mode / root-side planning).
     plan_first: bool,
+    /// This peer's own Hello stats as of the last tick/envelope, for roles.
+    #[cfg(feature = "swarm-leases")]
+    self_stats: Option<super::leases::Candidate>,
     last_root_id: Option<TaskId>,
     /// Latest vote outcome per root this peer owns (for the UI).
     merges: std::collections::HashMap<TaskId, super::merge::Merged>,
@@ -317,6 +352,8 @@ impl Agent {
             #[cfg(feature = "swarm-leases")]
             root_fanouts: std::collections::HashMap::new(),
             plan_first: false,
+            #[cfg(feature = "swarm-leases")]
+            self_stats: None,
             last_root_id: None,
             merges: std::collections::HashMap::new(),
             max_ctx: 8192,
@@ -407,6 +444,8 @@ impl Agent {
     }
 
     fn hello(&mut self, inf: &dyn Inference) -> Envelope {
+        #[cfg(feature = "swarm-leases")]
+        self.refresh_self(inf);
         let msg_id = self.next_id("hello");
         Envelope {
             msg_id,
@@ -429,6 +468,82 @@ impl Agent {
                 max_ctx: self.max_ctx,
             },
         }
+    }
+
+    // ---- roles by device strength (see `leases::strength`) -------------------
+
+    #[cfg(feature = "swarm-leases")]
+    fn refresh_self(&mut self, inf: &dyn Inference) {
+        self.self_stats = Some(super::leases::Candidate {
+            peer: self.peer_id.clone(),
+            model_id: self.model_id.clone(),
+            model_ready: inf.is_ready(),
+            load: inf.load(),
+            tok_per_s: inf.tok_per_s(),
+            max_ctx: self.max_ctx,
+        });
+    }
+
+    /// Every fresh peer (and this one, once it has stats) with its role,
+    /// strongest first. Pure view for the UI; recomputed from the live peer
+    /// table, so roles update as peers come, go and go stale.
+    #[cfg(feature = "swarm-leases")]
+    pub fn roles(&self, now_ms: u64) -> Vec<(PeerId, super::leases::Role)> {
+        let mut all: Vec<super::leases::Candidate> = self
+            .peers
+            .sorted()
+            .iter()
+            .filter(|p| !p.is_stale(now_ms) && p.peer_id != self.peer_id)
+            .map(|p| super::leases::Candidate {
+                peer: p.peer_id.clone(),
+                model_id: p.model_id.clone(),
+                model_ready: p.model_ready,
+                load: p.load,
+                tok_per_s: p.tok_per_s,
+                max_ctx: p.max_ctx,
+            })
+            .collect();
+        all.extend(self.self_stats.clone());
+        super::leases::assign_roles(&all)
+    }
+
+    /// The role of one peer (`None` if unknown or stale).
+    #[cfg(feature = "swarm-leases")]
+    pub fn role_of(&self, peer: &str, now_ms: u64) -> Option<super::leases::Role> {
+        self.roles(now_ms)
+            .into_iter()
+            .find(|(p, _)| p == peer)
+            .map(|(_, r)| r)
+    }
+
+    /// The elected planner, if any peer qualifies.
+    #[cfg(feature = "swarm-leases")]
+    pub fn planner(&self, now_ms: u64) -> Option<PeerId> {
+        self.roles(now_ms)
+            .into_iter()
+            .find(|(_, r)| *r == super::leases::Role::Planner)
+            .map(|(p, _)| p)
+    }
+
+    /// Who plans a plan-first root: this peer, another peer (hand-off), or
+    /// nobody (everyone is weak or unready: answer without fan-out).
+    #[cfg(feature = "swarm-leases")]
+    fn plan_choice(&self, now_ms: u64) -> PlanChoice {
+        if self.self_stats.is_none() {
+            // No stats yet (before the first tick): plan locally as before.
+            return PlanChoice::Myself;
+        }
+        match self.planner(now_ms) {
+            Some(p) if p == self.peer_id => PlanChoice::Myself,
+            Some(p) => PlanChoice::Delegate(p),
+            None => PlanChoice::Nobody,
+        }
+    }
+
+    /// A weak device never fans out.
+    #[cfg(feature = "swarm-leases")]
+    fn self_is_leaf(&self) -> bool {
+        self.self_stats.as_ref().is_some_and(super::leases::is_weak)
     }
 
     /// Start a task from this peer. `target` is the resolved `@mention`, if any.
@@ -465,6 +580,28 @@ impl Agent {
         self.roots.push(tracker);
 
         let plan_first = self.plan_first && target.is_none() && !self.peers.sorted().is_empty();
+        #[cfg(feature = "swarm-leases")]
+        let mut plan_first = plan_first;
+
+        #[cfg(feature = "swarm-leases")]
+        if plan_first {
+            match self.plan_choice(now_ms) {
+                PlanChoice::Myself => {}
+                PlanChoice::Delegate(planner) => {
+                    // A stronger peer plans: lease the task to it alone (it may
+                    // fan out as a worker or just answer). If it vanishes, the
+                    // normal lease failover re-offers to fresh peers.
+                    if let Some(actions) =
+                        self.offer_to(&root_id, &root_id, &text, vec![planner], false, now_ms)
+                    {
+                        self.last_root_id = Some(root_id.clone());
+                        return actions;
+                    }
+                }
+                // Nobody may plan: answer the whole task, no fan-out.
+                PlanChoice::Nobody => plan_first = false,
+            }
+        }
 
         if plan_first {
             // The root routes locally before delegating: a split root owns
@@ -520,7 +657,6 @@ impl Agent {
             .sorted()
             .iter()
             .filter(|p| p.model_ready && !p.is_stale(now_ms) && p.load < super::leases::MAX_LOAD)
-            .take(DEFAULT_MAX_FANOUT)
             .map(|p| p.peer_id.clone())
             .collect()
     }
@@ -562,6 +698,8 @@ impl Agent {
         out
     }
 
+    /// Offer a whole-root answer task. Votable: it may be leased to several
+    /// peers at once (see `holder_target`).
     #[cfg(feature = "swarm-leases")]
     fn offer_work(
         &mut self,
@@ -570,15 +708,40 @@ impl Agent {
         text: &str,
         now_ms: u64,
     ) -> Option<Vec<Action>> {
-        let peers = self.offer_candidates(now_ms);
+        let mut peers = self.offer_candidates(now_ms);
+        peers.truncate(DEFAULT_MAX_FANOUT);
+        self.offer_to(task_id, root_id, text, peers, true, now_ms)
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    fn offer_to(
+        &mut self,
+        task_id: &str,
+        root_id: &str,
+        text: &str,
+        peers: Vec<PeerId>,
+        votable: bool,
+        now_ms: u64,
+    ) -> Option<Vec<Action>> {
         if peers.is_empty() {
             // No known peer: keep the legacy direct-task path.
             return None;
         }
         let deadline = now_ms + DEFAULT_DEADLINE_MS;
-        // A lease has exactly one holder, so exactly one voter is expected.
+        let pool = peers.len();
+        // Voters expected: the holders this task will have (one when it is not
+        // votable). The root's quorum is read again when bids arrive, so a test
+        // that lowers it right after `submit` still gets a single holder.
+        let want = if votable {
+            self.roots
+                .iter()
+                .find(|r| r.root_id == root_id)
+                .map_or(1, |r| r.quorum.min(pool))
+        } else {
+            1
+        };
         if let Some(r) = self.roots.iter_mut().find(|r| r.root_id == root_id) {
-            r.set_expected(1);
+            r.set_expected(want.max(1));
         }
         let actions = self.send_offers(task_id, root_id, 1, deadline, &peers, text, now_ms);
         self.pending.insert(
@@ -591,12 +754,41 @@ impl Agent {
                 text: text.to_owned(),
                 offered: peers,
                 bids: std::collections::HashMap::new(),
-                assigned: None,
+                holders: Vec::new(),
+                pool,
+                votable,
+                vacancies: 0,
                 expired_holders: Vec::new(),
                 expired_at: std::collections::HashMap::new(),
             },
         );
         Some(actions)
+    }
+
+    /// How many peers should hold this task now: the root's quorum capped by
+    /// the peers that were eligible, for a votable answer; otherwise one.
+    #[cfg(feature = "swarm-leases")]
+    fn holder_target(&self, task_id: &str) -> usize {
+        let Some(p) = self.pending.get(task_id) else {
+            return 1;
+        };
+        if !p.votable {
+            return 1;
+        }
+        self.roots
+            .iter()
+            .find(|r| r.root_id == p.root_id)
+            .map_or(1, |r| r.quorum.min(p.pool).max(1))
+    }
+
+    /// The assignment key and attempt of `peer`'s lease on `task_id`.
+    #[cfg(feature = "swarm-leases")]
+    fn holder_of(&self, task_id: &str, peer: &str) -> Option<&Holder> {
+        self.pending
+            .get(task_id)?
+            .holders
+            .iter()
+            .find(|h| h.peer == peer)
     }
 
     #[cfg(feature = "swarm-leases")]
@@ -657,8 +849,9 @@ impl Agent {
         vec![Action::Publish(bid)]
     }
 
-    /// Root side: record a bid and, if this is the first usable one, grant a
-    /// lease through the pure policy and send the assignment.
+    /// Root side: record a bid and, while the task has fewer holders than it
+    /// wants, grant that bidder a lease of its own through the pure policy and
+    /// send the assignment.
     #[cfg(feature = "swarm-leases")]
     fn on_bid(&mut self, env: Envelope, now_ms: u64) -> Vec<Action> {
         let Payload::Bid {
@@ -675,7 +868,8 @@ impl Agent {
             Some(p)
                 if p.attempt == *attempt
                     && p.offered.contains(peer)
-                    && !p.expired_holders.contains(peer) =>
+                    && !p.expired_holders.contains(peer)
+                    && !p.holders.iter().any(|h| &h.peer == peer) =>
             {
                 (p.task_id.clone(), p.root_id.clone(), p.attempt, p.deadline)
             }
@@ -687,8 +881,9 @@ impl Agent {
             }
             return Vec::new();
         }
+        let target_holders = self.holder_target(&task_id);
         if let Some(p) = self.pending.get_mut(&task_id) {
-            if p.assigned.is_some() {
+            if p.holders.len() >= target_holders {
                 return Vec::new();
             }
             p.bids.insert(peer.clone(), env.payload.clone());
@@ -699,8 +894,14 @@ impl Agent {
             .get(&task_id)
             .map(|p| p.bids.values().cloned().collect())
             .unwrap_or_default();
+        let held: Vec<PeerId> = self
+            .pending
+            .get(&task_id)
+            .map(|p| p.holders.iter().map(|h| h.peer.clone()).collect())
+            .unwrap_or_default();
         // The plan is scoped to this attempt's bids: earlier attempts' offers
-        // (e.g. a dead holder's old, faster bid) must not compete.
+        // (e.g. a dead holder's old, faster bid) must not compete, and a peer
+        // that already holds a slot cannot take a second one.
         self.lease_plan.clear_offers();
         for bid in &bids {
             if let Payload::Bid {
@@ -713,6 +914,9 @@ impl Agent {
                 ..
             } = bid
             {
+                if held.contains(peer) {
+                    continue;
+                }
                 self.lease_plan.add_offer(super::leases::Offer {
                     peer: peer.clone(),
                     model: model_id.clone(),
@@ -723,8 +927,15 @@ impl Agent {
             }
         }
 
+        // Each holder has its own lease slot: the task id for the first, a
+        // suffixed key for the others.
+        let key = if self.lease_plan.live(&task_id).is_none() {
+            task_id.clone()
+        } else {
+            format!("{task_id}#{pending_attempt}.{}", held.len())
+        };
         let task = super::leases::Task {
-            id: task_id.clone(),
+            id: key.clone(),
             // Prompt length isn't known here; 0 means "don't gate on context".
             // The peer still applies its own budget before executing.
             prompt_tokens: 0,
@@ -738,7 +949,17 @@ impl Agent {
                 Err(_) => return Vec::new(),
             };
         if let Some(p) = self.pending.get_mut(&task_id) {
-            p.assigned = Some(assignment.peer.clone());
+            p.bids.remove(&assignment.peer);
+            p.holders.push(Holder {
+                peer: assignment.peer.clone(),
+                key,
+                attempt: pending_attempt,
+                answered: false,
+            });
+            p.vacancies = p.vacancies.saturating_sub(1);
+        }
+        if let Some(r) = self.roots.iter_mut().find(|r| r.root_id == root_id) {
+            r.set_expected(target_holders);
         }
         let target = assignment.peer.clone();
         vec![Action::Publish(Envelope {
@@ -842,7 +1063,8 @@ impl Agent {
     }
 
     /// Root side: expire dead leases and unanswered offers, then re-offer with
-    /// the next attempt (bounded by `MAX_ATTEMPTS`).
+    /// the next attempt (bounded by `MAX_ATTEMPTS`). With several holders only
+    /// the lapsed one is dropped and replaced; the others keep working.
     #[cfg(feature = "swarm-leases")]
     fn tick_leases(&mut self, now_ms: u64) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -850,15 +1072,16 @@ impl Agent {
             .pending
             .iter()
             .filter(|(_, p)| {
-                if p.assigned.is_some() {
+                let lapsed = p.holders.iter().filter(|h| !h.answered).any(|h| {
                     self.lease_plan
-                        .live(&p.task_id)
-                        .is_some_and(|l| l.expires_ms <= now_ms)
-                } else {
-                    // Unanswered offers close at the deadline; a task waiting
-                    // for any eligible peer is retried every tick.
-                    p.deadline <= now_ms || p.offered.is_empty()
-                }
+                        .live(&h.key)
+                        .is_none_or(|l| l.expires_ms <= now_ms)
+                });
+                // Unanswered offers close at the deadline; a task waiting for
+                // any eligible peer is retried every tick.
+                let waiting = (p.holders.is_empty() || p.vacancies > 0)
+                    && (p.deadline <= now_ms || p.offered.is_empty());
+                lapsed || waiting
             })
             .map(|(t, _)| t.clone())
             .collect();
@@ -868,26 +1091,43 @@ impl Agent {
                 Some(p) => (p.root_id.clone(), p.attempt, p.deadline, p.text.clone()),
                 None => continue,
             };
-            let previous = self
-                .lease_plan
-                .live(&task_id)
-                .map(|a| (a.peer.clone(), a.expires_ms.min(now_ms)));
-            if let Some(lease) = self.lease_plan.live(&task_id) {
-                if lease.expires_ms <= now_ms {
-                    self.lease_plan.release(&task_id);
-                }
-            }
-            if let Some((previous, lapsed_at)) = previous {
+            // Drop only the holders whose own lease lapsed.
+            let lapsed: Vec<Holder> = self
+                .pending
+                .get(&task_id)
+                .map(|p| {
+                    p.holders
+                        .iter()
+                        .filter(|h| !h.answered)
+                        .filter(|h| {
+                            self.lease_plan
+                                .live(&h.key)
+                                .is_none_or(|l| l.expires_ms <= now_ms)
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for h in &lapsed {
+                let lapsed_at = self
+                    .lease_plan
+                    .live(&h.key)
+                    .map_or(now_ms, |l| l.expires_ms.min(now_ms));
+                self.lease_plan.release(&h.key);
                 if let Some(p) = self.pending.get_mut(&task_id) {
-                    if !p.expired_holders.contains(&previous) {
-                        p.expired_holders.push(previous.clone());
+                    p.holders.retain(|x| x.peer != h.peer);
+                    p.vacancies += 1;
+                    if !p.expired_holders.contains(&h.peer) {
+                        p.expired_holders.push(h.peer.clone());
                     }
-                    p.expired_at.insert(previous, lapsed_at);
+                    p.expired_at.insert(h.peer.clone(), lapsed_at);
                 }
             }
             if attempt >= super::leases::MAX_ATTEMPTS || deadline <= now_ms {
                 self.pending.remove(&task_id);
                 self.closed_roots.insert(task_id.clone());
+                // Whatever holders did answer still get a vote.
+                actions.extend(self.merged_actions(&root_id, &task_id));
                 actions.push(Action::Publish(
                     self.close_envelope(&root_id, CloseReason::Expired),
                 ));
@@ -899,16 +1139,22 @@ impl Agent {
             }
             // Re-offer to the peers that are fresh and not overloaded *now*
             // (including ones that joined after attempt 1), never to a holder
-            // whose lease already lapsed on this task.
-            let excluded = self
+            // whose lease already lapsed on this task nor one still holding it.
+            let (excluded, current): (Vec<PeerId>, Vec<PeerId>) = self
                 .pending
                 .get(&task_id)
-                .map(|p| p.expired_holders.clone())
+                .map(|p| {
+                    (
+                        p.expired_holders.clone(),
+                        p.holders.iter().map(|h| h.peer.clone()).collect(),
+                    )
+                })
                 .unwrap_or_default();
             let mut candidates: Vec<PeerId> = self
                 .offer_candidates(now_ms)
                 .into_iter()
-                .filter(|p| !excluded.contains(p))
+                .filter(|p| !excluded.contains(p) && !current.contains(p))
+                .take(DEFAULT_MAX_FANOUT)
                 .collect();
             if candidates.is_empty() {
                 // Failover exception: the only eligible peers are holders whose
@@ -917,6 +1163,7 @@ impl Agent {
                 let back: Vec<PeerId> = self
                     .offer_candidates(now_ms)
                     .into_iter()
+                    .filter(|peer| !current.contains(peer))
                     .filter(|peer| {
                         let lapsed = self
                             .pending
@@ -946,7 +1193,6 @@ impl Agent {
                 if let Some(p) = self.pending.get_mut(&task_id) {
                     p.offered.clear();
                     p.bids.clear();
-                    p.assigned = None;
                 }
                 continue;
             }
@@ -954,7 +1200,6 @@ impl Agent {
             if let Some(p) = self.pending.get_mut(&task_id) {
                 p.attempt = attempt;
                 p.bids.clear();
-                p.assigned = None;
                 p.offered = candidates.clone();
             }
             self.lease_plan.clear_offers();
@@ -1076,6 +1321,8 @@ impl Agent {
         now_ms: u64,
         jitter: f32,
     ) -> Vec<Action> {
+        #[cfg(feature = "swarm-leases")]
+        self.refresh_self(inf);
         // Idempotency first: every transport is allowed to duplicate.
         if !self.seen_msgs.insert(env.msg_id.clone()) {
             return Vec::new();
@@ -1171,7 +1418,27 @@ impl Agent {
                     return Vec::new();
                 };
                 #[cfg(feature = "swarm-leases")]
-                let expected = self.lease_plan.live(&env.task_id).map(|l| l.attempt);
+                let expected = match self.pending.get(&env.task_id) {
+                    Some(p) if !p.holders.is_empty() => {
+                        // Several holders can stream at once. Only the first
+                        // holder's tokens are rendered; the others are acked (so
+                        // they stop resending) and otherwise dropped. Their
+                        // authoritative Results still count as votes.
+                        let Some(pos) = p.holders.iter().position(|h| h.peer == env.origin)
+                        else {
+                            return Vec::new();
+                        };
+                        if pos != 0 {
+                            return vec![Action::Publish(self.token_ack_envelope(
+                                &env,
+                                *attempt,
+                                seq.saturating_add(1),
+                            ))];
+                        }
+                        Some(p.holders[0].attempt)
+                    }
+                    _ => self.lease_plan.live(&env.task_id).map(|l| l.attempt),
+                };
                 #[cfg(not(feature = "swarm-leases"))]
                 let expected = None;
                 let verdict = self.links.on_token(
@@ -1333,12 +1600,34 @@ impl Agent {
                     {
                         // A result from a superseded attempt (or one whose lease
                         // already expired) must not count toward quorum.
-                        let stale = match self.lease_plan.live(&env.task_id) {
-                            Some(lease) => lease.attempt != attempt || lease.expires_ms <= now_ms,
-                            None => self.pending.contains_key(&env.task_id),
+                        let stale = match self.pending.get(&env.task_id) {
+                            // Each holder's result counts only against its own
+                            // lease and attempt.
+                            Some(p) => match p.holders.iter().find(|h| h.peer == env.origin) {
+                                Some(h) => {
+                                    h.attempt != attempt
+                                        || self
+                                            .lease_plan
+                                            .live(&h.key)
+                                            .is_none_or(|l| l.expires_ms <= now_ms)
+                                }
+                                None => true,
+                            },
+                            None => match self.lease_plan.live(&env.task_id) {
+                                Some(lease) => {
+                                    lease.attempt != attempt || lease.expires_ms <= now_ms
+                                }
+                                None => false,
+                            },
                         };
                         if stale {
                             return actions;
+                        }
+                    }
+                    #[cfg(feature = "swarm-leases")]
+                    if let Some(p) = self.pending.get_mut(&env.task_id) {
+                        if let Some(h) = p.holders.iter_mut().find(|h| h.peer == env.origin) {
+                            h.answered = true;
                         }
                     }
                     if let Some(root) = self.roots.iter_mut().find(|r| r.root_id == env.root_id) {
@@ -1347,7 +1636,11 @@ impl Agent {
                             #[cfg(feature = "swarm-leases")]
                             {
                                 self.lease_plan.release(&env.task_id);
-                                self.pending.remove(&env.task_id);
+                                if let Some(p) = self.pending.remove(&env.task_id) {
+                                    for h in &p.holders {
+                                        self.lease_plan.release(&h.key);
+                                    }
+                                }
                             }
                             actions.extend(self.merged_actions(&env.root_id, &env.task_id));
                             actions
@@ -1400,18 +1693,27 @@ impl Agent {
             #[cfg(feature = "swarm-leases")]
             Kind::Ack | Kind::Reject => match &env.payload {
                 Payload::Renew { task_id, attempt } => {
-                    let Some(lease) = self.lease_plan.live(task_id) else {
+                    // A holder renews its own lease; a task with no pending
+                    // offer (direct grant) keeps the single task-keyed lease.
+                    let key = match self.pending.get(task_id) {
+                        Some(_) => match self.holder_of(task_id, &env.origin) {
+                            Some(h) => h.key.clone(),
+                            None => return Vec::new(),
+                        },
+                        None => task_id.clone(),
+                    };
+                    let Some(lease) = self.lease_plan.live(&key) else {
                         return Vec::new();
                     };
                     if lease.attempt != *attempt {
                         return Vec::new();
                     }
-                    if !self.lease_plan.renew(task_id, *attempt, now_ms) {
+                    if !self.lease_plan.renew(&key, *attempt, now_ms) {
                         return Vec::new();
                     }
                     let expires_ms = self
                         .lease_plan
-                        .live(task_id)
+                        .live(&key)
                         .map(|a| a.expires_ms)
                         .unwrap_or(0);
                     vec![Action::Publish(
@@ -1447,7 +1749,11 @@ impl Agent {
             return;
         };
         // No hops left means no decision to make: answer or decline.
-        let job = if env.hops_remaining() == 0 {
+        #[cfg(feature = "swarm-leases")]
+        let leaf = self.self_is_leaf();
+        #[cfg(not(feature = "swarm-leases"))]
+        let leaf = false;
+        let job = if env.hops_remaining() == 0 || leaf {
             Job::Answer
         } else {
             Job::Route
@@ -3726,7 +4032,7 @@ mod tests {
         };
         assert!(out.is_empty(), "a bid for attempt 1 must not assign attempt 2");
         assert!(nodes[0].agent.pending[&task_id].bids.is_empty());
-        assert!(nodes[0].agent.pending[&task_id].assigned.is_none());
+        assert!(nodes[0].agent.pending[&task_id].holders.is_empty());
         assert!(nodes[0].agent.lease_plan.offers().is_empty());
     }
 
@@ -3797,5 +4103,297 @@ mod tests {
             2,
             "only the reassigned attempt should have executed"
         );
+    }
+
+    // ---- K-holder leases (one task leased to several peers = real votes) ----
+
+    #[cfg(feature = "swarm-leases")]
+    fn k_swarm(
+        lease_ms: u64,
+        answers: &[(&str, &str)],
+        quorum: Option<usize>,
+    ) -> (Vec<LeaseNode>, String, Vec<Action>) {
+        let mut nodes = vec![LeaseNode::new("root", vec![])];
+        for (id, text) in answers {
+            nodes.push(LeaseNode::new(id, vec![r#"{"action":"answer"}"#, text]));
+        }
+        for node in &mut nodes {
+            set_lease_ms(&mut node.agent, lease_ms);
+        }
+        let mut actions = Vec::new();
+        for node in &mut nodes {
+            actions.extend(node.agent.tick(&mut node.model, 0));
+        }
+        deliver_leases(&mut nodes, 0, actions, None);
+        let actions = nodes[0].agent.submit("what is wasm?".into(), None, 100);
+        let task_id = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Publish(env) if env.kind == Kind::Offer => Some(env.task_id.clone()),
+                _ => None,
+            })
+            .expect("offer");
+        if let Some(q) = quorum {
+            set_root_quorum(&mut nodes[0].agent, q);
+        }
+        deliver_leases(&mut nodes, 100, actions.clone(), None);
+        (nodes, task_id, actions)
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    fn holder_peers(nodes: &[LeaseNode], task_id: &str) -> Vec<String> {
+        nodes[0]
+            .agent
+            .pending
+            .get(task_id)
+            .map(|p| p.holders.iter().map(|h| h.peer.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn three_holders_are_assigned_to_three_distinct_peers() {
+        let (nodes, task_id, _) = k_swarm(
+            20_000,
+            &[("p1", "A"), ("p2", "A"), ("p3", "A"), ("p4", "A")],
+            None,
+        );
+        let mut holders = holder_peers(&nodes, &task_id);
+        assert_eq!(holders.len(), 3, "K = quorum = 3 of 4 eligible peers");
+        holders.sort();
+        holders.dedup();
+        assert_eq!(holders.len(), 3, "distinct peers");
+        let root = &nodes[0].agent;
+        for h in &root.pending[&task_id].holders {
+            assert!(root.lease_plan.live(&h.key).is_some_and(|l| l.peer == h.peer));
+        }
+        assert_eq!(root.root(&task_id).map(|r| r.needed()), Some(3));
+        // Exactly three peers are working on it.
+        let running: usize = nodes[1..].iter().map(|n| n.agent.in_flight().len()).sum();
+        assert_eq!(running, 3);
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn three_holders_answering_report_a_real_3_of_3_vote() {
+        let (mut nodes, task_id, _) =
+            k_swarm(20_000, &[("p1", "A"), ("p2", "A"), ("p3", "A")], None);
+        settle_leases(&mut nodes, 200);
+        let root = &nodes[0].agent;
+        assert!(root.root(&task_id).is_some_and(|r| r.is_closed()));
+        let m = root.merged(&task_id).expect("vote recorded");
+        assert_eq!((m.agree, m.voters), (3, 3));
+        assert_eq!(m.label(), "3/3 agree");
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn a_dissenting_holder_makes_the_lease_vote_2_of_3() {
+        let (mut nodes, task_id, _) =
+            k_swarm(20_000, &[("p1", "A"), ("p2", "A"), ("p3", "something unrelated")], None);
+        settle_leases(&mut nodes, 200);
+        let m = nodes[0].agent.merged(&task_id).expect("vote recorded");
+        assert_eq!(m.voters, 3);
+        assert_eq!(m.agree, 2);
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn only_the_lapsed_holder_is_replaced_and_the_vote_still_counts_three() {
+        let (mut nodes, task_id, _) = k_swarm(
+            3_000,
+            &[("p1", "A"), ("p2", "A"), ("p3", "A"), ("p4", "A")],
+            None,
+        );
+        let before = holder_peers(&nodes, &task_id);
+        assert_eq!(before.len(), 3);
+        let spare = ["p1", "p2", "p3", "p4"]
+            .into_iter()
+            .find(|p| !before.contains(&p.to_string()))
+            .unwrap()
+            .to_owned();
+        // One holder dies holding its lease; the other two answer.
+        let dead = before[2].clone();
+        nodes.iter_mut().find(|n| n.agent.peer_id == dead).unwrap().dead = true;
+        settle_leases(&mut nodes, 200);
+        assert!(
+            !nodes[0].agent.root(&task_id).is_some_and(|r| r.is_closed()),
+            "two of three votes are below quorum"
+        );
+        // Its lease (granted at t=100) lapses at 3100: only it is re-offered.
+        let actions = tick_node(&mut nodes[0], 4_000);
+        let offers: Vec<&Envelope> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Publish(e) if e.kind == Kind::Offer => Some(e),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(offers.len(), 1, "one replacement offer, not a restart");
+        assert_eq!(offers[0].target.as_deref(), Some(spare.as_str()));
+        let mut now_holders = holder_peers(&nodes, &task_id);
+        now_holders.sort();
+        let mut kept: Vec<String> = before.iter().filter(|p| **p != dead).cloned().collect();
+        kept.sort();
+        assert_eq!(now_holders, kept, "the live holders keep their leases");
+        deliver_leases(&mut nodes, 4_000, actions, None);
+        settle_leases(&mut nodes, 4_001);
+        let root = &nodes[0].agent;
+        assert!(root.root(&task_id).is_some_and(|r| r.is_closed()));
+        let m = root.merged(&task_id).expect("vote recorded");
+        assert_eq!((m.agree, m.voters), (3, 3));
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn two_of_three_answering_before_the_deadline_merge_two() {
+        let (mut nodes, task_id, _) =
+            k_swarm(200_000, &[("p1", "A"), ("p2", "A"), ("p3", "A")], None);
+        let silent = holder_peers(&nodes, &task_id)[2].clone();
+        nodes.iter_mut().find(|n| n.agent.peer_id == silent).unwrap().dead = true;
+        settle_leases(&mut nodes, 200);
+        let out = tick_node(&mut nodes[0], DEFAULT_DEADLINE_MS + 200);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            Action::Closed { reason: CloseReason::Expired, .. }
+        )));
+        assert!(shown(&out).contains(&"(vote: 2/2 agree)".to_owned()), "{:?}", shown(&out));
+        assert_eq!(nodes[0].agent.merged(&task_id).map(|m| m.voters), Some(2));
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn quorum_one_leases_to_a_single_holder() {
+        let (mut nodes, task_id, _) = k_swarm(
+            20_000,
+            &[("p1", "A"), ("p2", "A"), ("p3", "A")],
+            Some(1),
+        );
+        assert_eq!(holder_peers(&nodes, &task_id).len(), 1);
+        let running: usize = nodes[1..].iter().map(|n| n.agent.in_flight().len()).sum();
+        assert_eq!(running, 1);
+        settle_leases(&mut nodes, 200);
+        assert!(nodes[0].agent.root(&task_id).is_some_and(|r| r.is_closed()));
+        assert_eq!(nodes[0].agent.merged(&task_id).map(|m| m.voters), Some(1));
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn only_the_first_holders_tokens_are_shown() {
+        let (mut nodes, task_id, _) =
+            k_swarm(20_000, &[("p1", "A"), ("p2", "A"), ("p3", "A")], None);
+        let holders = holder_peers(&nodes, &task_id);
+        let token = |from: &str, id: &str| Envelope {
+            msg_id: id.to_owned(),
+            task_id: task_id.clone(),
+            root_id: task_id.clone(),
+            kind: Kind::Token,
+            origin: from.to_owned(),
+            target: Some("root".into()),
+            hops: 0,
+            max_hops: 4,
+            deadline: u64::MAX,
+            path: vec![],
+            payload: Payload::Token {
+                attempt: 1,
+                seq: 0,
+                text: format!("from {from}"),
+                is_final: false,
+            },
+        };
+        let root = &mut nodes[0];
+        let first = root
+            .agent
+            .on_envelope(token(&holders[0], "tk1"), &mut root.model, 300, 0.0);
+        assert!(first.iter().any(|a| matches!(a, Action::Partial { by, .. } if by == &holders[0])));
+        let second = root
+            .agent
+            .on_envelope(token(&holders[1], "tk2"), &mut root.model, 300, 0.0);
+        assert!(!second.iter().any(|a| matches!(a, Action::Partial { .. })));
+        assert!(
+            second.iter().any(|a| matches!(a, Action::Publish(e) if e.kind == Kind::Ack)),
+            "a non-displayed holder is still acked so it stops resending"
+        );
+        settle_leases(&mut nodes, 400);
+    }
+
+    // ---- roles ----
+
+    #[cfg(feature = "swarm-leases")]
+    fn hello_from(id: &str, model: &str, tps: f32, ctx: u32) -> Envelope {
+        Envelope {
+            msg_id: format!("{id}-hello-{model}-{tps}"),
+            task_id: "-".into(),
+            root_id: "-".into(),
+            kind: Kind::Hello,
+            origin: id.into(),
+            target: None,
+            hops: 0,
+            max_hops: 0,
+            deadline: u64::MAX,
+            path: vec![],
+            payload: Payload::Hello {
+                nickname: id.into(),
+                model_id: model.into(),
+                model_ready: true,
+                caps: vec![Cap::Answer],
+                load: 0.0,
+                tok_per_s: tps,
+                max_ctx: ctx,
+            },
+        }
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn agent_roles_follow_the_peer_table() {
+        use super::super::leases::Role;
+        let mut agent = Agent::new("me".into(), "me".into(), "m-1b".into());
+        let mut model = ScriptedModel::ready(vec![]); // 10 tok/s
+        agent.tick(&mut model, 0); // self stats
+        agent.on_envelope(hello_from("phone", "m-1b", 2.0, 8192), &mut model, 1, 0.0);
+        agent.on_envelope(hello_from("pc", "m-7b", 30.0, 8192), &mut model, 1, 0.0);
+        assert_eq!(agent.planner(2).as_deref(), Some("pc"));
+        assert_eq!(agent.role_of("me", 2), Some(Role::Worker));
+        assert_eq!(agent.role_of("phone", 2), Some(Role::Leaf));
+        // The planner goes stale: this peer takes over.
+        let late = 1 + super::super::proto::PEER_TTL_MS + 1;
+        agent.on_envelope(hello_from("phone", "m-1b", 2.0, 8192), &mut model, late, 0.0);
+        assert_eq!(agent.planner(late).as_deref(), Some("me"));
+        assert_eq!(agent.role_of("pc", late), None);
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn plan_first_hands_planning_to_a_stronger_peer_and_never_to_a_weak_one() {
+        // A stronger peer exists: the root leases the whole task to it alone.
+        let mut agent = Agent::new("me".into(), "me".into(), "m-1b".into());
+        agent.set_plan_first(true);
+        let mut model = ScriptedModel::ready(vec![]);
+        agent.tick(&mut model, 0);
+        agent.on_envelope(hello_from("pc", "m-7b", 30.0, 8192), &mut model, 1, 0.0);
+        let out = agent.submit("plan this".into(), None, 2);
+        let offers: Vec<&Envelope> = out
+            .iter()
+            .filter_map(|a| match a {
+                Action::Publish(e) if e.kind == Kind::Offer => Some(e),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].target.as_deref(), Some("pc"));
+        let id = agent.last_root_id().unwrap().to_owned();
+        assert_eq!(agent.holder_target(&id), 1, "a planner hand-off has one holder");
+
+        // A weak root with only weak peers: nobody plans, whole task is offered.
+        let mut weak = Agent::new("w".into(), "w".into(), "m-1b".into());
+        weak.set_plan_first(true);
+        let mut slow = ScriptedModel::ready(vec![]);
+        slow.speed = 2.0;
+        weak.tick(&mut slow, 0);
+        weak.on_envelope(hello_from("phone2", "m-1b", 1.0, 8192), &mut slow, 1, 0.0);
+        let out = weak.submit("plan this".into(), None, 2);
+        assert!(out.iter().any(|a| matches!(a, Action::Publish(e) if e.kind == Kind::Offer)));
+        assert_eq!(weak.planner(2), None);
     }
 }
