@@ -295,6 +295,17 @@ pub struct Agent {
     links: StreamLinks,
     /// Debug/tests: count of partial actions published by this agent.
     partials_seen: usize,
+    /// This peer's private shared files (never gossiped; see `swarm/files.rs`).
+    files: super::files::SharedLibrary,
+    /// File-grounded tasks running here. Their tokens are never streamed: the
+    /// raw model output could still hold long verbatim quotes.
+    grounded_runs: std::collections::HashMap<TaskId, super::files::GroundedRun>,
+    /// Completions produced without the model ("nothing relevant"), drained by `tick`.
+    canned: Vec<(TaskId, Completed)>,
+    /// Answers this peer generated from its private files (debug/snapshot).
+    grounded_answers: usize,
+    /// Longest verbatim run (words) a file-grounded answer may copy.
+    quote_cap_words: usize,
 }
 
 /// Worker-side fan-out state: children of a delegated root and their results.
@@ -371,7 +382,35 @@ impl Agent {
             streams: std::collections::HashMap::new(),
             links: StreamLinks::default(),
             partials_seen: 0,
+            files: Default::default(),
+            grounded_runs: std::collections::HashMap::new(),
+            canned: Vec::new(),
+            grounded_answers: 0,
+            quote_cap_words: super::files::DEFAULT_QUOTE_CAP_WORDS,
         }
+    }
+
+    /// Use the tab's shared library (the UI edits the same one).
+    pub fn set_library(&mut self, lib: super::files::SharedLibrary) {
+        self.files = lib;
+    }
+
+    pub fn library(&self) -> &super::files::SharedLibrary {
+        &self.files
+    }
+
+    pub fn set_quote_cap_words(&mut self, n: usize) {
+        self.quote_cap_words = n.max(1);
+    }
+
+    #[cfg(test)]
+    fn root_for_test(&mut self, root_id: &str) -> &mut RootTracker {
+        self.roots.iter_mut().find(|r| r.root_id == root_id).expect("root")
+    }
+
+    /// Answers generated from private files so far.
+    pub fn grounded_answers(&self) -> usize {
+        self.grounded_answers
     }
 
     /// Ids are `peer-counter`: unique without pulling in a uuid dependency or a
@@ -420,18 +459,19 @@ impl Agent {
     /// UI: one `Action::Merged` carrying the medoid reply (verbatim, so widget
     /// JSON stays parseable) and the agreement label. Nothing when no result arrived.
     fn merged_actions(&mut self, root_id: &str, task_id: &str) -> Vec<Action> {
-        let texts: Vec<String> = match self.roots.iter().find(|r| r.root_id == root_id) {
-            Some(r) => r
-                .results_for(task_id)
-                .iter()
-                .map(|(_, t)| t.clone())
-                .collect(),
-            None => return Vec::new(),
-        };
+        let (texts, grounded): (Vec<String>, Vec<bool>) =
+            match self.roots.iter().find(|r| r.root_id == root_id) {
+                Some(r) => r
+                    .results_for(task_id)
+                    .iter()
+                    .map(|(p, t)| (t.clone(), r.is_grounded(task_id, p)))
+                    .unzip(),
+                None => return Vec::new(),
+            };
         if texts.is_empty() {
             return Vec::new();
         }
-        let mut m = super::merge::merge(&texts);
+        let mut m = super::merge::merge_grounded(&texts, &grounded);
         if m.reply.is_empty() {
             // Nobody voted validly; still surface the first raw answer.
             m.reply = texts[0].clone();
@@ -1478,7 +1518,7 @@ impl Agent {
 
             Kind::Result => {
                 let Payload::Result {
-                    text, by, attempt, ..
+                    text, by, attempt, grounded, ..
                 } = env.payload.clone()
                 else {
                     return Vec::new();
@@ -1567,7 +1607,7 @@ impl Agent {
                             max_hops: env.max_hops,
                             deadline: env.deadline,
                             path: vec![origin.clone(), self.peer_id.clone()],
-                            payload: Payload::Result {
+                            payload: Payload::Result { grounded: false,
                                 text: text.clone(),
                                 by: self.peer_id.clone(),
                                 partial: false,
@@ -1634,6 +1674,9 @@ impl Agent {
                         }
                     }
                     if let Some(root) = self.roots.iter_mut().find(|r| r.root_id == env.root_id) {
+                        if grounded {
+                            root.mark_grounded(&env.task_id, &by);
+                        }
                         if let Some(reason) = root.record_result(&env.task_id, by, text) {
                             self.closed_roots.insert(env.root_id.clone());
                             #[cfg(feature = "swarm-leases")]
@@ -1758,7 +1801,9 @@ impl Agent {
         let leaf = self.self_is_leaf();
         #[cfg(not(feature = "swarm-leases"))]
         let leaf = false;
-        let job = if env.hops_remaining() == 0 || leaf {
+        // A file question is answered whole by whoever holds the task.
+        let wants_files = super::files::strip(&text).0;
+        let job = if env.hops_remaining() == 0 || leaf || wants_files {
             Job::Answer
         } else {
             Job::Route
@@ -1777,10 +1822,50 @@ impl Agent {
 
     fn start_answer(&mut self, env: Envelope, inf: &mut dyn Inference, lease: Option<Lease>) {
         let attempt = lease.as_ref().map(|l| l.attempt).unwrap_or(0);
-        let text = task_text(&env.payload).unwrap_or_default();
+        let raw = task_text(&env.payload).unwrap_or_default();
+        let (required, question) = super::files::strip(&raw);
+        let (prompt, run) = {
+            let lib = self.files.borrow();
+            let ground = if lib.is_empty() { None } else { lib.ground(question) };
+            let all_names = lib.files().iter().map(|f| (f.name.clone(), f.share_name)).collect();
+            match ground {
+                Some(g) => {
+                    let prompt = super::files::grounded_prompt(&g, question);
+                    let run = super::files::GroundedRun {
+                        passages: g.passages,
+                        sources: g.sources,
+                        all_names,
+                        nothing: false,
+                        cap_words: self.quote_cap_words,
+                    };
+                    (prompt, Some(run))
+                }
+                None if required => {
+                    let run = super::files::GroundedRun {
+                        passages: Vec::new(),
+                        sources: Vec::new(),
+                        all_names,
+                        nothing: true,
+                        cap_words: self.quote_cap_words,
+                    };
+                    (String::new(), Some(run))
+                }
+                None => (question.to_owned(), None),
+            }
+        };
         self.streams
             .insert((env.task_id.clone(), attempt), StreamAccumulator::new());
-        inf.start(&env.task_id, Job::Answer, &text);
+        match run {
+            Some(run) if run.nothing => {
+                self.canned.push((env.task_id.clone(), Completed::Text(String::new())));
+                self.grounded_runs.insert(env.task_id.clone(), run);
+            }
+            Some(run) => {
+                self.grounded_runs.insert(env.task_id.clone(), run);
+                inf.start(&env.task_id, Job::Answer, &prompt);
+            }
+            None => inf.start(&env.task_id, Job::Answer, &prompt),
+        }
         self.in_flight.push(InFlight {
             env,
             job: Job::Answer,
@@ -1792,6 +1877,9 @@ impl Agent {
     /// cumulative partial, and forward the delta to the root when this peer is
     /// not the root (so the root can render the worker's progress live).
     fn partial_action(&mut self, task_id: &str, delta: &str, now_ms: u64) -> Vec<Action> {
+        if self.grounded_runs.contains_key(task_id) {
+            return Vec::new();
+        }
         let Some(idx) = self.in_flight.iter().position(|f| f.env.task_id == task_id) else {
             return Vec::new();
         };
@@ -2069,7 +2157,12 @@ impl Agent {
             actions.push(Action::Closed { root_id, reason });
         }
 
-        for (task_id, event) in inf.poll_events() {
+        let mut events: Vec<(TaskId, InferenceEvent)> = std::mem::take(&mut self.canned)
+            .into_iter()
+            .map(|(t, c)| (t, InferenceEvent::Done(c)))
+            .collect();
+        events.extend(inf.poll_events());
+        for (task_id, event) in events {
             match event {
                 InferenceEvent::Token { delta } => {
                     actions.extend(self.partial_action(&task_id, &delta, now_ms));
@@ -2100,6 +2193,7 @@ impl Agent {
         self.streams.remove(&(env.task_id.clone(), attempt));
         // The Result that follows is authoritative; stop resending partials.
         self.links.drop_sender(&(env.task_id.clone(), attempt));
+        let run = self.grounded_runs.remove(&env.task_id);
 
         if self.closed_roots.contains(&env.root_id) {
             return Vec::new();
@@ -2119,7 +2213,18 @@ impl Agent {
         };
 
         if job == Job::Answer {
-            return vec![Action::Publish(self.result_envelope(&env, text, attempt))];
+            let (text, grounded) = match &run {
+                Some(run) => super::files::finish_answer(run, &text),
+                None => (text, false),
+            };
+            if grounded {
+                self.grounded_answers += 1;
+            }
+            let mut result = self.result_envelope(&env, text, attempt);
+            if let Payload::Result { grounded: g, .. } = &mut result.payload {
+                *g = grounded;
+            }
+            return vec![Action::Publish(result)];
         }
 
         let is_root = self.roots.iter().any(|r| r.root_id == env.root_id);
@@ -2349,6 +2454,7 @@ impl Agent {
                 by: self.peer_id.clone(),
                 partial: false,
                 attempt,
+                grounded: false,
             },
         }
     }
@@ -2369,6 +2475,7 @@ pub fn set_root_quorum(agent: &mut Agent, quorum: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apps::swarm::files;
 
     /// Model that returns scripted text, one entry per `start`.
     #[derive(Default)]
@@ -3142,7 +3249,7 @@ mod tests {
                 max_hops: sub.max_hops,
                 deadline: sub.deadline,
                 path: vec!["them".into()],
-                payload: Payload::Result {
+                payload: Payload::Result { grounded: false,
                     text: format!("answer {i}"),
                     by: "them".into(),
                     partial: false,
@@ -3273,7 +3380,7 @@ mod tests {
             max_hops: 3,
             deadline: 100_000,
             path: vec![],
-            payload: Payload::Result {
+            payload: Payload::Result { grounded: false,
                 text: format!("answer {n}"),
                 by: by.into(),
                 partial: false,
@@ -3327,7 +3434,7 @@ mod tests {
             max_hops: 3,
             deadline: 1_000_000,
             path: vec![],
-            payload: Payload::Result {
+            payload: Payload::Result { grounded: false,
                 text: text.into(),
                 by: by.into(),
                 partial: false,
@@ -3468,7 +3575,7 @@ mod tests {
             max_hops: 3,
             deadline: 100_000,
             path: vec![],
-            payload: Payload::Result {
+            payload: Payload::Result { grounded: false,
                 text: "hi".into(),
                 by: "p1".into(),
                 partial: false,
@@ -4097,7 +4204,7 @@ mod tests {
             max_hops: 0,
             deadline: u64::MAX,
             path: vec!["p1".into()],
-            payload: Payload::Result {
+            payload: Payload::Result { grounded: false,
                 text: "stale attempt".into(),
                 by: "p1".into(),
                 partial: false,
@@ -4438,5 +4545,133 @@ mod tests {
         };
         assert!(agent.on_envelope(env, &mut model, 0, 0.0).is_empty());
         assert!(agent.in_flight().is_empty());
+    }
+
+    // ---- private shared files -------------------------------------------------
+
+    fn file_task(topic: &str) -> Envelope {
+        let mut e = incoming_task("them", Some("me"), DEFAULT_MAX_HOPS);
+        e.payload = Payload::Opine { topic: topic.into() };
+        e
+    }
+
+    fn agent_with_file(name: &str, text: &str) -> Agent {
+        let mut a = Agent::new("me".into(), "mine".into(), "qwen".into());
+        a.library().borrow_mut().add_text(name, text).unwrap();
+        a
+    }
+
+    fn published_result(actions: &[Action]) -> Option<(String, bool)> {
+        actions.iter().find_map(|a| match a {
+            Action::Publish(Envelope { payload: Payload::Result { text, grounded, .. }, .. }) => {
+                Some((text.clone(), *grounded))
+            }
+            _ => None,
+        })
+    }
+
+    const SECRET: &str = "The zeppelin maintenance budget was approved at 4.2 million after the audit \
+        and the committee agreed that hangar upgrades will follow in the spring of next year \
+        provided that staffing levels remain stable throughout the quarter ahead of schedule.";
+
+    #[test]
+    fn file_grounded_task_answers_from_passages_with_capped_quotes_and_no_names() {
+        let mut agent = agent_with_file("q3_budget.txt", SECRET);
+        // The model copies the whole passage and names the file.
+        let reply = format!("Per q3_budget.txt: {SECRET}");
+        let mut model = ScriptedModel::ready(vec![&reply]);
+        let env = file_task(&files::mark("what was the zeppelin maintenance budget?"));
+        agent.on_envelope(env, &mut model, 0, 0.0);
+        let (_, job, prompt) = model.started[0].clone();
+        assert_eq!(job, Job::Answer, "no routing for a file question");
+        assert!(prompt.contains("4.2 million") && !prompt.contains(files::FILES_MARKER));
+        assert!(!prompt.contains("q3_budget"), "names never reach the prompt");
+        let actions = agent.tick(&mut model, 1);
+        assert!(!actions.iter().any(|a| matches!(a, Action::Partial { .. })), "no streaming");
+        let (text, grounded) = published_result(&actions).expect("a result");
+        assert!(grounded);
+        assert!(!text.contains("q3_budget"), "{text}");
+        assert!(text.contains('…'), "long copy cut: {text}");
+        assert!(text.split_whitespace().count() <= 30, "{text}");
+        assert_eq!(agent.grounded_answers(), 1);
+    }
+
+    #[test]
+    fn file_required_task_with_nothing_relevant_replies_structured_without_the_model() {
+        let mut agent = agent_with_file("a.txt", SECRET);
+        let mut model = ScriptedModel::ready(vec!["a guess"]);
+        agent.on_envelope(file_task(&files::mark("capital of france?")), &mut model, 0, 0.0);
+        assert!(model.started.is_empty(), "the model must not guess");
+        let actions = agent.tick(&mut model, 1);
+        assert_eq!(published_result(&actions), Some((files::NO_RELEVANT.to_owned(), false)));
+        assert_eq!(agent.grounded_answers(), 0);
+        // A peer with no library at all replies the same way.
+        let mut bare = Agent::new("me".into(), "mine".into(), "qwen".into());
+        bare.on_envelope(file_task(&files::mark("anything")), &mut model, 0, 0.0);
+        assert_eq!(published_result(&bare.tick(&mut model, 1)).unwrap().0, files::NO_RELEVANT);
+    }
+
+    #[test]
+    fn ordinary_task_with_irrelevant_files_is_answered_normally() {
+        let mut agent = agent_with_file("a.txt", SECRET);
+        let mut model = ScriptedModel::ready(vec!["Paris."]);
+        agent.on_envelope(file_task("capital of france?"), &mut model, 0, 0.0);
+        let actions = agent.tick(&mut model, 1);
+        assert_eq!(published_result(&actions), Some(("Paris.".to_owned(), false)));
+        // An ordinary task that the files do cover is grounded too.
+        let mut model = ScriptedModel::ready(vec!["It was 4.2 million."]);
+        let mut env = file_task("what was the zeppelin maintenance budget?");
+        env.msg_id = "m2".into();
+        env.task_id = "t2".into();
+        agent.on_envelope(env, &mut model, 2, 0.0);
+        assert!(model.started[0].2.contains("NOTES:"));
+        assert!(published_result(&agent.tick(&mut model, 3)).unwrap().1);
+    }
+
+    #[test]
+    fn root_prefers_grounded_results_when_merging() {
+        let mut root = Agent::new("me".into(), "mine".into(), "qwen".into());
+        let mut model = ScriptedModel::ready(vec![]);
+        let actions = root.submit(files::mark("what was the budget?"), None, 0);
+        let rid = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Publish(e) if e.kind == Kind::Task => Some(e.root_id.clone()),
+                _ => None,
+            })
+            .or_else(|| root.last_root_id().map(str::to_owned))
+            .expect("a root");
+        root.root_for_test(&rid).set_expected(3);
+        let mk = |peer: &str, text: &str, grounded: bool, n: u32| Envelope {
+            msg_id: format!("r{n}"),
+            task_id: rid.clone(),
+            root_id: rid.clone(),
+            kind: Kind::Result,
+            origin: peer.into(),
+            target: Some("me".into()),
+            hops: 0,
+            max_hops: 3,
+            deadline: u64::MAX,
+            path: vec![],
+            payload: Payload::Result { text: text.into(), by: peer.into(), partial: false, attempt: 0, grounded },
+        };
+        let mut out = Vec::new();
+        for (i, (peer, text, g)) in [
+            ("p1", files::NO_RELEVANT, false),
+            ("p2", "The budget is 4.2 million.", true),
+            ("p3", "I cannot tell what budget.", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            out.extend(root.on_envelope(mk(peer, text, g, i as u32), &mut model, 1, 0.0));
+        }
+        let merged = out.iter().find_map(|a| match a {
+            Action::Merged { reply, agreement, .. } => Some((reply.clone(), agreement.clone())),
+            _ => None,
+        });
+        let (reply, agreement) = merged.expect("merged");
+        assert_eq!(reply, "The budget is 4.2 million.");
+        assert!(agreement.contains("from files"), "{agreement}");
     }
 }

@@ -208,6 +208,8 @@ pub struct ChatApp {
     profile: String,
     /// Send turns to the P2P swarm instead of the local model. Off by default.
     ask_swarm: bool,
+    /// With `ask_swarm`: ask for answers grounded in peers' private files.
+    ask_swarm_files: bool,
     #[serde(skip)]
     swarm: ChatSwarm,
     /// Polls and checklists shared with peers; persists with the conversation.
@@ -277,6 +279,7 @@ impl Default for ChatApp {
             profile: default_profile(),
             profile_changed: false,
             ask_swarm: false,
+            ask_swarm_files: false,
             swarm: ChatSwarm::default(),
             shared: SharedBoard::default(),
             swarm_fallback: None,
@@ -786,10 +789,18 @@ impl ChatApp {
                     "Send the next message to peers on the P2P swarm instead of the local model. \
                      Falls back to the local model if no peer answers.",
                 );
+            if self.ask_swarm {
+                ui.checkbox(&mut self.ask_swarm_files, "📁 use peers' files")
+                    .on_hover_text(
+                        "Ask for answers grounded in files peers shared privately. Their files \
+                         never leave their browsers; you get an answer, not the file.",
+                    );
+            }
             if !self.swarm_status.is_empty() {
                 ui.weak(self.swarm_status.as_str());
             }
         });
+        crate::apps::swarm_files::show(ui, &self.pending_files);
 
         if let Some(line) = request::context_line(
             self.plan.as_ref(),
@@ -947,6 +958,7 @@ impl ChatApp {
             // Swarm answers are plain text, whatever the local UI mode.
             turn.reply.ui = false;
         }
+        let text = if self.ask_swarm_files { crate::apps::swarm::files::mark(&text) } else { text };
         match self.swarm.begin(text) {
             Ok(()) => {
                 self.swarm_fallback = Some((local, ui_mode));
@@ -978,6 +990,7 @@ impl ChatApp {
 
     /// Fold swarm progress into the turn in flight (once per frame).
     fn pump_swarm(&mut self, ctx: &egui::Context) {
+        crate::apps::swarm_files::ensure_loaded(ctx);
         if self.ask_swarm {
             // Shared widgets only update while the session is open.
             self.swarm.ensure_connected();
