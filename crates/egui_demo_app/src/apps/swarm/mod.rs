@@ -10,6 +10,7 @@ pub mod agent;
 pub mod context;
 pub mod fallback;
 pub mod identity;
+pub mod merge;
 
 #[cfg(feature = "swarm-leases")]
 pub mod fault;
