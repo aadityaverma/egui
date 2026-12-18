@@ -43,6 +43,9 @@ use super::transport::{SwarmTransport, TransportHealth};
 /// traverse simply never open a channel and the chain reports it.
 const STUN: &str = "stun:stun.l.google.com:19302";
 
+/// Cap on envelopes held while no link is up.
+const PENDING_CAP: usize = 64;
+
 struct Shared {
     me: String,
     inbox: Vec<Envelope>,
@@ -54,6 +57,8 @@ struct Shared {
     last_error: Option<String>,
     dropped: usize,
     signal_open: bool,
+    /// Wire texts published while no peer link was up yet (decentralised mode).
+    pending: Vec<String>,
 }
 
 impl Shared {
@@ -148,6 +153,7 @@ impl WebRtcMesh {
             last_error: None,
             dropped: 0,
             signal_open: false,
+            pending: Vec::new(),
         }))
     }
 
@@ -657,7 +663,18 @@ impl SwarmTransport for WebRtcMesh {
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
             if sent < 1.0 {
-                self.shared.borrow_mut().dropped += 1;
+                // No authenticated link yet. This is routine right after the
+                // chain escalates to C mid-session: the peer table still lists
+                // peers seen over the previous rung, but the WebRTC links need
+                // seconds to come up. One-shot envelopes (an Offer) would be lost,
+                // so keep them (bounded) and flush on the first live link; the
+                // envelope deadline still expires stale ones.
+                let mut shared = self.shared.borrow_mut();
+                if shared.pending.len() >= PENDING_CAP {
+                    shared.pending.remove(0);
+                    shared.dropped += 1;
+                }
+                shared.pending.push(text);
             }
             return;
         }
@@ -690,6 +707,19 @@ impl SwarmTransport for WebRtcMesh {
     }
 
     fn drain(&mut self) -> Vec<Envelope> {
+        if let Some(js) = &self.js {
+            let queued = std::mem::take(&mut self.shared.borrow_mut().pending);
+            let mut keep = Vec::new();
+            for text in queued {
+                let sent = call_method(&js.handle, "broadcast", &JsValue::from_str(&text))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                if sent < 1.0 {
+                    keep.push(text);
+                }
+            }
+            self.shared.borrow_mut().pending = keep;
+        }
         std::mem::take(&mut self.shared.borrow_mut().inbox)
     }
 
