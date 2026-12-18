@@ -24,6 +24,11 @@ extern "C" {
         options_json: &str,
     ) -> Result<js_sys::Promise, JsValue>;
 
+    /// The chat messages (JSON) for one documents prompt: kind is
+    /// `choice` | `answer` | `narrate` (pocagi `ui/prompt.js`).
+    #[wasm_bindgen(js_namespace = webllm, catch, js_name = docsPrompt)]
+    fn docs_prompt_js(kind: &str, input_json: &str) -> Result<String, JsValue>;
+
     #[wasm_bindgen(js_namespace = webllm, catch, js_name = uiSystemPrompt)]
     fn ui_system_prompt_js(profile: &str) -> Result<String, JsValue>;
 
@@ -73,4 +78,10 @@ pub fn loaded_model() -> String {
 /// (also for an older bridge without it).
 pub fn last_context_info() -> String {
     last_context_info_js().unwrap_or_default()
+}
+
+/// Messages for a documents prompt, or why the bridge cannot build them.
+pub fn docs_prompt(kind: &str, input_json: &str) -> Result<String, String> {
+    docs_prompt_js(kind, input_json)
+        .map_err(|e| format!("this bridge has no docsPrompt; rebuild pocagi's JS ({e:?})"))
 }
