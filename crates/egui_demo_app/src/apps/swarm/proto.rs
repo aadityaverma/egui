@@ -39,7 +39,8 @@ pub const DEFAULT_MAX_HOPS: u8 = 3;
 pub const DEFAULT_MAX_FANOUT: usize = 3;
 pub const DEFAULT_ROOT_BUDGET: usize = 12;
 pub const DEFAULT_DEADLINE_MS: u64 = 60_000;
-pub const DEFAULT_QUORUM: usize = 2;
+/// Three voters: with two, a vote can only agree or tie.
+pub const DEFAULT_QUORUM: usize = 3;
 
 /// A peer will not pick up unaddressed work while it is this busy.
 pub const LOAD_ACCEPT_THRESHOLD: f32 = 0.75;
@@ -466,6 +467,11 @@ pub struct RootTracker {
     pub root_id: TaskId,
     pub budget: usize,
     pub quorum: usize,
+    /// Voters the root can actually expect (known peers, or one assignee). The
+    /// root closes once this many have answered even if it is below `quorum`,
+    /// so a swarm with fewer live peers than `quorum` does not wait for the
+    /// deadline. `None` = unknown; only `quorum` or the deadline closes.
+    pub expected: Option<usize>,
     /// Absolute deadline of the task that opened this root, so a tick can expire
     /// it without the caller having to remember when it started.
     pub deadline_hint: u64,
@@ -481,6 +487,7 @@ impl RootTracker {
             root_id,
             budget: DEFAULT_ROOT_BUDGET,
             quorum: DEFAULT_QUORUM,
+            expected: None,
             deadline_hint: u64::MAX,
             spawned: 0,
             seen_msgs: HashMap::new(),
@@ -490,9 +497,19 @@ impl RootTracker {
     }
 
     /// Test/ops hook: the root may decide a single result is enough for a
-    /// smoke run; production keeps the default quorum of two.
+    /// smoke run; production keeps the default quorum of three.
     pub fn set_quorum(&mut self, quorum: usize) {
         self.quorum = quorum.max(1);
+    }
+
+    /// Record how many voters this root can expect (at least one).
+    pub fn set_expected(&mut self, expected: usize) {
+        self.expected = Some(expected.max(1));
+    }
+
+    /// Results needed to close: `quorum`, capped by the voters expected.
+    pub fn needed(&self) -> usize {
+        self.expected.map_or(self.quorum, |e| e.min(self.quorum))
     }
 
     #[inline]
@@ -545,7 +562,7 @@ impl RootTracker {
         }
         slot.push((by, text));
 
-        if slot.len() >= self.quorum {
+        if slot.len() >= self.needed() {
             self.closed = Some(CloseReason::Quorum);
             return Some(CloseReason::Quorum);
         }
@@ -794,11 +811,29 @@ mod tests {
     fn quorum_closes_the_root() {
         let mut root = RootTracker::new("r1".into());
         assert_eq!(root.record_result("t1", "p1".into(), "a".into()), None);
+        assert_eq!(root.record_result("t1", "p2".into(), "b".into()), None);
         assert_eq!(
-            root.record_result("t1", "p2".into(), "b".into()),
+            root.record_result("t1", "p3".into(), "c".into()),
             Some(CloseReason::Quorum)
         );
         assert!(root.is_closed());
+        assert_eq!(root.results_for("t1").len(), 3);
+    }
+
+    #[test]
+    fn expected_voters_cap_the_quorum() {
+        let mut root = RootTracker::new("r1".into());
+        root.set_expected(2);
+        assert_eq!(root.needed(), 2);
+        assert_eq!(root.record_result("t1", "p1".into(), "a".into()), None);
+        assert_eq!(
+            root.record_result("t1", "p2".into(), "b".into()),
+            Some(CloseReason::Quorum),
+            "all expected voters answered"
+        );
+        let mut root = RootTracker::new("r2".into());
+        root.set_expected(9);
+        assert_eq!(root.needed(), DEFAULT_QUORUM, "expected never raises quorum");
     }
 
     #[test]

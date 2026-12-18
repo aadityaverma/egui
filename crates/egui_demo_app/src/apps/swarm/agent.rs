@@ -123,6 +123,9 @@ struct PendingOffer {
     assigned: Option<PeerId>,
     /// Holders whose lease lapsed on this task; never offered or assigned again.
     expired_holders: Vec<PeerId>,
+    /// When each expired holder's lease lapsed. A Hello seen after that moment
+    /// proves the peer is alive again (the failover exception).
+    expired_at: std::collections::HashMap<PeerId, u64>,
 }
 
 /// A task this peer accepted and is working.
@@ -236,6 +239,8 @@ pub struct Agent {
     /// Route locally before delegating (test mode / root-side planning).
     plan_first: bool,
     last_root_id: Option<TaskId>,
+    /// Latest vote outcome per root this peer owns (for the UI).
+    merges: std::collections::HashMap<TaskId, super::merge::Merged>,
     /// Context chars this peer can accept; advertised in Hello/bids.
     max_ctx: u32,
     /// Live per-(task, attempt) token streams. Final results remove them.
@@ -311,6 +316,7 @@ impl Agent {
             root_fanouts: std::collections::HashMap::new(),
             plan_first: false,
             last_root_id: None,
+            merges: std::collections::HashMap::new(),
             max_ctx: 8192,
             streams: std::collections::HashMap::new(),
             partials_seen: 0,
@@ -353,6 +359,50 @@ impl Agent {
     /// after it was silently dropped as a duplicate. `last_seen_ms` then never
     /// advanced, and every peer went stale at 15 s and was forgotten at 180 s no
     /// matter how healthy it was.
+    /// Latest vote outcome for a root this peer owns.
+    #[allow(dead_code)] // read by the UI once swarm_demo.rs surfaces the vote
+    pub fn merged(&self, root_id: &str) -> Option<&super::merge::Merged> {
+        self.merges.get(root_id)
+    }
+
+    /// Vote over every result recorded for `task_id` on `root_id` and tell the
+    /// UI: a "(vote: 3/3 agree)" line, then the medoid reply itself (verbatim, so
+    /// widget JSON stays parseable). Nothing when no result arrived.
+    fn merged_actions(&mut self, root_id: &str, task_id: &str) -> Vec<Action> {
+        let texts: Vec<String> = match self.roots.iter().find(|r| r.root_id == root_id) {
+            Some(r) => r
+                .results_for(task_id)
+                .iter()
+                .map(|(_, t)| t.clone())
+                .collect(),
+            None => return Vec::new(),
+        };
+        if texts.is_empty() {
+            return Vec::new();
+        }
+        let mut m = super::merge::merge(&texts);
+        if m.reply.is_empty() {
+            // Nobody voted validly; still surface the first raw answer.
+            m.reply = texts[0].clone();
+        }
+        let actions = vec![
+            Action::Show {
+                root_id: root_id.to_owned(),
+                task_id: task_id.to_owned(),
+                by: self.peer_id.clone(),
+                text: format!("(vote: {})", m.label()),
+            },
+            Action::Show {
+                root_id: root_id.to_owned(),
+                task_id: task_id.to_owned(),
+                by: self.peer_id.clone(),
+                text: m.reply.clone(),
+            },
+        ];
+        self.merges.insert(root_id.to_owned(), m);
+        actions
+    }
+
     fn hello(&mut self, inf: &dyn Inference) -> Envelope {
         let msg_id = self.next_id("hello");
         Envelope {
@@ -392,6 +442,23 @@ impl Agent {
         let task_id = root_id.clone();
         let mut tracker = RootTracker::new(root_id.clone());
         tracker.try_spawn(1);
+        tracker.deadline_hint = now_ms + DEFAULT_DEADLINE_MS;
+        if target.is_some() {
+            tracker.set_expected(1);
+        } else {
+            // Unaddressed legacy broadcast: every ready peer may answer. Zero
+            // known peers leaves it unknown (quorum or the deadline closes).
+            let ready = self
+                .peers
+                .sorted()
+                .iter()
+                .filter(|p| p.model_ready && !p.is_stale(now_ms))
+                .count()
+                .min(DEFAULT_MAX_FANOUT);
+            if ready > 0 {
+                tracker.set_expected(ready);
+            }
+        }
         self.roots.push(tracker);
 
         let plan_first = self.plan_first && target.is_none() && !self.peers.sorted().is_empty();
@@ -506,6 +573,10 @@ impl Agent {
             return None;
         }
         let deadline = now_ms + DEFAULT_DEADLINE_MS;
+        // A lease has exactly one holder, so exactly one voter is expected.
+        if let Some(r) = self.roots.iter_mut().find(|r| r.root_id == root_id) {
+            r.set_expected(1);
+        }
         let actions = self.send_offers(task_id, root_id, 1, deadline, &peers, text, now_ms);
         self.pending.insert(
             task_id.to_owned(),
@@ -519,6 +590,7 @@ impl Agent {
                 bids: std::collections::HashMap::new(),
                 assigned: None,
                 expired_holders: Vec::new(),
+                expired_at: std::collections::HashMap::new(),
             },
         );
         Some(actions)
@@ -790,17 +862,21 @@ impl Agent {
                 Some(p) => (p.root_id.clone(), p.attempt, p.deadline, p.text.clone()),
                 None => continue,
             };
-            let previous = self.lease_plan.live(&task_id).map(|a| a.peer.clone());
+            let previous = self
+                .lease_plan
+                .live(&task_id)
+                .map(|a| (a.peer.clone(), a.expires_ms.min(now_ms)));
             if let Some(lease) = self.lease_plan.live(&task_id) {
                 if lease.expires_ms <= now_ms {
                     self.lease_plan.release(&task_id);
                 }
             }
-            if let Some(previous) = previous {
+            if let Some((previous, lapsed_at)) = previous {
                 if let Some(p) = self.pending.get_mut(&task_id) {
                     if !p.expired_holders.contains(&previous) {
-                        p.expired_holders.push(previous);
+                        p.expired_holders.push(previous.clone());
                     }
+                    p.expired_at.insert(previous, lapsed_at);
                 }
             }
             if attempt >= super::leases::MAX_ATTEMPTS || deadline <= now_ms {
@@ -823,11 +899,40 @@ impl Agent {
                 .get(&task_id)
                 .map(|p| p.expired_holders.clone())
                 .unwrap_or_default();
-            let candidates: Vec<PeerId> = self
+            let mut candidates: Vec<PeerId> = self
                 .offer_candidates(now_ms)
                 .into_iter()
                 .filter(|p| !excluded.contains(p))
                 .collect();
+            if candidates.is_empty() {
+                // Failover exception: the only eligible peers are holders whose
+                // lease lapsed. One that has said Hello since the lapse is
+                // demonstrably alive again, so it may take the task back.
+                let back: Vec<PeerId> = self
+                    .offer_candidates(now_ms)
+                    .into_iter()
+                    .filter(|peer| {
+                        let lapsed = self
+                            .pending
+                            .get(&task_id)
+                            .and_then(|p| p.expired_at.get(peer).copied());
+                        lapsed.is_some_and(|at| {
+                            self.peers
+                                .get(peer)
+                                .is_some_and(|info| info.last_seen_ms > at)
+                        })
+                    })
+                    .collect();
+                if !back.is_empty() {
+                    if let Some(p) = self.pending.get_mut(&task_id) {
+                        p.expired_holders.retain(|h| !back.contains(h));
+                        for h in &back {
+                            p.expired_at.remove(h);
+                        }
+                    }
+                    candidates = back;
+                }
+            }
             if candidates.is_empty() {
                 // Nobody eligible yet: stay pending without burning an attempt
                 // and retry on later ticks until a peer appears or the task
@@ -1222,6 +1327,7 @@ impl Agent {
                                 self.lease_plan.release(&env.task_id);
                                 self.pending.remove(&env.task_id);
                             }
+                            actions.extend(self.merged_actions(&env.root_id, &env.task_id));
                             actions
                                 .push(Action::Publish(self.close_envelope(&env.root_id, reason)));
                             actions.push(Action::Closed {
@@ -1511,6 +1617,7 @@ impl Agent {
         let expired: Vec<(TaskId, CloseReason)> = self
             .roots
             .iter_mut()
+            .filter(|r| !self.closed_roots.contains(&r.root_id))
             .filter_map(|r| {
                 let deadline = r.deadline_hint;
                 r.expire(deadline, now_ms)
@@ -1534,6 +1641,8 @@ impl Agent {
                 }
                 self.root_fanouts.remove(&root_id);
             }
+            // Whatever voters did answer still get a vote (1 or 2 results).
+            actions.extend(self.merged_actions(&root_id, &root_id.clone()));
             self.closed_roots.insert(root_id.clone());
             actions.push(Action::Publish(self.close_envelope(&root_id, reason)));
             actions.push(Action::Closed { root_id, reason });
@@ -2750,6 +2859,11 @@ mod tests {
 
         let second = agent.on_envelope(result("p2", 2), &mut model, 2, 0.0);
         assert!(
+            !second.iter().any(|a| matches!(a, Action::Closed { .. })),
+            "two voters are below the default quorum of three"
+        );
+        let second = agent.on_envelope(result("p3", 3), &mut model, 3, 0.0);
+        assert!(
             second.iter().any(|a| matches!(
                 a,
                 Action::Closed {
@@ -2757,7 +2871,7 @@ mod tests {
                     ..
                 }
             )),
-            "second distinct peer reaches quorum"
+            "third distinct peer reaches quorum"
         );
         assert!(
             second.iter().any(|a| matches!(
@@ -2766,6 +2880,136 @@ mod tests {
             )),
             "and the close is gossiped so peers stop working"
         );
+    }
+
+    // ---- voting -----------------------------------------------------------
+
+    const W_A: &str = r#"[{"type":"section","children":[{"type":"text","text":"Rust is fast"},{"type":"button","label":"Go"}]}]"#;
+    const W_A2: &str = r#"[{"type":"section","children":[{"type":"text","text":"Rust is very fast"},{"type":"button","label":"Go"}]}]"#;
+    const W_B: &str = r#"[{"type":"slider","label":"Speed"}]"#;
+
+    fn vote_result(root: &str, task: &str, by: &str, text: &str) -> Envelope {
+        Envelope {
+            msg_id: format!("res-{by}-{task}"),
+            task_id: task.into(),
+            root_id: root.into(),
+            kind: Kind::Result,
+            origin: by.into(),
+            target: Some("me".into()),
+            hops: 1,
+            max_hops: 3,
+            deadline: 1_000_000,
+            path: vec![],
+            payload: Payload::Result {
+                text: text.into(),
+                by: by.into(),
+                partial: false,
+                attempt: 0,
+            },
+        }
+    }
+
+    fn submitted_root(target: Option<&str>) -> (Agent, ScriptedModel, String, String) {
+        let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
+        let model = ScriptedModel::ready(vec![]);
+        let actions = agent.submit("hello".into(), target.map(ToOwned::to_owned), 0);
+        let Action::Publish(task) = &actions[0] else {
+            panic!("expected a task");
+        };
+        let (r, t) = (task.root_id.clone(), task.task_id.clone());
+        (agent, model, r, t)
+    }
+
+    fn shown(actions: &[Action]) -> Vec<String> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Show { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn root_with_three_peers_closes_with_the_medoid_and_3_of_3() {
+        let (mut agent, mut model, root, task) = submitted_root(None);
+        for (i, (by, text)) in [("p1", W_A), ("p2", W_A2), ("p3", W_A)].iter().enumerate() {
+            let out = agent.on_envelope(vote_result(&root, &task, by, text), &mut model, 1, 0.0);
+            if i < 2 {
+                assert!(!out.iter().any(|a| matches!(a, Action::Closed { .. })));
+            } else {
+                assert!(out.iter().any(|a| matches!(
+                    a,
+                    Action::Closed { reason: CloseReason::Quorum, .. }
+                )));
+                let lines = shown(&out);
+                assert!(lines.contains(&"(vote: 3/3 agree)".to_owned()), "{lines:?}");
+                assert_eq!(lines.last().map(String::as_str), Some(W_A), "medoid reply");
+            }
+        }
+        let m = agent.merged(&root).expect("merge recorded");
+        assert_eq!((m.agree, m.voters), (3, 3));
+    }
+
+    #[test]
+    fn root_with_a_dissenter_reports_2_of_3() {
+        let (mut agent, mut model, root, task) = submitted_root(None);
+        agent.on_envelope(vote_result(&root, &task, "p1", W_B), &mut model, 1, 0.0);
+        agent.on_envelope(vote_result(&root, &task, "p2", W_A), &mut model, 1, 0.0);
+        let out = agent.on_envelope(vote_result(&root, &task, "p3", W_A2), &mut model, 1, 0.0);
+        let lines = shown(&out);
+        assert!(lines.contains(&"(vote: 2/3 agree)".to_owned()), "{lines:?}");
+        assert_eq!(lines.last().map(String::as_str), Some(W_A));
+        assert!(agent.merged(&root).is_some_and(|m| !m.is_tie()));
+    }
+
+    #[test]
+    fn root_with_two_peers_still_closes_at_the_deadline() {
+        let (mut agent, mut model, root, task) = submitted_root(None);
+        agent.on_envelope(vote_result(&root, &task, "p1", "Paris is the capital"), &mut model, 1, 0.0);
+        let out = agent.on_envelope(
+            vote_result(&root, &task, "p2", "The capital is Paris"),
+            &mut model,
+            2,
+            0.0,
+        );
+        assert!(!out.iter().any(|a| matches!(a, Action::Closed { .. })));
+        assert!(agent.tick(&mut model, DEFAULT_DEADLINE_MS - 1).iter().all(
+            |a| !matches!(a, Action::Closed { .. })
+        ));
+        let out = agent.tick(&mut model, DEFAULT_DEADLINE_MS);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            Action::Closed { reason: CloseReason::Expired, .. }
+        )));
+        assert!(shown(&out).contains(&"(vote: 2/2 agree)".to_owned()));
+        assert_eq!(agent.merged(&root).map(|m| m.voters), Some(2));
+        // No double close afterwards.
+        assert!(!agent
+            .tick(&mut model, DEFAULT_DEADLINE_MS + 10)
+            .iter()
+            .any(|a| matches!(a, Action::Closed { .. })));
+    }
+
+    #[test]
+    fn addressed_root_closes_when_its_only_voter_answers() {
+        let (mut agent, mut model, root, task) = submitted_root(Some("p1"));
+        let out = agent.on_envelope(vote_result(&root, &task, "p1", "solo"), &mut model, 1, 0.0);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            Action::Closed { reason: CloseReason::Quorum, .. }
+        )));
+        assert!(shown(&out).contains(&"(vote: 1/1 agree)".to_owned()));
+        assert_eq!(shown(&out).last().map(String::as_str), Some("solo"));
+    }
+
+    #[test]
+    fn root_with_no_result_closes_empty_at_the_deadline() {
+        let (mut agent, mut model, root, _task) = submitted_root(None);
+        let out = agent.tick(&mut model, DEFAULT_DEADLINE_MS);
+        assert!(out.iter().any(|a| matches!(a, Action::Closed { .. })));
+        assert!(shown(&out).is_empty());
+        assert!(agent.merged(&root).is_none());
     }
 
     #[test]
@@ -3200,6 +3444,69 @@ mod tests {
     #[cfg(feature = "swarm-leases")]
     fn node<'a>(nodes: &'a [LeaseNode], id: &str) -> &'a LeaseNode {
         nodes.iter().find(|n| n.agent.peer_id == id).unwrap()
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    fn lone_holder_swarm() -> (Vec<LeaseNode>, String) {
+        let (mut nodes, task_id) = lease_swarm_speeds(3_000, &[("p1", 10.0, false)]);
+        assert_eq!(
+            nodes[0].agent.lease_plan.live(&task_id).map(|a| a.peer.clone()),
+            Some("p1".to_owned())
+        );
+        // p1 goes silent holding the lease (expires at t=3100).
+        nodes[1].dead = true;
+        let out = tick_node(&mut nodes[0], 4_000);
+        deliver_leases(&mut nodes, 4_000, out.clone(), None);
+        assert!(
+            !out.iter().any(|a| matches!(a, Action::Publish(e) if e.kind == Kind::Offer)),
+            "the lone expired holder is not re-offered right away"
+        );
+        (nodes, task_id)
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn lone_expired_holder_that_says_hello_again_is_re_offered() {
+        let (mut nodes, task_id) = lone_holder_swarm();
+        nodes[1].dead = false;
+        let hello = tick_node(&mut nodes[1], 5_000);
+        assert!(hello.iter().any(|a| matches!(a, Action::Publish(e) if e.kind == Kind::Hello)));
+        deliver_leases(&mut nodes, 5_000, hello, None);
+        let out = tick_node(&mut nodes[0], 5_500);
+        assert!(
+            out.iter().any(|a| matches!(
+                a,
+                Action::Publish(e) if e.kind == Kind::Offer && e.target.as_deref() == Some("p1")
+            )),
+            "fresh Hello after the lapse makes the lone holder eligible again"
+        );
+        assert_eq!(nodes[0].agent.pending[&task_id].attempt, 2);
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn lone_expired_holder_without_a_fresh_hello_is_not_re_offered() {
+        let (mut nodes, task_id) = lone_holder_swarm();
+        for now in [5_000, 6_000, 9_000] {
+            let out = tick_node(&mut nodes[0], now);
+            assert!(!out.iter().any(|a| matches!(a, Action::Publish(e) if e.kind == Kind::Offer)));
+        }
+        assert_eq!(nodes[0].agent.pending[&task_id].attempt, 1);
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn expired_holder_with_a_live_alternative_stays_excluded_even_after_hello() {
+        let (mut nodes, task_id) =
+            lease_swarm_speeds(3_000, &[("p1", 50.0, false), ("p2", 10.0, false)]);
+        nodes[1].dead = true;
+        let out = tick_node(&mut nodes[0], 4_000);
+        // p1 revives and says Hello; p2 already holds attempt 2.
+        nodes[1].dead = false;
+        let hello = tick_node(&mut nodes[1], 5_000);
+        deliver_leases(&mut nodes, 5_000, hello, None);
+        let _ = out;
+        assert!(nodes[0].agent.pending[&task_id].expired_holders.contains(&"p1".to_owned()));
     }
 
     #[cfg(feature = "swarm-leases")]
