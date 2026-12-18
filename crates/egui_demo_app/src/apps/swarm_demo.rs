@@ -64,7 +64,7 @@ enum NodeState {
 
 /// Browser-backed generation. On the host this is a stub so the screen can be
 /// developed and driven with `cargo run` without a browser or a model.
-struct LocalModel {
+pub(crate) struct LocalModel {
     /// Test mode: a canned, ready "model" so the real transport can be exercised
     /// in a browser without downloading a weight. Only enabled by the debug hook.
     test_mode: bool,
@@ -461,10 +461,6 @@ pub struct SwarmDemo {
     core: Rc<RefCell<Core>>,
     #[serde(skip)]
     started_at_ms: f64,
-    /// Keeps the web timer alive (dropping it stops the interval).
-    #[cfg(target_arch = "wasm32")]
-    #[serde(skip)]
-    ticker: Option<super::swarm::ticker::Ticker>,
     #[cfg(target_arch = "wasm32")]
     debug_last_time: f64,
     #[serde(skip)]
@@ -489,14 +485,9 @@ impl Default for SwarmDemo {
             }],
             next_session_id: 2,
             selected: Some(0),
-            core: Rc::new(RefCell::new(Core {
-                status: "not connected".to_owned(),
-                jitter: 0.37,
-                ..Core::default()
-            })),
+            // The tab's one session (shared with the chat), not a private one.
+            core: swarm_session(),
             started_at_ms: 0.0,
-            #[cfg(target_arch = "wasm32")]
-            ticker: None,
             #[cfg(target_arch = "wasm32")]
             debug_last_time: 0.0,
             last_cmd: String::new(),
@@ -557,13 +548,6 @@ fn load_identity() -> super::swarm::identity::Identity {
     id
 }
 
-fn persistent_peer_id() -> String {
-    let id = load_identity();
-    let peer = id.peer_id();
-    super::swarm::identity::wire::set_identity(id);
-    peer
-}
-
 /// Value of query parameter `key` in a `location.search`-style string, with or
 /// without the leading `?`. Percent-escapes and `+` are decoded. The first
 /// occurrence wins; a bare `key` with no `=` yields `Some("")`.
@@ -606,65 +590,336 @@ fn percent_decode(input: &str) -> String {
 #[cfg(target_arch = "wasm32")]
 const TIMER_MIN_GAP_MS: u64 = 200;
 
-/// Everything the swarm needs to make progress without the UI. Shared
-/// (`Rc<RefCell>`) between the egui frame and the web timer.
+/// Cap on queued log lines / consumer events: bounded even when nobody drains.
+const MAX_QUEUED: usize = 2_000;
+
+/// What the session produced for a consumer (the chat): its own roots' agent
+/// actions, and inbound envelopes it cares about (widget ops, assignments).
+pub(crate) enum SessionEvent {
+    Action(Action),
+    Inbound(Envelope),
+}
+
+/// One consumer's event queue; actions are routed to it by root id.
+struct Consumer {
+    id: u64,
+    roots: std::collections::HashSet<TaskId>,
+    queue: Vec<SessionEvent>,
+}
+
+/// A finished vote, for the task tree badge and the test snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MergedInfo {
+    pub root_id: TaskId,
+    pub agreement: String,
+    pub voters: usize,
+}
+
+/// A model that is never ready: a requester-only session asks, never answers.
+/// (Until the demo window's real model is loaded into the same session.)
+pub(crate) fn requester_only_model() -> LocalModel {
+    let m = LocalModel::new(false, 0, 0.0);
+    m.ready.set(false);
+    m
+}
+
+/// Everything the swarm needs to make progress without the UI. ONE per tab,
+/// shared (`Rc<RefCell>`, see [`swarm_session`]) between the demo window, the
+/// chat, the egui frame and the web timer.
 #[derive(Default)]
-struct Core {
-    agent: Option<Agent>,
+pub(crate) struct Core {
+    pub(crate) agent: Option<Agent>,
     model: Option<LocalModel>,
-    chain: Option<Chain>,
-    rungs: Option<Rungs>,
+    pub(crate) chain: Option<Chain>,
+    factory: Option<Box<dyn TransportFactory>>,
     tree: Vec<TaskNode>,
     status: String,
     jitter: f32,
     last_now_ms: u64,
     last_tick_ms: u64,
-    /// Log lines for session windows, drained by the UI.
+    /// Log lines for session windows, drained by the UI (bounded).
     events: Vec<(TaskId, Line)>,
+    merged: Vec<MergedInfo>,
+    consumers: Vec<Consumer>,
+    next_consumer: u64,
+    /// The demo window has joined (it shows the connected toolbar).
+    demo_joined: bool,
+    /// The model is the never-ready stand-in: this peer only asks.
+    requester_only: bool,
+}
+
+thread_local! {
+    static SESSION: Rc<RefCell<Core>> = Rc::new(RefCell::new(Core::idle()));
+    #[cfg(target_arch = "wasm32")]
+    static TICKER: RefCell<Option<super::swarm::ticker::Ticker>> = const { RefCell::new(None) };
+    static PEER: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The tab's one swarm session, created lazily by whoever asks first (the demo
+/// window or the chat). It starts idle; [`Core::start`] connects it. On the web
+/// the first call also starts the single frame-independent ticker.
+pub(crate) fn swarm_session() -> Rc<RefCell<Core>> {
+    let core = SESSION.with(Rc::clone);
+    #[cfg(target_arch = "wasm32")]
+    TICKER.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.is_none() {
+            let core = Rc::clone(&core);
+            *t = super::swarm::ticker::Ticker::start(250, move || {
+                // The UI may be mid-frame (borrow held): then it is ticking
+                // anyway. Skip if a frame ticked very recently too.
+                let Ok(mut core) = core.try_borrow_mut() else {
+                    return;
+                };
+                let now = js_sys::Date::now() as u64;
+                if core.agent.is_some() && now.saturating_sub(core.last_tick_ms) >= TIMER_MIN_GAP_MS
+                {
+                    core.pump(now);
+                }
+            });
+        }
+    });
+    core
+}
+
+/// This tab's one signed peer id (installed in the wire codec on first use).
+pub(crate) fn session_peer_id() -> String {
+    PEER.with(|p| {
+        p.borrow_mut()
+            .get_or_insert_with(|| {
+                let id = load_identity();
+                let peer = id.peer_id();
+                super::swarm::identity::wire::set_identity(id);
+                peer
+            })
+            .clone()
+    })
+}
+
+/// Builds the rungs a requester-only session can use: the same-origin hub.
+struct HubOnly {
+    url: String,
+}
+
+impl TransportFactory for HubOnly {
+    fn build(&mut self, kind: TransportKind) -> Box<dyn SwarmTransport> {
+        match kind {
+            TransportKind::WsHub => Box::new(WsHub::connect(&self.url)),
+            other => Box::new(Unimplemented::new(other)),
+        }
+    }
 }
 
 impl Core {
-    /// Advance the swarm once. Called from the UI frame and, on the web, from
-    /// a timer that keeps running while the tab is hidden.
-    fn pump(&mut self, now: u64) {
-        self.last_now_ms = now;
-        self.last_tick_ms = now;
-        let (Some(agent), Some(model), Some(chain), Some(rungs)) = (
-            self.agent.as_mut(),
-            self.model.as_mut(),
-            self.chain.as_mut(),
-            self.rungs.as_mut(),
-        ) else {
-            return;
+    fn idle() -> Self {
+        Self {
+            status: "not connected".to_owned(),
+            jitter: 0.37,
+            ..Self::default()
+        }
+    }
+
+    /// Connected: an agent and a transport chain exist.
+    pub(crate) fn is_started(&self) -> bool {
+        self.agent.is_some() && self.chain.is_some()
+    }
+
+    /// Connect the session. The agent, model and transport are the session's
+    /// single ones from here on.
+    pub(crate) fn start(
+        &mut self,
+        agent: Agent,
+        model: LocalModel,
+        mut factory: Box<dyn TransportFactory>,
+        kind: TransportKind,
+        requester_only: bool,
+    ) {
+        self.chain = Some(Chain::start_at(kind, factory.as_mut()));
+        self.factory = Some(factory);
+        self.agent = Some(agent);
+        self.model = Some(model);
+        self.requester_only = requester_only;
+        self.status = "connecting".to_owned();
+    }
+
+    /// Connect as a requester-only peer on the same-origin hub (the chat, when
+    /// the demo window has not joined). Its model stays never-ready until the
+    /// demo window loads one into this same session.
+    pub(crate) fn start_requester_only(&mut self, hub_url: String) {
+        let agent = Agent::new(
+            session_peer_id(),
+            "chat".to_owned(),
+            super::llm::ModelConfig::default().model_id,
+        );
+        self.start(
+            agent,
+            requester_only_model(),
+            Box::new(HubOnly { url: hub_url }),
+            TransportKind::WsHub,
+            true,
+        );
+    }
+
+    /// Register a consumer; returns its id.
+    pub(crate) fn attach(&mut self) -> u64 {
+        self.next_consumer += 1;
+        self.consumers.push(Consumer {
+            id: self.next_consumer,
+            roots: Default::default(),
+            queue: Vec::new(),
+        });
+        self.next_consumer
+    }
+
+    pub(crate) fn detach(&mut self, consumer: u64) {
+        self.consumers.retain(|c| c.id != consumer);
+    }
+
+    /// Everything routed to `consumer` since the last call.
+    pub(crate) fn take_events(&mut self, consumer: u64) -> Vec<SessionEvent> {
+        self.consumers
+            .iter_mut()
+            .find(|c| c.id == consumer)
+            .map(|c| std::mem::take(&mut c.queue))
+            .unwrap_or_default()
+    }
+
+    /// Submit a root task through the session's agent on behalf of `consumer`,
+    /// which then receives that root's actions. `None` when not connected or
+    /// the agent produced no root.
+    pub(crate) fn submit_root(
+        &mut self,
+        consumer: u64,
+        text: String,
+        target: Option<String>,
+        now: u64,
+    ) -> Option<TaskId> {
+        let agent = self.agent.as_mut()?;
+        let actions = agent.submit(text, target, now);
+        let mut root = agent.last_root_id().map(str::to_owned);
+        for a in &actions {
+            if let Action::Publish(env) = a {
+                root = Some(env.root_id.clone());
+            }
+        }
+        let root = root?;
+        if let Some(c) = self.consumers.iter_mut().find(|c| c.id == consumer) {
+            c.roots.insert(root.clone());
+        }
+        self.handle_actions(actions, now);
+        Some(root)
+    }
+
+    /// Stop waiting on a root: tell the swarm, stop routing it.
+    pub(crate) fn cancel_root(&mut self, root_id: &str, now: u64) {
+        let actions = self
+            .agent
+            .as_mut()
+            .map(|a| a.cancel(root_id))
+            .unwrap_or_default();
+        for c in &mut self.consumers {
+            c.roots.remove(root_id);
+        }
+        // Publishes only: the cancelling consumer no longer wants the rest.
+        let publishes = actions
+            .into_iter()
+            .filter(|a| matches!(a, Action::Publish(_)))
+            .collect();
+        self.handle_actions(publishes, now);
+    }
+
+    /// (peers when up, reason when down).
+    pub(crate) fn health(&mut self) -> (Option<usize>, Option<String>) {
+        let Some(chain) = self.chain.as_mut() else {
+            return (None, Some("not connected".to_owned()));
         };
-
-        // A dead rung escalates to the next one rather than sitting there.
-        if let Some(moved_to) = chain.maybe_escalate(rungs) {
-            log::warn!("swarm transport escalated to {}", moved_to.label());
+        match chain.active().health() {
+            TransportHealth::Up { peers } => (Some(peers), None),
+            // A dead rung escalates on the next pump; only a dead end is final.
+            TransportHealth::Down { reason } if chain.is_dead_end() => (None, Some(reason)),
+            TransportHealth::Connecting | TransportHealth::Down { .. } => (None, None),
         }
-        let transport = chain.active();
+    }
 
-        let mut actions = Vec::new();
-        for env in transport.drain() {
-            // Record inbound tasks/offers too, not just ones we publish: otherwise a
-            // peer doing all the work shows an empty task tree.
-            SwarmDemo::note_publish(&mut self.tree, &env);
-            SwarmDemo::note_offer(&mut self.tree, &env);
-            SwarmDemo::note_assign(&mut self.tree, &env, now);
-            SwarmDemo::note_renew(&mut self.tree, &env, now);
-            actions.extend(agent.on_envelope(env, model, now, self.jitter));
+    /// Publish a shared-widget message as a `Kind::Widget` envelope (signed by
+    /// the session identity on the wire).
+    pub(crate) fn publish_widget(&mut self, me: &str, msg_id: String, payload: Payload, now: u64) {
+        let env = Envelope {
+            task_id: msg_id.clone(),
+            root_id: msg_id.clone(),
+            msg_id,
+            kind: Kind::Widget,
+            origin: me.to_owned(),
+            target: None,
+            hops: 0,
+            max_hops: 1,
+            deadline: now + 3_600_000,
+            path: vec![me.to_owned()],
+            payload,
+        };
+        if let Some(chain) = self.chain.as_mut() {
+            chain.active().publish(&env);
         }
-        actions.extend(agent.tick(model, now));
+    }
 
-        for action in actions {
-            match action {
-                Action::Publish(env) => {
-                    SwarmDemo::note_publish(&mut self.tree, &env);
-                    SwarmDemo::note_offer(&mut self.tree, &env);
-                    SwarmDemo::note_assign(&mut self.tree, &env, now);
-                    SwarmDemo::note_renew(&mut self.tree, &env, now);
-                    transport.publish(&env);
+    /// The `merged` array of the test snapshot.
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    fn merged_json(&self) -> Vec<serde_json::Value> {
+        self.merged
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "root_id": m.root_id,
+                    "agreement": m.agreement,
+                    "voters": m.voters,
+                })
+            })
+            .collect()
+    }
+
+    /// Hand `action` to the consumer that owns its root, and drop the root's
+    /// claim once it closes.
+    fn route_to_consumers(&mut self, action: &Action) {
+        let root = match action {
+            Action::Show { root_id, .. }
+            | Action::Partial { root_id, .. }
+            | Action::Closed { root_id, .. }
+            | Action::Merged { root_id, .. } => root_id,
+            Action::Publish(_) => return,
+        };
+        for c in &mut self.consumers {
+            if c.roots.contains(root) {
+                if c.queue.len() < MAX_QUEUED {
+                    c.queue.push(SessionEvent::Action(action.clone()));
                 }
+                if matches!(action, Action::Closed { .. }) {
+                    c.roots.remove(root);
+                }
+            }
+        }
+    }
+
+    /// Publish, record in the tree and the demo log, and route to consumers.
+    fn handle_actions(&mut self, actions: Vec<Action>, now: u64) {
+        let me = self
+            .agent
+            .as_ref()
+            .map(|a| a.peer_id.clone())
+            .unwrap_or_default();
+        for action in actions {
+            if let Action::Publish(env) = action {
+                SwarmDemo::note_publish(&mut self.tree, &env);
+                SwarmDemo::note_offer(&mut self.tree, &env);
+                SwarmDemo::note_assign(&mut self.tree, &env, now);
+                SwarmDemo::note_renew(&mut self.tree, &env, now);
+                if let Some(chain) = self.chain.as_mut() {
+                    chain.active().publish(&env);
+                }
+                continue;
+            }
+            self.route_to_consumers(&action);
+            match action {
+                Action::Publish(_) => {}
                 Action::Show {
                     root_id,
                     task_id,
@@ -674,9 +929,9 @@ impl Core {
                     SwarmDemo::note_result(&mut self.tree, &task_id, &by);
                     let final_line = Line {
                         who: short(&by),
-                        text: text.clone(),
-                        local: by == agent.peer_id,
-                        task_id: Some(task_id.clone()),
+                        text,
+                        local: by == me,
+                        task_id: Some(task_id),
                         partial: false,
                     };
                     // Keep the partial lines visible: the final is a
@@ -691,14 +946,16 @@ impl Core {
                 } => {
                     // Append every partial instead of rewriting the last
                     // one, so the UI keeps the partial lines on screen.
-                    let partial = Line {
-                        who: short(&by),
-                        text: text.clone(),
-                        local: by == agent.peer_id,
-                        task_id: Some(task_id.clone()),
-                        partial: true,
-                    };
-                    self.events.push((root_id, partial));
+                    self.events.push((
+                        root_id,
+                        Line {
+                            who: short(&by),
+                            text,
+                            local: by == me,
+                            task_id: Some(task_id),
+                            partial: true,
+                        },
+                    ));
                 }
                 Action::Closed { root_id, reason } => {
                     for node in &mut self.tree {
@@ -719,9 +976,105 @@ impl Core {
                         },
                     ));
                 }
+                Action::Merged {
+                    root_id,
+                    reply,
+                    agreement,
+                    voters,
+                } => {
+                    SwarmDemo::note_result(&mut self.tree, &root_id, &me);
+                    self.merged.retain(|m| m.root_id != root_id);
+                    self.merged.push(MergedInfo {
+                        root_id: root_id.clone(),
+                        agreement: agreement.clone(),
+                        voters,
+                    });
+                    if self.merged.len() > 200 {
+                        self.merged.remove(0);
+                    }
+                    // The vote badge, then the medoid reply itself (verbatim).
+                    self.events.push((
+                        root_id.clone(),
+                        Line {
+                            who: "swarm".to_owned(),
+                            text: format!("🗳 {agreement}"),
+                            local: false,
+                            task_id: None,
+                            partial: false,
+                        },
+                    ));
+                    self.events.push((
+                        root_id.clone(),
+                        Line {
+                            who: short(&me),
+                            text: reply,
+                            local: true,
+                            task_id: Some(root_id),
+                            partial: false,
+                        },
+                    ));
+                }
             }
         }
+        if self.events.len() > MAX_QUEUED {
+            let excess = self.events.len() - MAX_QUEUED;
+            self.events.drain(..excess);
+        }
+    }
 
+    /// Advance the swarm once. Called from the UI frame and, on the web, from
+    /// a timer that keeps running while the tab is hidden.
+    pub(crate) fn pump(&mut self, now: u64) {
+        self.last_now_ms = now;
+        self.last_tick_ms = now;
+        let want_inbound = !self.consumers.is_empty();
+        let mut inbound = Vec::new();
+        let actions = {
+            let (Some(agent), Some(model), Some(chain), Some(factory)) = (
+                self.agent.as_mut(),
+                self.model.as_mut(),
+                self.chain.as_mut(),
+                self.factory.as_mut(),
+            ) else {
+                return;
+            };
+
+            // A dead rung escalates to the next one rather than sitting there.
+            if let Some(moved_to) = chain.maybe_escalate(factory.as_mut()) {
+                log::warn!("swarm transport escalated to {}", moved_to.label());
+            }
+            let transport = chain.active();
+
+            let mut actions = Vec::new();
+            for env in transport.drain() {
+                // Record inbound tasks/offers too, not just ones we publish: otherwise a
+                // peer doing all the work shows an empty task tree.
+                SwarmDemo::note_publish(&mut self.tree, &env);
+                SwarmDemo::note_offer(&mut self.tree, &env);
+                SwarmDemo::note_assign(&mut self.tree, &env, now);
+                SwarmDemo::note_renew(&mut self.tree, &env, now);
+                if want_inbound && matches!(env.kind, Kind::Widget | Kind::Claim | Kind::Assign) {
+                    inbound.push(env.clone());
+                }
+                actions.extend(agent.on_envelope(env, model, now, self.jitter));
+            }
+            actions.extend(agent.tick(model, now));
+            actions
+        };
+
+        for env in inbound {
+            for c in &mut self.consumers {
+                if c.queue.len() < MAX_QUEUED {
+                    c.queue.push(SessionEvent::Inbound(env.clone()));
+                }
+            }
+        }
+        self.handle_actions(actions, now);
+
+        let (Some(chain), Some(_)) = (self.chain.as_mut(), self.agent.as_ref()) else {
+            return;
+        };
+        let transport = chain.active();
         let live_name = transport.name();
         let health = transport.health();
         let kind = chain.kind();
@@ -771,7 +1124,7 @@ impl SwarmDemo {
     }
 
     fn connect(&mut self) {
-        let peer_id = persistent_peer_id();
+        let peer_id = session_peer_id();
         // Test mode injects a ready canned model so the transport/lease path can
         // be driven in a browser without downloading weights.
         let test_mode = Self::swarm_test_mode();
@@ -789,12 +1142,21 @@ impl SwarmDemo {
                 None
             });
         }
-        let mut agent = Agent::new(
-            peer_id.clone(),
-            self.nickname.clone(),
-            // Must match what is actually loaded: peers route on this.
-            super::llm::ModelConfig::default().model_id,
-        );
+        let mut core = self.core.borrow_mut();
+        // Joining a session the chat already opened keeps its agent, identity
+        // and transport (one connection per tab); only the model, nickname and
+        // test knobs are upgraded.
+        let existing = core.agent.is_some() && core.chain.is_some();
+        let mut agent = match core.agent.take() {
+            Some(a) if existing => a,
+            _ => Agent::new(
+                peer_id.clone(),
+                self.nickname.clone(),
+                // Must match what is actually loaded: peers route on this.
+                super::llm::ModelConfig::default().model_id,
+            ),
+        };
+        agent.nickname.clone_from(&self.nickname);
         if test_mode {
             // Test/demo-only overrides: a short lease for failover E2E, and
             // plan_first=0 to exercise the offer/assign path instead of the
@@ -820,44 +1182,23 @@ impl SwarmDemo {
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(120.0);
         let model = LocalModel::new(test_mode, hold_ms, tok_per_s);
-        let mut rungs = Rungs {
-            hub_url: self.hub_url.clone(),
-            relay_addr: self.relay_addr.clone(),
-            signal_url: self.signal_url.clone(),
-            peer_id: peer_id.clone(),
-        };
-        {
-            let mut core = self.core.borrow_mut();
+        if existing {
             core.agent = Some(agent);
-            core.model = Some(model);
-            core.chain = Some(Chain::start_at(self.start_kind, &mut rungs));
-            core.rungs = Some(rungs);
-            core.status = "connecting".to_owned();
+            // Swap the stand-in for the demo's model; the transport stays.
+            if core.requester_only {
+                core.model = Some(model);
+                core.requester_only = false;
+            }
+        } else {
+            let rungs = Rungs {
+                hub_url: self.hub_url.clone(),
+                relay_addr: self.relay_addr.clone(),
+                signal_url: self.signal_url.clone(),
+                peer_id: peer_id.clone(),
+            };
+            core.start(agent, model, Box::new(rungs), self.start_kind, false);
         }
-        self.start_ticker();
-    }
-
-    /// Start the frame-independent timer (web only; a no-op elsewhere).
-    ///
-    /// Hidden tabs get no animation frames, so without this the agent stops
-    /// renewing leases and streaming tokens as soon as the tab is backgrounded.
-    fn start_ticker(&mut self) {
-        #[cfg(target_arch = "wasm32")]
-        if self.ticker.is_none() {
-            let core = Rc::clone(&self.core);
-            self.ticker = super::swarm::ticker::Ticker::start(250, move || {
-                // The UI may be mid-frame (borrow held): then it is ticking
-                // anyway. Skip if a frame ticked very recently too.
-                let Ok(mut core) = core.try_borrow_mut() else {
-                    return;
-                };
-                let now = js_sys::Date::now() as u64;
-                if core.agent.is_some() && now.saturating_sub(core.last_tick_ms) >= TIMER_MIN_GAP_MS
-                {
-                    core.pump(now);
-                }
-            });
-        }
+        core.demo_joined = true;
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
@@ -1148,6 +1489,7 @@ impl SwarmDemo {
             "search": search,
             "peers": peers,
             "tree": tree,
+            "merged": core.merged_json(),
             "sessions": sessions,
         }))
         .unwrap_or_default()
@@ -1292,7 +1634,10 @@ impl SwarmDemo {
             ui.heading("Swarm");
             ui.separator();
 
-            let joined = core_rc.borrow().agent.is_some();
+            let joined = {
+                let c = core_rc.borrow();
+                c.agent.is_some() && c.demo_joined
+            };
             if !joined {
                 ui.label("nickname:");
                 ui.add(egui::TextEdit::singleline(&mut self.nickname).desired_width(110.0));
@@ -1372,8 +1717,10 @@ impl SwarmDemo {
                 if ui.button("Leave").clicked() {
                     core.agent = None;
                     core.chain = None;
-                    core.rungs = None;
+                    core.factory = None;
                     core.model = None;
+                    core.demo_joined = false;
+                    core.requester_only = false;
                     core.status = "not connected".to_owned();
                 }
             }
@@ -1476,6 +1823,15 @@ impl SwarmDemo {
                         }
                         if !node.event.is_empty() {
                             ui.weak(egui::RichText::new(&node.event).small());
+                        }
+                        if node.parent.is_none() {
+                            if let Some(m) = core.merged.iter().find(|m| m.root_id == node.root_id)
+                            {
+                                ui.label(
+                                    egui::RichText::new(format!("🗳 {}", m.agreement)).small(),
+                                )
+                                .on_hover_text(format!("{} voters", m.voters));
+                            }
                         }
                     });
                 }
@@ -1788,5 +2144,151 @@ mod query_param_tests {
         // Truncated or invalid escapes pass through instead of panicking.
         assert_eq!(query_param("?t=100%", "t").as_deref(), Some("100%"));
         assert_eq!(query_param("?t=%zz%4", "t").as_deref(), Some("%zz%4"));
+    }
+}
+
+/// A fake transport and a started session over it, for host tests of anything
+/// that talks to the shared session.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Wire {
+        pub inbox: Vec<Envelope>,
+        pub sent: Vec<Envelope>,
+        pub builds: usize,
+    }
+
+    struct Fake(Rc<RefCell<Wire>>);
+
+    impl SwarmTransport for Fake {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn publish(&mut self, env: &Envelope) {
+            self.0.borrow_mut().sent.push(env.clone());
+        }
+        fn drain(&mut self) -> Vec<Envelope> {
+            std::mem::take(&mut self.0.borrow_mut().inbox)
+        }
+        fn health(&self) -> TransportHealth {
+            TransportHealth::Up { peers: 3 }
+        }
+    }
+
+    struct FakeFactory(Rc<RefCell<Wire>>);
+
+    impl TransportFactory for FakeFactory {
+        fn build(&mut self, _kind: TransportKind) -> Box<dyn SwarmTransport> {
+            self.0.borrow_mut().builds += 1;
+            Box::new(Fake(Rc::clone(&self.0)))
+        }
+    }
+
+    /// Start this thread's session on a fake transport (requester-only).
+    pub fn start_fake_session() -> (Rc<RefCell<Core>>, Rc<RefCell<Wire>>) {
+        let core = swarm_session();
+        let wire = Rc::new(RefCell::new(Wire::default()));
+        let agent = Agent::new(session_peer_id(), "t".into(), "qwen".into());
+        core.borrow_mut().start(
+            agent,
+            requester_only_model(),
+            Box::new(FakeFactory(Rc::clone(&wire))),
+            TransportKind::WsHub,
+            true,
+        );
+        (core, wire)
+    }
+
+    /// A finished (non-partial) result for `task` from `by`.
+    pub fn result_env(root: &str, task: &str, by: &str, to: &str, text: &str) -> Envelope {
+        Envelope {
+            msg_id: format!("res-{by}-{task}"),
+            task_id: task.into(),
+            root_id: root.into(),
+            kind: Kind::Result,
+            origin: by.into(),
+            target: Some(to.into()),
+            hops: 1,
+            max_hops: 3,
+            deadline: u64::MAX,
+            path: vec![],
+            payload: Payload::Result {
+                text: text.into(),
+                by: by.into(),
+                partial: false,
+                attempt: 0,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::test_support::*;
+    use super::*;
+
+    #[test]
+    fn the_registry_returns_one_session_per_tab() {
+        assert!(Rc::ptr_eq(&swarm_session(), &swarm_session()));
+        // The demo window's core is that same session.
+        assert!(Rc::ptr_eq(&SwarmDemo::default().core, &swarm_session()));
+        assert_eq!(session_peer_id(), session_peer_id());
+    }
+
+    #[test]
+    fn events_are_routed_to_the_consumer_that_owns_the_root_and_the_vote_is_recorded() {
+        let (core, wire) = start_fake_session();
+        let me = session_peer_id();
+        let (a, b) = {
+            let mut c = core.borrow_mut();
+            (c.attach(), c.attach())
+        };
+        let root_a = core.borrow_mut().submit_root(a, "qa".into(), Some("p1".into()), 0).unwrap();
+        let root_b = core.borrow_mut().submit_root(b, "qb".into(), Some("p2".into()), 0).unwrap();
+        assert_ne!(root_a, root_b);
+        let task_a = wire
+            .borrow()
+            .sent
+            .iter()
+            .find(|e| e.root_id == root_a)
+            .map(|e| e.task_id.clone())
+            .unwrap();
+        wire.borrow_mut().inbox.push(result_env(&root_a, &task_a, "p1", &me, "answer a"));
+        core.borrow_mut().pump(1);
+
+        let mut c = core.borrow_mut();
+        let ev_a = c.take_events(a);
+        let ev_b = c.take_events(b);
+        assert!(ev_b.iter().all(|e| !matches!(e, SessionEvent::Action(_))), "b owns another root");
+        let merged = ev_a.iter().find_map(|e| match e {
+            SessionEvent::Action(Action::Merged { root_id, reply, agreement, voters }) => {
+                Some((root_id.clone(), reply.clone(), agreement.clone(), *voters))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            merged,
+            Some((root_a.clone(), "answer a".to_owned(), "1/1 agree".to_owned(), 1))
+        );
+        assert!(ev_a.iter().any(|e| matches!(e, SessionEvent::Action(Action::Closed { .. }))));
+        // The snapshot carries it, and the demo's log gets the badge line.
+        let json = c.merged_json();
+        assert_eq!(json.len(), 1);
+        assert_eq!(json[0]["root_id"], root_a.as_str());
+        assert_eq!(json[0]["agreement"], "1/1 agree");
+        assert_eq!(json[0]["voters"], 1);
+        assert!(c.events.iter().any(|(r, l)| *r == root_a && l.text == "🗳 1/1 agree"));
+        // The closed root is released: nothing more is routed for it.
+        assert!(c.consumers.iter().all(|k| !k.roots.contains(&root_a)));
+    }
+
+    #[test]
+    fn an_idle_session_is_bounded_and_inert() {
+        let core = swarm_session();
+        core.borrow_mut().pump(5);
+        assert!(!core.borrow().is_started());
+        assert_eq!(core.borrow_mut().health().1.as_deref(), Some("not connected"));
     }
 }

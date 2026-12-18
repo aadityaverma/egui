@@ -77,6 +77,10 @@ pub enum Kind {
     Ack,
     /// Peer decline with a reason (used by `Bid` and by `Assign` rejections).
     Reject,
+    /// Shared-widget operation ([`Payload::WidgetOp`]). The agent ignores it;
+    /// the chat's shared-widgets board consumes it. Older peers drop an
+    /// envelope of an unknown kind, so it is invisible to them.
+    Widget,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -197,6 +201,17 @@ pub enum Payload {
         attempt: u32,
         reason: RejectReason,
     },
+    /// A shared-widget message: `body` is the JSON of `shared_widgets::Wire`.
+    /// `v` versions this envelope form (the body carries its own version too).
+    WidgetOp {
+        #[serde(default = "widget_op_v1")]
+        v: u8,
+        body: String,
+    },
+}
+
+fn widget_op_v1() -> u8 {
+    1
 }
 
 /// Base64 so `Raw` survives a JSON transport without ballooning.
