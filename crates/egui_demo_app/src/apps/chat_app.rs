@@ -1010,6 +1010,16 @@ impl ChatApp {
                 if let Some(turn) = self.transcript.last_mut() {
                     turn.reply.status = status.to_owned();
                 }
+                if !self.ready && matches!(action, docs_chat::Action::Model { .. }) {
+                    // No model: answer the step at once so the flow takes its
+                    // fallback (candidates[0], the code summary, the best passage).
+                    self.docs_events.borrow_mut().push_back((
+                        id,
+                        docs_chat::Input::Text(Err("No model is loaded.".to_owned())),
+                    ));
+                    ctx.request_repaint();
+                    return;
+                }
                 self.docs_io.perform(id, action, self.docs_events.clone(), ctx);
             }
             Step::Done(answer) => {
@@ -1059,8 +1069,16 @@ impl ChatApp {
     }
 
     fn can_send(&self) -> bool {
-        // The swarm needs no local model (a fallback without one reports an error).
-        (self.ready || self.ask_swarm) && !self.generating
+        // The swarm needs no local model (a fallback without one reports an error),
+        // and neither do document questions: code answers the ones it can decide,
+        // and the rest fall back to the code summary or the best passage.
+        (self.ready || self.ask_swarm || self.docs_without_model()) && !self.generating
+    }
+
+    /// "Ask my documents" is on and a file is ready, so a typed question can go
+    /// to the documents even before a model is loaded.
+    fn docs_without_model(&self) -> bool {
+        self.ask_docs && !self.ask_swarm && !self.ready_files().is_empty()
     }
 
     /// Everything the user changed since the last send, across all replies.
@@ -2353,11 +2371,58 @@ mod tests {
                     }],
                     ..Default::default()
                 })),
-                Action::Run { .. } => unreachable!(),
+                // Reached only when the model can't choose: candidates[0] runs as is.
+                Action::Run { .. } => Input::Result(Ok(crate::apps::docs_bridge::QueryResult {
+                    kind: "search".into(),
+                    sources: vec![crate::apps::docs_bridge::Source {
+                        file: "f1".into(),
+                        name: "policy.pdf".into(),
+                        page: Some(2),
+                        ..Default::default()
+                    }],
+                    passages: vec![Passage {
+                        file: "f1".into(),
+                        name: "policy.pdf".into(),
+                        block: "b1".into(),
+                        text: "Refunds within 30 days.".into(),
+                        prov: serde_json::json!({"page": 2}),
+                        score: 1.0,
+                    }],
+                    ..Default::default()
+                })),
             };
             out.borrow_mut().push_back((id, input));
             ctx.request_repaint();
         }
+    }
+
+    #[test]
+    fn document_questions_can_be_sent_before_a_model_is_loaded() {
+        let mut app = ChatApp::default();
+        app.ready = false;
+        app.ask_docs = true;
+        app.docs_test_ready = Some(vec![]);
+        assert!(!app.can_send(), "no ready file: a model is still needed");
+        app.docs_test_ready = Some(vec!["f1".into()]);
+        assert!(app.can_send(), "a ready file is enough for a document question");
+    }
+
+    #[test]
+    fn without_a_model_the_docs_flow_never_calls_it_and_falls_back_to_the_passage() {
+        let ctx = egui::Context::default();
+        let mut app = ChatApp::default();
+        app.ready = false;
+        app.ask_docs = true;
+        app.docs_test_ready = Some(vec!["f1".into()]);
+        let io = Rc::new(Scripted(Default::default()));
+        app.docs_io = io.clone();
+        assert!(app.send(&ctx, "what is the refund window?"));
+        app.pump_docs(&ctx);
+        assert!(!app.generating && app.docs_run.is_none());
+        assert!(!io.0.borrow().iter().any(|a| a == "Model"), "model never called: {:?}", io.0.borrow());
+        let reply = &app.transcript.last().unwrap().reply;
+        assert!(reply.done && reply.error.is_none(), "{:?}", reply.error);
+        assert_eq!(reply.citations[0].page, Some(2));
     }
 
     #[test]
