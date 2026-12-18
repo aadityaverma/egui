@@ -14,9 +14,19 @@
 //! carries them.
 //!
 //! # Wire format
-//! JSON, UTF-8, carried as the bytes of a `Payload::Raw` with
-//! `model_hint == Some(WIRE_HINT)` inside an `Envelope` of `Kind::Claim` (a kind
-//! the agent ignores). Envelopes may be signed by a later lane; these are not yet.
+//! JSON, UTF-8, carried as the `body` of a `Payload::WidgetOp` inside an
+//! `Envelope` of `Kind::Widget` (a kind the agent ignores). It goes through
+//! `wire::encode`, so under `swarm-signed` the envelope is signed by the session
+//! identity and a forged one is dropped by the transport.
+//!
+//! Compat: one version ago the same JSON rode as the bytes of a `Payload::Raw`
+//! with `model_hint == Some(WIRE_HINT)` in a `Kind::Claim` envelope. That form
+//! is still *accepted* ([`wire_from_envelope`]) but never sent.
+//!
+//! Authorship: [`SharedBoard::on_wire_from`] takes the envelope's `origin` and
+//! rejects a vote (or tick) whose `peer` is not that origin, so a peer cannot
+//! cast votes in someone else's name. Relayed state in a `sync` is held to the
+//! same rule; a peer's votes reach a late joiner from that peer itself.
 //!
 //! ```json
 //! {"v":1,"t":"op","op":{"op":"create","wid":"..","by":"peer","spec":{"kind":"poll","title":"?","options":["a","b"]}}}
@@ -31,6 +41,37 @@ use std::collections::BTreeMap;
 
 /// `Payload::Raw::model_hint` marking a widget message.
 pub const WIRE_HINT: &str = "pocagi.widget.v1";
+
+/// Pull the widget message and its sender out of an envelope: the current
+/// `Kind::Widget` form, or the legacy `Claim`/`Raw` form. `None` for anything
+/// else, for undecodable bodies, and for `me`'s own echo.
+pub fn wire_from_envelope(
+    env: &super::swarm::proto::Envelope,
+    me: &str,
+) -> Option<(String, Wire)> {
+    use super::swarm::proto::{Kind, Payload};
+    if env.origin == me {
+        return None;
+    }
+    let wire = match (&env.kind, &env.payload) {
+        (Kind::Widget, Payload::WidgetOp { body, .. }) => Wire::from_bytes(body.as_bytes())?,
+        (Kind::Claim, Payload::Raw { bytes, model_hint })
+            if model_hint.as_deref() == Some(WIRE_HINT) =>
+        {
+            Wire::from_bytes(bytes)?
+        }
+        _ => return None,
+    };
+    Some((env.origin.clone(), wire))
+}
+
+/// The envelope payload for `wire`.
+pub fn widget_payload(wire: &Wire) -> super::swarm::proto::Payload {
+    super::swarm::proto::Payload::WidgetOp {
+        v: 1,
+        body: String::from_utf8(wire.to_bytes()).unwrap_or_default(),
+    }
+}
 
 pub const MAX_WIDGETS: usize = 50;
 pub const MAX_OPTIONS: usize = 12;
@@ -103,6 +144,17 @@ pub enum Op {
 }
 
 impl Op {
+    /// Whether `origin` may have sent this op as its own: a vote or tick is
+    /// only valid from the peer whose stamp it carries. (`Create` is content,
+    /// first writer wins, and is relayed in syncs.)
+    fn authored_by(&self, origin: &str) -> bool {
+        match self {
+            Self::Create { .. } => true,
+            Self::Vote { peer, stamp, .. } => peer == origin && stamp.peer == origin,
+            Self::Check { stamp, .. } => stamp.peer == origin,
+        }
+    }
+
     fn wid(&self) -> &str {
         match self {
             Self::Create { wid, .. } | Self::Vote { wid, .. } | Self::Check { wid, .. } => wid,
@@ -453,7 +505,27 @@ impl SharedBoard {
         }
     }
 
-    /// Handle a message from a peer. Returns whether the board changed.
+    /// A message from `origin` (the envelope's sender). Votes and ticks must be
+    /// cast by the sender itself; anything else is dropped. Returns whether the
+    /// board changed.
+    pub fn on_wire_from(&mut self, origin: &str, wire: Wire) -> bool {
+        let wire = match wire.body {
+            Body::Op { op } => {
+                if !op.authored_by(origin) {
+                    return false;
+                }
+                Wire::new(Body::Op { op })
+            }
+            Body::Sync { ops } => Wire::new(Body::Sync {
+                ops: ops.into_iter().filter(|o| o.authored_by(origin)).collect(),
+            }),
+            Body::SyncReq => wire,
+        };
+        self.on_wire(wire)
+    }
+
+    /// Handle a message from a peer, trusting its contents (local replays and
+    /// tests). Network input goes through [`Self::on_wire_from`].
     pub fn on_wire(&mut self, wire: Wire) -> bool {
         match wire.body {
             Body::Op { op } => self.apply(op, true),
@@ -639,5 +711,33 @@ mod tests {
         assert_eq!(widget_id("p", 1, "0"), widget_id("p", 1, "0"));
         assert_ne!(widget_id("p", 1, "0"), widget_id("p", 1, "1"));
         assert_ne!(widget_id("p", 1, "0"), widget_id("q", 1, "0"));
+    }
+
+    #[test]
+    fn both_envelope_forms_decode_and_nothing_else_does() {
+        use crate::apps::swarm::proto::{Envelope, Kind, Payload};
+        let w = Wire::new(Body::SyncReq);
+        let env = |kind, payload| Envelope {
+            msg_id: "m".into(),
+            task_id: "t".into(),
+            root_id: "t".into(),
+            kind,
+            origin: "peer".into(),
+            target: None,
+            hops: 0,
+            max_hops: 1,
+            deadline: 1,
+            path: vec![],
+            payload,
+        };
+        let new = env(Kind::Widget, widget_payload(&w));
+        assert_eq!(wire_from_envelope(&new, "me"), Some(("peer".into(), w.clone())));
+        assert!(wire_from_envelope(&new, "peer").is_none(), "own echo");
+        let old = env(Kind::Claim, Payload::Raw { bytes: w.to_bytes(), model_hint: Some(WIRE_HINT.into()) });
+        assert_eq!(wire_from_envelope(&old, "me"), Some(("peer".into(), w.clone())));
+        let wrong_kind = env(Kind::Task, widget_payload(&w));
+        assert!(wire_from_envelope(&wrong_kind, "me").is_none());
+        let bad_body = env(Kind::Widget, Payload::WidgetOp { v: 1, body: "nope".into() });
+        assert!(wire_from_envelope(&bad_body, "me").is_none());
     }
 }

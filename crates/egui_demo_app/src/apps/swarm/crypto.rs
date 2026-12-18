@@ -136,6 +136,8 @@ pub fn is_sealable(p: &Payload) -> bool {
             | Payload::Result { .. }
             | Payload::Token { .. }
             | Payload::Offer { .. }
+            // Shared-widget votes and ticks are user content too.
+            | Payload::WidgetOp { .. }
     )
 }
 

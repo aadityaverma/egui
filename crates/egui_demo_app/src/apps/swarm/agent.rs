@@ -92,6 +92,7 @@ pub fn task_text(payload: &Payload) -> Option<String> {
         | Payload::RenewAck { .. }
         | Payload::Reject { .. }
         | Payload::Sealed { .. }
+        | Payload::WidgetOp { .. }
         | Payload::Token { .. } => None,
     }
 }
@@ -193,6 +194,15 @@ pub enum Action {
     Closed {
         root_id: TaskId,
         reason: CloseReason,
+    },
+    /// The root's vote result: the medoid `reply`, how many voters agreed
+    /// (`agreement`, e.g. "2/3 agree") and how many valid voters there were.
+    /// Replaces the old `(vote: ...)` + reply `Show` pair.
+    Merged {
+        root_id: TaskId,
+        reply: String,
+        agreement: String,
+        voters: usize,
     },
 }
 
@@ -407,8 +417,8 @@ impl Agent {
     }
 
     /// Vote over every result recorded for `task_id` on `root_id` and tell the
-    /// UI: a "(vote: 3/3 agree)" line, then the medoid reply itself (verbatim, so
-    /// widget JSON stays parseable). Nothing when no result arrived.
+    /// UI: one `Action::Merged` carrying the medoid reply (verbatim, so widget
+    /// JSON stays parseable) and the agreement label. Nothing when no result arrived.
     fn merged_actions(&mut self, root_id: &str, task_id: &str) -> Vec<Action> {
         let texts: Vec<String> = match self.roots.iter().find(|r| r.root_id == root_id) {
             Some(r) => r
@@ -426,20 +436,12 @@ impl Agent {
             // Nobody voted validly; still surface the first raw answer.
             m.reply = texts[0].clone();
         }
-        let actions = vec![
-            Action::Show {
-                root_id: root_id.to_owned(),
-                task_id: task_id.to_owned(),
-                by: self.peer_id.clone(),
-                text: format!("(vote: {})", m.label()),
-            },
-            Action::Show {
-                root_id: root_id.to_owned(),
-                task_id: task_id.to_owned(),
-                by: self.peer_id.clone(),
-                text: m.reply.clone(),
-            },
-        ];
+        let actions = vec![Action::Merged {
+            root_id: root_id.to_owned(),
+            reply: m.reply.clone(),
+            agreement: m.label(),
+            voters: m.voters,
+        }];
         self.merges.insert(root_id.to_owned(), m);
         actions
     }
@@ -1683,7 +1685,9 @@ impl Agent {
                 Vec::new()
             }
 
-            Kind::Claim => Vec::new(),
+            // Claim carried widget ops before `Kind::Widget` existed; both are
+            // for the shared-widgets board, never for the agent.
+            Kind::Claim | Kind::Widget => Vec::new(),
 
             #[cfg(feature = "swarm-leases")]
             Kind::Offer => self.on_offer(env, inf, now_ms),
@@ -3353,6 +3357,19 @@ mod tests {
             .collect()
     }
 
+    /// (reply, agreement, voters) of the `Merged` action, if any.
+    fn merged_of(actions: &[Action]) -> Option<(String, String, usize)> {
+        actions.iter().find_map(|a| match a {
+            Action::Merged {
+                reply,
+                agreement,
+                voters,
+                ..
+            } => Some((reply.clone(), agreement.clone(), *voters)),
+            _ => None,
+        })
+    }
+
     #[test]
     fn root_with_three_peers_closes_with_the_medoid_and_3_of_3() {
         let (mut agent, mut model, root, task) = submitted_root(None);
@@ -3365,9 +3382,10 @@ mod tests {
                     a,
                     Action::Closed { reason: CloseReason::Quorum, .. }
                 )));
-                let lines = shown(&out);
-                assert!(lines.contains(&"(vote: 3/3 agree)".to_owned()), "{lines:?}");
-                assert_eq!(lines.last().map(String::as_str), Some(W_A), "medoid reply");
+                let (reply, agreement, voters) = merged_of(&out).expect("merged");
+                assert_eq!((agreement.as_str(), voters), ("3/3 agree", 3));
+                assert_eq!(reply, W_A, "medoid reply");
+                assert!(!shown(&out).iter().any(|l| l.starts_with("(vote:")), "no vote line");
             }
         }
         let m = agent.merged(&root).expect("merge recorded");
@@ -3380,9 +3398,9 @@ mod tests {
         agent.on_envelope(vote_result(&root, &task, "p1", W_B), &mut model, 1, 0.0);
         agent.on_envelope(vote_result(&root, &task, "p2", W_A), &mut model, 1, 0.0);
         let out = agent.on_envelope(vote_result(&root, &task, "p3", W_A2), &mut model, 1, 0.0);
-        let lines = shown(&out);
-        assert!(lines.contains(&"(vote: 2/3 agree)".to_owned()), "{lines:?}");
-        assert_eq!(lines.last().map(String::as_str), Some(W_A));
+        let (reply, agreement, voters) = merged_of(&out).expect("merged");
+        assert_eq!((agreement.as_str(), voters), ("2/3 agree", 3));
+        assert_eq!(reply, W_A);
         assert!(agent.merged(&root).is_some_and(|m| !m.is_tie()));
     }
 
@@ -3405,7 +3423,7 @@ mod tests {
             a,
             Action::Closed { reason: CloseReason::Expired, .. }
         )));
-        assert!(shown(&out).contains(&"(vote: 2/2 agree)".to_owned()));
+        assert_eq!(merged_of(&out).map(|m| m.1), Some("2/2 agree".to_owned()));
         assert_eq!(agent.merged(&root).map(|m| m.voters), Some(2));
         // No double close afterwards.
         assert!(!agent
@@ -3422,8 +3440,8 @@ mod tests {
             a,
             Action::Closed { reason: CloseReason::Quorum, .. }
         )));
-        assert!(shown(&out).contains(&"(vote: 1/1 agree)".to_owned()));
-        assert_eq!(shown(&out).last().map(String::as_str), Some("solo"));
+        let (reply, agreement, _) = merged_of(&out).expect("merged");
+        assert_eq!((reply.as_str(), agreement.as_str()), ("solo", "1/1 agree"));
     }
 
     #[test]
@@ -4258,7 +4276,10 @@ mod tests {
             a,
             Action::Closed { reason: CloseReason::Expired, .. }
         )));
-        assert!(shown(&out).contains(&"(vote: 2/2 agree)".to_owned()), "{:?}", shown(&out));
+        assert!(
+            out.iter().any(|a| matches!(a, Action::Merged { agreement, voters: 2, .. } if agreement == "2/2 agree")),
+            "expected a 2/2 Merged action"
+        );
         assert_eq!(nodes[0].agent.merged(&task_id).map(|m| m.voters), Some(2));
     }
 
@@ -4396,5 +4417,26 @@ mod tests {
         let out = weak.submit("plan this".into(), None, 2);
         assert!(out.iter().any(|a| matches!(a, Action::Publish(e) if e.kind == Kind::Offer)));
         assert_eq!(weak.planner(2), None);
+    }
+
+    #[test]
+    fn widget_envelopes_are_ignored_by_the_agent() {
+        let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
+        let mut model = ScriptedModel::ready(vec![]);
+        let env = Envelope {
+            msg_id: "w1".into(),
+            task_id: "w1".into(),
+            root_id: "w1".into(),
+            kind: Kind::Widget,
+            origin: "p1".into(),
+            target: None,
+            hops: 0,
+            max_hops: 1,
+            deadline: u64::MAX,
+            path: vec![],
+            payload: Payload::WidgetOp { v: 1, body: "{}".into() },
+        };
+        assert!(agent.on_envelope(env, &mut model, 0, 0.0).is_empty());
+        assert!(agent.in_flight().is_empty());
     }
 }

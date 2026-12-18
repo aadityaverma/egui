@@ -983,8 +983,8 @@ impl ChatApp {
             self.swarm.ensure_connected();
         }
         let view = self.swarm.poll();
-        for wire in self.swarm.take_widget_msgs() {
-            self.shared.on_wire(wire);
+        for (origin, wire) in self.swarm.take_widget_msgs() {
+            self.shared.on_wire_from(&origin, wire);
         }
         if self.swarm.take_just_connected() {
             self.shared.announce();
