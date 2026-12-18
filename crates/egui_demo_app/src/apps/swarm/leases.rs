@@ -200,6 +200,137 @@ impl Plan {
     }
 }
 
+// ---- roles by device strength (backlog 2.8) --------------------------------
+
+/// What a peer advertised in Hello, reduced to what strength needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate {
+    pub peer: String,
+    pub model_id: String,
+    pub model_ready: bool,
+    pub load: f32,
+    pub tok_per_s: f32,
+    /// Advertised context; 0 = unknown.
+    pub max_ctx: u32,
+}
+
+/// Role a peer plays in a swarm, from strongest to weakest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// The single strongest ready, non-weak peer: splits work into subtasks.
+    Planner,
+    /// Ready and not weak: answers whole tasks and subtasks, never plans.
+    Worker,
+    /// Weak device (e.g. a phone): answers leaf subtasks only; never plans,
+    /// never fans out.
+    Leaf,
+    /// Model not ready: no role until it is.
+    Unavailable,
+}
+
+/// A measured speed below this (tokens/s) marks a weak device.
+pub const WEAK_TOK_PER_S: f32 = 4.0;
+/// An advertised context below this marks a weak device.
+pub const WEAK_MAX_CTX: u32 = 2048;
+/// Speed assumed when a peer has not measured one yet (`tok_per_s <= 0`).
+pub const UNKNOWN_TOK_PER_S: f32 = 8.0;
+/// Context at which the context factor saturates at 1.0.
+pub const FULL_CTX: u32 = 8192;
+
+/// Parameters (billions) parsed from a model id such as `qwen2.5-0.5b-instruct`
+/// or `Llama-3.2-3B`; `1.0` when none is found.
+pub fn model_size_b(model_id: &str) -> f32 {
+    let lower = model_id.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut best: Option<f32> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            // A size is a number followed by `b` that does not start a word
+            // ("0.5b", not "2b4" version noise or "8bit").
+            if bytes.get(i) == Some(&b'b')
+                && bytes.get(i + 1).is_none_or(|c| !c.is_ascii_alphabetic())
+            {
+                if let Ok(v) = lower[start..i].parse::<f32>() {
+                    if v > 0.0 && best.is_none_or(|b| v > b) {
+                        best = Some(v);
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best.unwrap_or(1.0)
+}
+
+/// Strength score (higher = stronger):
+///
+/// `tok_per_s x sqrt(size_b) x ctx_factor x (1 - 0.5 x load)`
+///
+/// * `tok_per_s`: measured speed, `UNKNOWN_TOK_PER_S` while unmeasured.
+/// * `size_b`: parameters in billions parsed from the model id (1.0 if absent),
+///   clamped to 0.1..=70; the square root keeps a 7B model ahead of a 0.5B one
+///   without letting size drown out speed.
+/// * `ctx_factor`: `min(max_ctx, 8192) / 8192`, 1.0 when unknown.
+/// * load (0..1) halves the score at most; it is transient, so it only discounts.
+pub fn strength(c: &Candidate) -> f32 {
+    let tps = if c.tok_per_s > 0.0 {
+        c.tok_per_s
+    } else {
+        UNKNOWN_TOK_PER_S
+    };
+    let size = model_size_b(&c.model_id).clamp(0.1, 70.0).sqrt();
+    let ctx = if c.max_ctx == 0 {
+        1.0
+    } else {
+        (c.max_ctx.min(FULL_CTX) as f32) / FULL_CTX as f32
+    };
+    let load = 1.0 - 0.5 * c.load.clamp(0.0, 1.0);
+    tps * size * ctx * load
+}
+
+/// Weak devices answer leaf subtasks only. Unknown speed/context is not weak.
+pub fn is_weak(c: &Candidate) -> bool {
+    (c.tok_per_s > 0.0 && c.tok_per_s < WEAK_TOK_PER_S)
+        || (c.max_ctx > 0 && c.max_ctx < WEAK_MAX_CTX)
+}
+
+/// Roles for every candidate, strongest first (ties broken by lowest peer id so
+/// every peer computes the same table from the same Hellos). Exactly one ready,
+/// non-weak peer is the planner; if none qualifies there is no planner and the
+/// swarm answers without fan-out.
+pub fn assign_roles(candidates: &[Candidate]) -> Vec<(String, Role)> {
+    let mut ranked: Vec<&Candidate> = candidates.iter().collect();
+    ranked.sort_by(|a, b| {
+        strength(b)
+            .partial_cmp(&strength(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.peer.cmp(&b.peer))
+    });
+    let mut planner_taken = false;
+    ranked
+        .into_iter()
+        .map(|c| {
+            let role = if !c.model_ready {
+                Role::Unavailable
+            } else if is_weak(c) {
+                Role::Leaf
+            } else if !planner_taken {
+                planner_taken = true;
+                Role::Planner
+            } else {
+                Role::Worker
+            };
+            (c.peer.clone(), role)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +470,94 @@ mod tests {
         let next = plan.grant_with_lease(&t, 2, 5_000, 6_000).unwrap();
         assert_eq!(next.attempt, 2);
         assert_eq!(next.expires_ms, 11_000);
+    }
+
+    fn cand(peer: &str, model: &str, tps: f32, load: f32, ctx: u32) -> Candidate {
+        Candidate {
+            peer: peer.to_owned(),
+            model_id: model.to_owned(),
+            model_ready: true,
+            load,
+            tok_per_s: tps,
+            max_ctx: ctx,
+        }
+    }
+
+    fn role_of(roles: &[(String, Role)], peer: &str) -> Role {
+        roles.iter().find(|(p, _)| p == peer).unwrap().1
+    }
+
+    #[test]
+    fn model_size_is_parsed_from_the_id() {
+        assert_eq!(model_size_b("qwen2.5-0.5b-instruct"), 0.5);
+        assert_eq!(model_size_b("Llama-3.2-3B"), 3.0);
+        assert_eq!(model_size_b("qwen-7b-q4"), 7.0);
+        assert_eq!(model_size_b("mystery"), 1.0);
+        assert_eq!(model_size_b("model-8bit"), 1.0);
+    }
+
+    #[test]
+    fn strength_orders_by_speed_size_context_and_load() {
+        let base = cand("a", "m-1b", 20.0, 0.0, 8192);
+        assert!(strength(&cand("a", "m-1b", 40.0, 0.0, 8192)) > strength(&base));
+        assert!(strength(&cand("a", "m-7b", 20.0, 0.0, 8192)) > strength(&base));
+        assert!(strength(&cand("a", "m-1b", 20.0, 0.0, 2048)) < strength(&base));
+        assert!(strength(&cand("a", "m-1b", 20.0, 0.8, 8192)) < strength(&base));
+        // Load only discounts: a loaded fast peer still beats an idle slow one.
+        assert!(strength(&cand("a", "m-1b", 40.0, 1.0, 8192)) >= strength(&base));
+    }
+
+    #[test]
+    fn planner_is_the_strongest_ready_peer() {
+        let roles = assign_roles(&[
+            cand("a", "m-1b", 10.0, 0.0, 8192),
+            cand("b", "m-7b", 30.0, 0.0, 8192),
+            cand("c", "m-1b", 20.0, 0.0, 8192),
+        ]);
+        assert_eq!(role_of(&roles, "b"), Role::Planner);
+        assert_eq!(role_of(&roles, "c"), Role::Worker);
+        assert_eq!(role_of(&roles, "a"), Role::Worker);
+        assert_eq!(roles[0].0, "b", "strongest first");
+    }
+
+    #[test]
+    fn weak_peer_never_plans_even_alone_or_strongest_by_size() {
+        let phone = cand("phone", "m-70b", 2.0, 0.0, 8192);
+        assert!(is_weak(&phone));
+        let roles = assign_roles(&[phone.clone(), cand("pc", "m-1b", 10.0, 0.0, 8192)]);
+        assert_eq!(role_of(&roles, "phone"), Role::Leaf);
+        assert_eq!(role_of(&roles, "pc"), Role::Planner);
+        let alone = assign_roles(&[phone]);
+        assert_eq!(role_of(&alone, "phone"), Role::Leaf);
+        let small_ctx = cand("tiny", "m-1b", 50.0, 0.0, 1024);
+        assert!(is_weak(&small_ctx));
+    }
+
+    #[test]
+    fn unready_peer_is_unavailable_and_never_plans() {
+        let mut slow = cand("a", "m-1b", 99.0, 0.0, 8192);
+        slow.model_ready = false;
+        let roles = assign_roles(&[slow, cand("b", "m-1b", 10.0, 0.0, 8192)]);
+        assert_eq!(role_of(&roles, "a"), Role::Unavailable);
+        assert_eq!(role_of(&roles, "b"), Role::Planner);
+    }
+
+    #[test]
+    fn ties_break_by_peer_id_and_planner_is_re_elected_when_it_leaves() {
+        let all = [
+            cand("p2", "m-1b", 10.0, 0.0, 8192),
+            cand("p1", "m-1b", 10.0, 0.0, 8192),
+            cand("p3", "m-1b", 10.0, 0.0, 8192),
+        ];
+        let roles = assign_roles(&all);
+        assert_eq!(role_of(&roles, "p1"), Role::Planner);
+        // Input order does not matter.
+        let mut rev = all.clone();
+        rev.reverse();
+        assert_eq!(assign_roles(&rev), roles);
+        // The planner leaves: the next strongest takes over.
+        let left = assign_roles(&all[..1].iter().chain(&all[2..]).cloned().collect::<Vec<_>>());
+        assert_eq!(role_of(&left, "p2"), Role::Planner);
+        assert_eq!(role_of(&left, "p3"), Role::Worker);
     }
 }
