@@ -3,6 +3,7 @@ use crate::apps::ui_nodes::request::{Attachment, ContextPlan, LastContext, Msg};
 use crate::apps::ui_nodes::{
     self, Interaction, Issue, NodeInstance, changes, parse_and_validate, request, show_nodes,
 };
+use crate::apps::chat_swarm::ChatSwarm;
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
@@ -132,6 +133,8 @@ pub struct Reply {
     pub done: bool,
     /// Keep this reply in the model's context however long the chat gets.
     pub pinned: bool,
+    /// Where the text came from when not the local model, e.g. `swarm · from peer abcd`.
+    pub source: Option<String>,
 }
 
 impl Reply {
@@ -145,6 +148,7 @@ impl Reply {
             error: None,
             done: false,
             pinned: false,
+            source: None,
         }
     }
 
@@ -201,6 +205,16 @@ pub struct ChatApp {
     /// `full_profile` flag, which is ignored) loads as `full`.
     #[serde(default = "default_profile")]
     profile: String,
+    /// Send turns to the P2P swarm instead of the local model. Off by default.
+    ask_swarm: bool,
+    #[serde(skip)]
+    swarm: ChatSwarm,
+    /// The local request to run if the swarm turn in flight falls back.
+    #[serde(skip)]
+    swarm_fallback: Option<(String, bool)>,
+    /// Last swarm status line, shown under the composer.
+    #[serde(skip)]
+    swarm_status: String,
     /// Shown after the profile changes, until the next generation starts.
     #[serde(skip)]
     profile_changed: bool,
@@ -259,6 +273,10 @@ impl Default for ChatApp {
             constrain: true,
             profile: default_profile(),
             profile_changed: false,
+            ask_swarm: false,
+            swarm: ChatSwarm::default(),
+            swarm_fallback: None,
+            swarm_status: String::new(),
             transcript: Vec::new(),
             pending_files: Vec::new(),
             notice: None,
@@ -351,6 +369,7 @@ impl ChatApp {
 
     fn ui_inner(&mut self, ui: &mut egui::Ui) {
         self.pump_events();
+        self.pump_swarm(ui.ctx());
         self.settle_interrupted();
         self.take_dropped_files(ui.ctx());
         file_drop_overlay(ui.ctx());
@@ -716,6 +735,17 @@ impl ChatApp {
             }
         });
 
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.ask_swarm, "🐝 Ask the swarm")
+                .on_hover_text(
+                    "Send the next message to peers on the P2P swarm instead of the local model. \
+                     Falls back to the local model if no peer answers.",
+                );
+            if !self.swarm_status.is_empty() {
+                ui.weak(self.swarm_status.as_str());
+            }
+        });
+
         if let Some(line) = request::context_line(
             self.plan.as_ref(),
             self.device_memory_gb,
@@ -780,7 +810,8 @@ impl ChatApp {
     }
 
     fn can_send(&self) -> bool {
-        self.ready && !self.generating
+        // The swarm needs no local model (a fallback without one reports an error).
+        (self.ready || self.ask_swarm) && !self.generating
     }
 
     /// Everything the user changed since the last send, across all replies.
@@ -832,7 +863,7 @@ impl ChatApp {
 
         let mut messages = request::conversation(
             &self.history_messages(),
-            Msg::new("user", content).pinned(user_pinned),
+            Msg::new("user", content.clone()).pinned(user_pinned),
         );
         if !self.ui_mode {
             // In UI mode the harness adds its own system prompt.
@@ -855,8 +886,76 @@ impl ChatApp {
             user_pinned,
             reply: Reply::pending(ui_mode),
         });
-        self.start_generation(ctx.clone(), request::messages_json(&messages), ui_mode);
+        let request_json = request::messages_json(&messages);
+        if self.ask_swarm {
+            self.start_swarm(ctx, content, request_json, ui_mode);
+        } else {
+            self.start_generation(ctx.clone(), request_json, ui_mode);
+        }
         true
+    }
+
+    /// Submit the turn to the swarm; on any failure to even start, answer locally.
+    fn start_swarm(&mut self, ctx: &egui::Context, text: String, local: String, ui_mode: bool) {
+        self.generating = true;
+        if let Some(turn) = self.transcript.last_mut() {
+            // Swarm answers are plain text, whatever the local UI mode.
+            turn.reply.ui = false;
+        }
+        match self.swarm.begin(text) {
+            Ok(()) => {
+                self.swarm_fallback = Some((local, ui_mode));
+                self.swarm_status = "asking the swarm…".to_owned();
+                ctx.request_repaint();
+            }
+            Err(why) => self.fall_back_to_local(ctx, &local, ui_mode, &why),
+        }
+    }
+
+    /// The swarm cannot answer this turn: run it on the local model.
+    fn fall_back_to_local(&mut self, ctx: &egui::Context, local: &str, ui_mode: bool, why: &str) {
+        self.swarm_status = why.to_owned();
+        if let Some(turn) = self.transcript.last_mut() {
+            turn.reply.ui = ui_mode;
+            turn.reply.raw.clear();
+            turn.reply.source = None;
+        }
+        if self.ready {
+            self.start_generation(ctx.clone(), local.to_owned(), ui_mode);
+        } else {
+            self.generating = false;
+            if let Some(turn) = self.transcript.last_mut() {
+                turn.reply.error = Some(format!("{why} (and the local model is not loaded)"));
+                turn.reply.done = true;
+            }
+        }
+    }
+
+    /// Fold swarm progress into the turn in flight (once per frame).
+    fn pump_swarm(&mut self, ctx: &egui::Context) {
+        let Some(view) = self.swarm.poll() else {
+            return;
+        };
+        if view.fallback {
+            let (local, ui_mode) = self.swarm_fallback.take().unwrap_or_default();
+            let why = view.error.unwrap_or(view.status);
+            self.fall_back_to_local(ctx, &local, ui_mode, &why);
+            return;
+        }
+        self.swarm_status = view.status.clone();
+        if let Some(turn) = self.transcript.last_mut() {
+            turn.reply.raw = view.text;
+            if view.finished {
+                turn.reply.source = Some(view.status);
+                turn.reply.finish();
+            }
+        }
+        if view.finished {
+            self.generating = false;
+            self.swarm_fallback = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
     }
 
     /// Bookkeeping shared by both targets before a (re)load.
@@ -1176,6 +1275,9 @@ fn finished_reply(ui: &mut egui::Ui, reply: &mut Reply) -> Option<String> {
                 ui.add(egui::Label::new(reply.raw.as_str()).wrap());
             });
     }
+    if let Some(source) = &reply.source {
+        ui.weak(source.as_str());
+    }
     pressed
 }
 
@@ -1216,6 +1318,36 @@ mod tests {
             r#"[{"type":"text","md":"Budget"},{"type":"slider","label":"Budget","min":0,"max":100,"value":40}]"#,
         ));
         app
+    }
+
+    #[test]
+    fn the_swarm_toggle_is_off_by_default_persists_and_off_never_touches_the_swarm() {
+        let mut app = ChatApp::default();
+        assert!(!app.ask_swarm);
+        app.ready = true;
+        assert!(app.send(&egui::Context::default(), "hi"));
+        assert!(!app.swarm.is_connected());
+
+        let on: ChatApp = serde_json::from_str(r#"{"ask_swarm":true}"#).unwrap();
+        assert!(on.ask_swarm);
+        let back: ChatApp = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(back.ask_swarm);
+    }
+
+    #[test]
+    fn an_unreachable_swarm_answers_locally_and_can_send_needs_no_model() {
+        let mut app = ChatApp {
+            ask_swarm: true,
+            ..ChatApp::default()
+        };
+        assert!(app.can_send(), "the swarm needs no local model");
+        // Host build: no hub, so the turn falls back at once (and there is no
+        // local model either, which is reported on the turn).
+        assert!(app.send(&egui::Context::default(), "hi"));
+        let turn = app.transcript.last().unwrap();
+        assert!(turn.reply.done);
+        assert!(turn.reply.error.as_deref().unwrap().contains("no swarm hub"));
+        assert!(!app.generating);
     }
 
     #[test]
