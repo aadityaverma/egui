@@ -4,6 +4,7 @@ use crate::apps::ui_nodes::{
     self, Interaction, Issue, NodeInstance, changes, parse_and_validate, request, show_nodes,
 };
 use crate::apps::chat_swarm::ChatSwarm;
+use crate::apps::shared_widgets::{self, SharedBoard, Spec};
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
@@ -209,6 +210,8 @@ pub struct ChatApp {
     ask_swarm: bool,
     #[serde(skip)]
     swarm: ChatSwarm,
+    /// Polls and checklists shared with peers; persists with the conversation.
+    shared: SharedBoard,
     /// The local request to run if the swarm turn in flight falls back.
     #[serde(skip)]
     swarm_fallback: Option<(String, bool)>,
@@ -275,6 +278,7 @@ impl Default for ChatApp {
             profile_changed: false,
             ask_swarm: false,
             swarm: ChatSwarm::default(),
+            shared: SharedBoard::default(),
             swarm_fallback: None,
             swarm_status: String::new(),
             transcript: Vec::new(),
@@ -425,6 +429,8 @@ impl ChatApp {
                     self.send(ui.ctx(), &format!("Pressed \"{label}\"."));
                 }
             }
+
+            self.shared_board_ui(ui);
 
             ui.separator();
             self.composer(ui);
@@ -645,6 +651,8 @@ impl ChatApp {
             return None;
         }
         let mut pressed = None;
+        let me = self.swarm.me().to_owned();
+        let mut shares = Vec::new();
         for (i, turn) in self.transcript.iter_mut().enumerate() {
             // Every widget, plot and graph id is unique per turn.
             ui.push_id(("turn", i), |ui| {
@@ -653,10 +661,47 @@ impl ChatApp {
                 if let Some(label) = assistant_reply(ui, &mut turn.reply) {
                     pressed = Some(label);
                 }
+                if turn.reply.done && turn.reply.error.is_none() {
+                    share_buttons(ui, &turn.reply.nodes, &me, i, &self.shared, &mut shares);
+                }
             });
             ui.add_space(10.0);
         }
+        for (wid, spec) in shares {
+            self.shared.create(wid, &me, spec);
+        }
         pressed
+    }
+
+    /// Polls and checklists shared with the swarm, live for every peer.
+    fn shared_board_ui(&mut self, ui: &mut egui::Ui) {
+        if self.shared.is_empty() {
+            return;
+        }
+        let me = self.swarm.me().to_owned();
+        let mut votes = Vec::new();
+        let mut checks = Vec::new();
+        egui::CollapsingHeader::new(format!("🐝 Shared widgets ({})", self.shared.widgets.len()))
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("shared_widgets")
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        for w in &self.shared.widgets {
+                            ui.push_id(&w.wid, |ui| {
+                                shared_widget_ui(ui, w, &me, &mut votes, &mut checks);
+                            });
+                            ui.separator();
+                        }
+                    });
+            });
+        for (wid, option) in votes {
+            self.shared.vote(&wid, &me, option);
+        }
+        for (wid, item, checked) in checks {
+            self.shared.check(&wid, &me, item, checked);
+        }
     }
 
     /// Pending-changes chip, the text box and Send.
@@ -933,7 +978,28 @@ impl ChatApp {
 
     /// Fold swarm progress into the turn in flight (once per frame).
     fn pump_swarm(&mut self, ctx: &egui::Context) {
-        let Some(view) = self.swarm.poll() else {
+        if self.ask_swarm {
+            // Shared widgets only update while the session is open.
+            self.swarm.ensure_connected();
+        }
+        let view = self.swarm.poll();
+        for wire in self.swarm.take_widget_msgs() {
+            self.shared.on_wire(wire);
+        }
+        if self.swarm.take_just_connected() {
+            self.shared.announce();
+        }
+        if self.swarm.is_connected() {
+            for wire in self.shared.take_outbox() {
+                self.swarm.send_widget(&wire);
+            }
+            // Frames drive the board, so keep them coming for remote votes.
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        } else {
+            // Nothing to send to; `announce` covers these ops on connect.
+            self.shared.discard_outbox();
+        }
+        let Some(view) = view else {
             return;
         };
         if view.fallback {
@@ -1083,6 +1149,109 @@ impl ChatApp {
             turn.reply.error = Some("Generation requires the WASM/WebGPU build.".into());
             turn.reply.done = true;
         }
+    }
+}
+
+/// Offer to share each poll (`radio`) and checklist in a finished reply.
+fn share_buttons(
+    ui: &mut egui::Ui,
+    nodes: &[NodeInstance],
+    me: &str,
+    turn: usize,
+    board: &SharedBoard,
+    out: &mut Vec<(String, Spec)>,
+) {
+    fn walk(
+        ui: &mut egui::Ui,
+        nodes: &[NodeInstance],
+        prefix: &str,
+        me: &str,
+        turn: usize,
+        board: &SharedBoard,
+        out: &mut Vec<(String, Spec)>,
+    ) {
+        for (i, n) in nodes.iter().enumerate() {
+            let path = if prefix.is_empty() {
+                i.to_string()
+            } else {
+                format!("{prefix}.{i}")
+            };
+            let (what, spec) = match &n.node {
+                ui_nodes::model::Node::Radio { label, options, .. } if options.len() >= 2 => (
+                    format!("poll “{label}”"),
+                    Spec::Poll {
+                        title: label.clone(),
+                        options: options.clone(),
+                    },
+                ),
+                ui_nodes::model::Node::Checklist { items } if !items.is_empty() => (
+                    "checklist".to_owned(),
+                    Spec::Checklist {
+                        title: "Checklist".to_owned(),
+                        items: items.iter().map(|i| i.label.clone()).collect(),
+                    },
+                ),
+                _ => {
+                    walk(ui, &n.children, &path, me, turn, board, out);
+                    continue;
+                }
+            };
+            let wid = shared_widgets::widget_id(me, turn, &path);
+            if board.get(&wid).is_some() || out.iter().any(|(w, _)| *w == wid) {
+                ui.weak(format!("🐝 {what} is shared"));
+            } else if ui
+                .small_button(format!("🐝 Share {what}"))
+                .on_hover_text("Everyone on the swarm gets a live copy; votes and ticks sync")
+                .clicked()
+            {
+                out.push((wid, spec));
+            }
+        }
+    }
+    walk(ui, nodes, "", me, turn, board, out);
+}
+
+/// One shared widget: a poll with live tallies, or a checklist.
+fn shared_widget_ui(
+    ui: &mut egui::Ui,
+    w: &shared_widgets::Widget,
+    me: &str,
+    votes: &mut Vec<(String, usize)>,
+    checks: &mut Vec<(String, usize, bool)>,
+) {
+    match &w.spec {
+        Spec::Poll { title, options } => {
+            ui.strong(format!("{title}  ·  poll by {}", w.by.chars().take(4).collect::<String>()));
+            let tally = w.tally();
+            let total: usize = tally.iter().sum();
+            let mine = w.my_vote(me);
+            for (i, opt) in options.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(mine == Some(i), opt).clicked() {
+                        votes.push((w.wid.clone(), i));
+                    }
+                    let n = tally.get(i).copied().unwrap_or(0);
+                    ui.add(
+                        egui::ProgressBar::new(if total == 0 { 0.0 } else { n as f32 / total as f32 })
+                            .desired_width(120.0)
+                            .text(format!("{n}")),
+                    );
+                });
+            }
+            ui.weak(format!("{total} vote{}", if total == 1 { "" } else { "s" }));
+        }
+        Spec::Checklist { title, items } => {
+            ui.strong(format!("{title}  ·  by {}", w.by.chars().take(4).collect::<String>()));
+            for (i, item) in items.iter().enumerate() {
+                let mut on = w.checked(i);
+                if ui.checkbox(&mut on, item).changed() {
+                    checks.push((w.wid.clone(), i, on));
+                }
+            }
+        }
+    }
+    if let Some(note) = &w.last_remote {
+        ui.weak(format!("latest: {note}"));
     }
 }
 
@@ -1348,6 +1517,25 @@ mod tests {
         assert!(turn.reply.done);
         assert!(turn.reply.error.as_deref().unwrap().contains("no swarm hub"));
         assert!(!app.generating);
+    }
+
+    #[test]
+    fn shared_widgets_persist_with_the_conversation_and_work_without_a_session() {
+        let mut app = ChatApp::default();
+        let me = app.swarm.me().to_owned();
+        let wid = shared_widgets::widget_id(&me, 0, "0");
+        app.shared.create(
+            wid.clone(),
+            &me,
+            Spec::Poll {
+                title: "Lunch?".into(),
+                options: vec!["pizza".into(), "sushi".into()],
+            },
+        );
+        app.shared.vote(&wid, &me, 1);
+        let back: ChatApp = serde_json::from_str(&serde_json::to_string(&app).unwrap()).unwrap();
+        assert_eq!(back.shared.get(&wid).unwrap().tally(), vec![0, 1]);
+        assert!(!app.swarm.is_connected(), "local use never opens a session");
     }
 
     #[test]

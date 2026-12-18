@@ -12,7 +12,7 @@
 use super::swarm::{
     agent::{Action, Agent, Completed, Inference, Job},
     fallback::{Chain, TransportFactory, Unimplemented},
-    proto::{Envelope, Payload, TaskId, short},
+    proto::{Envelope, Kind, Payload, TaskId, short},
     transport::{SwarmTransport, TransportHealth, TransportKind, WsHub, default_hub_url},
 };
 use std::{cell::RefCell, rc::Rc};
@@ -340,6 +340,27 @@ impl Session {
         }
     }
 
+    /// Publish a shared-widget message as an agent-ignored `Claim` envelope.
+    pub fn publish_widget(&mut self, me: &str, msg_id: String, bytes: Vec<u8>, now_ms: u64) {
+        let env = Envelope {
+            task_id: msg_id.clone(),
+            root_id: msg_id.clone(),
+            msg_id,
+            kind: Kind::Claim,
+            origin: me.to_owned(),
+            target: None,
+            hops: 0,
+            max_hops: 1,
+            deadline: now_ms + 3_600_000,
+            path: vec![me.to_owned()],
+            payload: Payload::Raw {
+                bytes,
+                model_hint: Some(super::shared_widgets::WIRE_HINT.to_owned()),
+            },
+        };
+        self.chain.active().publish(&env);
+    }
+
     pub fn take_events(&mut self) -> Vec<SessionEvent> {
         std::mem::take(&mut self.events)
     }
@@ -352,6 +373,21 @@ impl Session {
             TransportHealth::Down { reason } if self.chain.is_dead_end() => (None, Some(reason)),
             TransportHealth::Connecting | TransportHealth::Down { .. } => (None, None),
         }
+    }
+}
+
+/// The widget message inside an envelope, if it is one and not our own echo.
+fn widget_bytes(env: &Envelope, me: &str) -> Option<Vec<u8>> {
+    if env.kind != Kind::Claim || env.origin == me {
+        return None;
+    }
+    match &env.payload {
+        Payload::Raw { bytes, model_hint }
+            if model_hint.as_deref() == Some(super::shared_widgets::WIRE_HINT) =>
+        {
+            Some(bytes.clone())
+        }
+        _ => None,
     }
 }
 
@@ -387,7 +423,22 @@ fn now_ms() -> u64 {
 fn chat_peer_id() -> String {
     #[cfg(target_arch = "wasm32")]
     {
-        format!("chat{:08x}", (js_sys::Math::random() * f64::from(u32::MAX)) as u32)
+        // sessionStorage: per tab and survives refresh, so a peer keeps its one
+        // vote per poll across a reload (localStorage would be shared by tabs).
+        const KEY: &str = "pocagi.chat.peer_id";
+        let store = web_sys::window().and_then(|w| w.session_storage().ok().flatten());
+        if let Some(existing) = store
+            .as_ref()
+            .and_then(|st| st.get_item(KEY).ok().flatten())
+            .filter(|id| !id.is_empty())
+        {
+            return existing;
+        }
+        let id = format!("chat{:08x}", (js_sys::Math::random() * f64::from(u32::MAX)) as u32);
+        if let Some(st) = &store {
+            let _ = st.set_item(KEY, &id);
+        }
+        id
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -396,17 +447,41 @@ fn chat_peer_id() -> String {
 }
 
 /// The chat's handle on the swarm. Cheap until first used.
-#[derive(Default)]
 pub struct ChatSwarm {
+    /// This chat's peer id (also the agent's, and the identity behind a vote).
+    me: String,
     state: ChatSwarmState,
+    /// Raw shared-widget messages received, for the board.
+    widget_in: Vec<Vec<u8>>,
+    widget_seq: u64,
+    announced: bool,
     session: Option<Rc<RefCell<Session>>>,
     #[cfg(target_arch = "wasm32")]
     ticker: Option<super::swarm::ticker::Ticker>,
     cancelled: bool,
 }
 
+impl Default for ChatSwarm {
+    fn default() -> Self {
+        Self {
+            me: chat_peer_id(),
+            state: ChatSwarmState::default(),
+            widget_in: Vec::new(),
+            widget_seq: 0,
+            announced: false,
+            session: None,
+            #[cfg(target_arch = "wasm32")]
+            ticker: None,
+            cancelled: false,
+        }
+    }
+}
+
 impl ChatSwarm {
-    #[cfg(test)]
+    pub fn me(&self) -> &str {
+        &self.me
+    }
+
     /// Whether a session was ever opened (stays `false` while the toggle is off).
     pub fn is_connected(&self) -> bool {
         self.session.is_some()
@@ -418,7 +493,7 @@ impl ChatSwarm {
         }
         let url = default_hub_url().ok_or("no swarm hub on this platform")?;
         let agent = Agent::new(
-            chat_peer_id(),
+            self.me.clone(),
             "chat".to_owned(),
             super::llm::ModelConfig::default().model_id,
         );
@@ -440,6 +515,38 @@ impl ChatSwarm {
         Ok(session)
     }
 
+    /// Open the session if it is not (shared widgets need it to receive ops).
+    pub fn ensure_connected(&mut self) -> bool {
+        self.connect().is_ok()
+    }
+
+    /// True once, right after the session first exists: the board should announce.
+    pub fn take_just_connected(&mut self) -> bool {
+        let first = self.session.is_some() && !self.announced;
+        self.announced |= first;
+        first
+    }
+
+    /// Publish a shared-widget message (a no-op without a session).
+    pub fn send_widget(&mut self, wire: &super::shared_widgets::Wire) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        self.widget_seq += 1;
+        let id = format!("w-{}-{}", self.me, self.widget_seq);
+        session
+            .borrow_mut()
+            .publish_widget(&self.me, id, wire.to_bytes(), now_ms());
+    }
+
+    /// Shared-widget messages that arrived since the last call.
+    pub fn take_widget_msgs(&mut self) -> Vec<super::shared_widgets::Wire> {
+        std::mem::take(&mut self.widget_in)
+            .iter()
+            .filter_map(|b| super::shared_widgets::Wire::from_bytes(b))
+            .collect()
+    }
+
     /// Submit a turn as a swarm root task. `Err` means the swarm cannot be
     /// used at all: the caller should answer locally.
     pub fn begin(&mut self, text: String) -> Result<(), String> {
@@ -458,9 +565,6 @@ impl ChatSwarm {
     /// (including the frame it ends on).
     pub fn poll(&mut self) -> Option<View> {
         let session = self.session.clone()?;
-        if !self.state.is_pending() {
-            return None;
-        }
         let now = now_ms();
         let (events, (peers, down)) = {
             let mut s = session.borrow_mut();
@@ -469,11 +573,19 @@ impl ChatSwarm {
         };
         for event in events {
             match event {
-                SessionEvent::Inbound(env) => self.state.observe(&env, now),
+                SessionEvent::Inbound(env) => {
+                    if let Some(bytes) = widget_bytes(&env, &self.me) {
+                        self.widget_in.push(bytes);
+                    }
+                    self.state.observe(&env, now);
+                }
                 SessionEvent::Action(action) => {
                     self.state.apply(&action, now);
                 }
             }
+        }
+        if !self.state.is_pending() {
+            return None;
         }
         let view = self.state.tick(now, peers, down.as_deref());
         if view.fallback && !self.cancelled {
@@ -490,7 +602,7 @@ impl ChatSwarm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apps::swarm::proto::{CloseReason, Kind};
+    use crate::apps::swarm::proto::CloseReason;
     use crate::apps::ui_nodes::request::Attachment;
 
     fn partial(root: &str, by: &str, text: &str) -> Action {
@@ -635,6 +747,31 @@ mod tests {
         let text = crate::apps::ui_nodes::request::user_content(&files, "what is alpha?");
         assert!(text.contains("notes.txt") && text.contains("alpha beta"));
         assert!(text.ends_with("what is alpha?"));
+    }
+
+    #[test]
+    fn widget_messages_ride_ignored_claim_envelopes_and_echoes_are_dropped() {
+        let env = |origin: &str, kind, hint: Option<&str>| Envelope {
+            msg_id: "m".into(),
+            task_id: "t".into(),
+            root_id: "t".into(),
+            kind,
+            origin: origin.into(),
+            target: None,
+            hops: 0,
+            max_hops: 1,
+            deadline: 1,
+            path: vec![],
+            payload: Payload::Raw {
+                bytes: b"{}".to_vec(),
+                model_hint: hint.map(str::to_owned),
+            },
+        };
+        let hint = Some(crate::apps::shared_widgets::WIRE_HINT);
+        assert!(widget_bytes(&env("peer", Kind::Claim, hint), "me").is_some());
+        assert!(widget_bytes(&env("me", Kind::Claim, hint), "me").is_none(), "own echo");
+        assert!(widget_bytes(&env("peer", Kind::Task, hint), "me").is_none());
+        assert!(widget_bytes(&env("peer", Kind::Claim, None), "me").is_none());
     }
 
     #[test]

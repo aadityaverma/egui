@@ -33,6 +33,7 @@ pub mod browser_llm;
 
 mod chat_app;
 mod chat_swarm;
+pub mod shared_widgets;
 pub mod model_picker;
 pub use chat_app::ChatApp;
 
