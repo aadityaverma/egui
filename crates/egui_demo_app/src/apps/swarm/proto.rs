@@ -137,6 +137,10 @@ pub enum Payload {
         /// Attempt that produced this result; 0 for pre-lease peers.
         #[serde(default)]
         attempt: u32,
+        /// The answer was generated from this peer's private files (see
+        /// `swarm/files.rs`); the vote prefers such answers. Older peers omit it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        grounded: bool,
     },
     /// One streamed delta. `seq` is per `(task_id, attempt)`; `final` marks
     /// the last chunk but does not replace the authoritative Result.
@@ -519,6 +523,8 @@ pub struct RootTracker {
     spawned: usize,
     seen_msgs: HashMap<String, ()>,
     results: HashMap<TaskId, Vec<(PeerId, String)>>,
+    /// `(task, peer)` results that were generated from the peer's private files.
+    grounded: std::collections::HashSet<(TaskId, PeerId)>,
     closed: Option<CloseReason>,
 }
 
@@ -533,6 +539,7 @@ impl RootTracker {
             spawned: 0,
             seen_msgs: HashMap::new(),
             results: HashMap::new(),
+            grounded: std::collections::HashSet::new(),
             closed: None,
         }
     }
@@ -608,6 +615,15 @@ impl RootTracker {
             return Some(CloseReason::Quorum);
         }
         None
+    }
+
+    /// Remember that `by`'s result for `task_id` is file-grounded.
+    pub fn mark_grounded(&mut self, task_id: &str, by: &str) {
+        self.grounded.insert((task_id.to_owned(), by.to_owned()));
+    }
+
+    pub fn is_grounded(&self, task_id: &str, by: &str) -> bool {
+        self.grounded.contains(&(task_id.to_owned(), by.to_owned()))
     }
 
     pub fn results_for(&self, task_id: &str) -> &[(PeerId, String)] {

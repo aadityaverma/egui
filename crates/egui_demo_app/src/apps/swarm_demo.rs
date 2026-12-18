@@ -502,6 +502,8 @@ pub struct SwarmDemo {
     debug_last_time: f64,
     #[serde(skip)]
     last_cmd: String,
+    /// Ask with the "use peers' files" flag (see `swarm/files.rs`).
+    ask_files: bool,
 }
 
 impl Default for SwarmDemo {
@@ -528,6 +530,7 @@ impl Default for SwarmDemo {
             #[cfg(target_arch = "wasm32")]
             debug_last_time: 0.0,
             last_cmd: String::new(),
+            ask_files: false,
         }
     }
 }
@@ -771,6 +774,8 @@ impl Core {
         kind: TransportKind,
         requester_only: bool,
     ) {
+        let mut agent = agent;
+        agent.set_library(super::swarm::files::shared_library());
         self.chain = Some(Chain::start_at(kind, factory.as_mut()));
         self.factory = Some(factory);
         self.agent = Some(agent);
@@ -1194,7 +1199,14 @@ impl SwarmDemo {
             ),
         };
         agent.nickname.clone_from(&self.nickname);
+        agent.set_library(super::swarm::files::shared_library());
         if test_mode {
+            if let Some(seed) = query_param(&search, "files").filter(|v| !v.trim().is_empty()) {
+                let lib = super::swarm::files::shared_library();
+                if lib.borrow().is_empty() {
+                    *lib.borrow_mut() = super::swarm::files::seed_library(&seed);
+                }
+            }
             // Test/demo-only overrides: a short lease for failover E2E, and
             // plan_first=0 to exercise the offer/assign path instead of the
             // root planning locally.
@@ -1521,6 +1533,8 @@ impl SwarmDemo {
             "has_agent": core.agent.is_some(),
             "has_chain": core.chain.is_some(),
             "in_flight": core.agent.as_ref().map(|a| a.in_flight().len()).unwrap_or(0),
+            "files_count": super::swarm::files::shared_library().borrow().len(),
+            "grounded_answers": core.agent.as_ref().map(|a| a.grounded_answers()).unwrap_or(0),
             "streams": core.agent.as_ref().map(|a| a.stream_count()).unwrap_or(0),
             "partials": core.agent.as_ref().map(|a| a.partials_seen()).unwrap_or(0),
             "declines": core
@@ -1622,7 +1636,8 @@ impl SwarmDemo {
         let Some(agent) = core.agent.as_mut() else {
             return;
         };
-        let actions = agent.submit(text.clone(), target.clone(), now);
+        let wire_text = if self.ask_files { super::swarm::files::mark(&text) } else { text.clone() };
+        let actions = agent.submit(wire_text, target.clone(), now);
         if Self::swarm_test_mode() {
             super::swarm::agent::set_root_quorum(agent, 1);
         }
@@ -1673,7 +1688,12 @@ impl SwarmDemo {
         egui::Panel::right("swarm_peers")
             .resizable(true)
             .default_size(240.0)
-            .show(ui, |ui| self.peer_panel(ui));
+            .show(ui, |ui| {
+                self.peer_panel(ui);
+                ui.separator();
+                super::swarm_files::show(ui, &[]);
+            });
+        super::swarm_files::ensure_loaded(&ctx);
 
         egui::Panel::top("swarm_bar").show(ui, |ui| self.toolbar(ui, &ctx));
 
@@ -1765,6 +1785,8 @@ impl SwarmDemo {
                 }
 
                 ui.separator();
+                ui.checkbox(&mut self.ask_files, "use peers' files")
+                    .on_hover_text("Ask for answers grounded in files peers shared privately");
                 if ui.button("+ session").clicked() {
                     let id = self.next_session_id;
                     self.next_session_id += 1;
@@ -2277,7 +2299,7 @@ pub(crate) mod test_support {
             max_hops: 3,
             deadline: u64::MAX,
             path: vec![],
-            payload: Payload::Result {
+            payload: Payload::Result { grounded: false,
                 text: text.into(),
                 by: by.into(),
                 partial: false,

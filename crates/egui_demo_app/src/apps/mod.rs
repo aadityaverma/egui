@@ -43,6 +43,7 @@ pub use cv_app::CvApp;
 pub mod pocagi_sessions;
 pub mod swarm;
 mod swarm_demo;
+mod swarm_files;
 pub mod ui_nodes;
 pub use swarm_demo::SwarmDemo;
 

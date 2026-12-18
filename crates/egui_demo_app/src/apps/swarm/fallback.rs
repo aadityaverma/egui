@@ -120,7 +120,11 @@ pub mod signal_spec {
         Backends(Vec<&'static str>),
     }
 
+    /// What `auto` selects. `helia` is opt-in (it loads a ~1.2 MB IPFS bundle); the
+    /// page appends it itself when `share_model=1`.
     pub const BACKEND_ORDER: [&str; 4] = ["nostr", "torrent", "mqtt", "relay"];
+    /// Every backend a `signal=` list may name.
+    pub const ALL_BACKENDS: [&str; 5] = ["nostr", "torrent", "mqtt", "relay", "helia"];
 
     /// Mirror of `parseSignalParam` in the JS module: `auto`, empty or unknown
     /// means every backend; otherwise the named ones in the caller's order.
@@ -129,7 +133,7 @@ pub mod signal_spec {
         let mut picked: Vec<&'static str> = Vec::new();
         if !raw.is_empty() && raw != "auto" {
             for tok in raw.split(|c: char| c == ',' || c == '+' || c.is_whitespace()) {
-                if let Some(b) = BACKEND_ORDER.iter().find(|b| **b == tok)
+                if let Some(b) = ALL_BACKENDS.iter().find(|b| **b == tok)
                     && !picked.contains(b)
                 {
                     picked.push(b);
@@ -394,6 +398,8 @@ mod tests {
         assert_eq!(parse_backends(""), all);
         assert_eq!(parse_backends("junk"), all);
         assert_eq!(parse_backends("torrent"), vec!["torrent"]);
+        assert_eq!(parse_backends("helia"), vec!["helia"]);
+        assert_eq!(parse_backends("nostr,helia"), vec!["nostr", "helia"]);
         assert_eq!(parse_backends("MQTT, nostr,mqtt"), vec!["mqtt", "nostr"]);
         // the old placeholder default means "decentralised"
         assert_eq!(resolve("wss://<mac>.<tailnet>.ts.net:8443/signal", None), SignalMode::Backends(all.clone()));
