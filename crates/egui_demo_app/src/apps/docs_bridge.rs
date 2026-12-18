@@ -6,10 +6,6 @@
 //! mirror `src/docs/api.js` (API_VERSION 1). Unknown fields are ignored so the
 //! JS side can add fields without breaking older wasm.
 
-// Unused until lanes I and J call it; whichever lane first uses these types
-// removes this line (the crate keeps 0 warnings).
-#![allow(dead_code)]
-
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_arch = "wasm32")]

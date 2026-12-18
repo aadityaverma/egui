@@ -6,7 +6,8 @@
 //! host); only `execute` talks to `globalThis.pocagiDocs` and it is wasm-only.
 //! Bridge calls run strictly one at a time through a queue.
 
-// Unused until lane J places the panel in the chat; J removes this line.
+// Wasm-only paths (the bridge executor, drops) look unused on the host; lane J
+// confirmed the panel itself is used by the chat, only those parts need this.
 #![allow(dead_code)]
 
 use std::cell::RefCell;

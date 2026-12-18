@@ -4,6 +4,9 @@ use crate::apps::ui_nodes::{
     self, Interaction, Issue, NodeInstance, changes, parse_and_validate, request, show_nodes,
 };
 use crate::apps::chat_swarm::ChatSwarm;
+use crate::apps::docs_bridge::Source;
+use crate::apps::docs_chat::{self, DocsIo, DocsRun, Events, Limits, Outcome, Step};
+use crate::apps::docs_panel::DocsPanel;
 use crate::apps::shared_widgets::{self, SharedBoard, Spec};
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
@@ -46,6 +49,16 @@ const PIN_HOVER: &str = "Pinned messages always stay in the model's context";
 
 fn yes() -> bool {
     true
+}
+
+#[cfg(target_arch = "wasm32")]
+fn default_docs_io() -> Rc<dyn DocsIo> {
+    Rc::new(docs_chat::WasmDocsIo)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn default_docs_io() -> Rc<dyn DocsIo> {
+    Rc::new(docs_chat::NoDocsIo)
 }
 
 fn default_profile() -> String {
@@ -137,6 +150,12 @@ pub struct Reply {
     pub pinned: bool,
     /// Where the text came from when not the local model, e.g. `swarm · from peer abcd`.
     pub source: Option<String>,
+    /// What a documents turn is doing now (shown next to the spinner).
+    pub status: String,
+    /// Citation chips of a documents answer; clicking one opens the source.
+    pub citations: Vec<Source>,
+    /// A documents answer as plain text, for the conversation history.
+    pub plain: Option<String>,
 }
 
 impl Reply {
@@ -151,6 +170,9 @@ impl Reply {
             done: false,
             pinned: false,
             source: None,
+            status: String::new(),
+            citations: Vec::new(),
+            plain: None,
         }
     }
 
@@ -168,7 +190,9 @@ impl Reply {
     /// How this reply goes back into the model's history: the validated nodes
     /// as minified JSON for a UI reply, the text otherwise.
     fn history_content(&self) -> String {
-        if self.ui {
+        if let Some(plain) = &self.plain {
+            plain.clone()
+        } else if self.ui {
             let nodes: Vec<_> = self.nodes.iter().map(|n| n.node.clone()).collect();
             request::assistant_ui_content(&nodes)
         } else {
@@ -264,6 +288,27 @@ pub struct ChatApp {
     catalog_requested: bool,
     #[serde(skip)]
     picker: PickerState,
+
+    /// The Documents side panel is open.
+    docs_open: bool,
+    /// Questions go to the documents (see `use_docs`). Switched on once, when
+    /// the first file becomes ready; the user can turn it off.
+    ask_docs: bool,
+    /// The automatic switch-on above has happened.
+    docs_auto_done: bool,
+    #[serde(skip)]
+    docs_panel: DocsPanel,
+    #[serde(skip)]
+    docs_run: Option<(u64, DocsRun)>,
+    #[serde(skip)]
+    docs_seq: u64,
+    #[serde(skip)]
+    docs_events: Events,
+    #[serde(skip, default = "default_docs_io")]
+    docs_io: Rc<dyn DocsIo>,
+    #[cfg(test)]
+    #[serde(skip)]
+    docs_test_ready: Option<Vec<String>>,
 }
 
 impl Default for ChatApp {
@@ -299,6 +344,16 @@ impl Default for ChatApp {
             catalog: None,
             catalog_requested: false,
             picker: PickerState::default(),
+            docs_open: true,
+            ask_docs: false,
+            docs_auto_done: false,
+            docs_panel: DocsPanel::new(),
+            docs_run: None,
+            docs_seq: 0,
+            docs_events: Events::default(),
+            docs_io: default_docs_io(),
+            #[cfg(test)]
+            docs_test_ready: None,
         }
     }
 }
@@ -378,9 +433,31 @@ impl ChatApp {
     fn ui_inner(&mut self, ui: &mut egui::Ui) {
         self.pump_events();
         self.pump_swarm(ui.ctx());
+        self.pump_docs(ui.ctx());
         self.settle_interrupted();
-        self.take_dropped_files(ui.ctx());
+        // Documents first; what is left (.txt, .md ...) are text attachments.
+        let consumed = self.docs_panel.take_drops(ui.ctx());
+        self.take_dropped_files(ui.ctx(), &consumed);
         file_drop_overlay(ui.ctx());
+        let ready = self.ready_files();
+        if !ready.is_empty() && !self.docs_auto_done {
+            self.docs_auto_done = true;
+            self.ask_docs = true;
+        }
+
+        let panel = &mut self.docs_panel;
+        let shown = egui::Panel::right("docs_side_panel")
+            .default_size(300.0)
+            .show_collapsible(ui, &mut self.docs_open, |ui| panel.ui(ui));
+        if shown.is_none() {
+            // Collapsed: the panel still has to poll the bridge for progress.
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(egui::Rect::from_min_size(ui.max_rect().min, egui::Vec2::ZERO))
+                    .invisible(),
+                |ui| panel.ui(ui),
+            );
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             self.request_catalog(ui.ctx().clone());
@@ -622,7 +699,10 @@ impl ChatApp {
                         self.profile_changed = true;
                     }
                 });
+                ui.checkbox(&mut self.docs_open, "📄 Documents")
+                    .on_hover_text("Show the panel to add and manage your spreadsheets and documents");
                 if ui.button("New chat").clicked() {
+                    self.cancel_docs();
                     // Clearing the field also clears what is persisted at the next save.
                     self.transcript.clear();
                     self.pending_files.clear();
@@ -636,6 +716,7 @@ impl ChatApp {
                 .clicked()
             {
                 crate::apps::browser_llm::interrupt_generation();
+                self.cancel_docs();
             }
         });
 
@@ -657,6 +738,7 @@ impl ChatApp {
         let mut pressed = None;
         let me = self.swarm.me().to_owned();
         let mut shares = Vec::new();
+        let mut cited: Option<Source> = None;
         for (i, turn) in self.transcript.iter_mut().enumerate() {
             // Every widget, plot and graph id is unique per turn.
             ui.push_id(("turn", i), |ui| {
@@ -664,6 +746,9 @@ impl ChatApp {
                 ui.add_space(4.0);
                 if let Some(label) = assistant_reply(ui, &mut turn.reply) {
                     pressed = Some(label);
+                }
+                if let Some(s) = citation_chips(ui, &turn.reply.citations) {
+                    cited = Some(s);
                 }
                 if turn.reply.done && turn.reply.error.is_none() {
                     share_buttons(ui, &turn.reply.nodes, &me, i, &self.shared, &mut shares);
@@ -673,6 +758,9 @@ impl ChatApp {
         }
         for (wid, spec) in shares {
             self.shared.create(wid, &me, spec);
+        }
+        if let Some(source) = cited {
+            self.docs_panel.open_source(&source);
         }
         pressed
     }
@@ -803,6 +891,19 @@ impl ChatApp {
         });
         crate::apps::swarm_files::show(ui, &self.pending_files);
 
+        let docs_summary = self.docs_panel.summary();
+        if !docs_summary.is_empty() || self.ask_docs {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!self.generating, |ui| {
+                    ui.checkbox(&mut self.ask_docs, "📄 Ask my documents").on_hover_text(
+                        "Answer from the files in the Documents panel, with citations. \
+                         Off is an ordinary chat. A message with attached text files is always an ordinary chat.",
+                    );
+                });
+                ui.weak(docs_summary);
+            });
+        }
+
         if let Some(line) = request::context_line(
             self.plan.as_ref(),
             self.device_memory_gb,
@@ -827,10 +928,13 @@ impl ChatApp {
     }
 
     /// Files dropped on the window this frame become attachment chips.
-    fn take_dropped_files(&mut self, ctx: &egui::Context) {
+    fn take_dropped_files(&mut self, ctx: &egui::Context, consumed: &[String]) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         let now = ctx.input(|i| i.time);
         for file in dropped {
+            if consumed.contains(&file.name) {
+                continue;
+            }
             let name = if file.name.is_empty() {
                 file.path
                     .as_ref()
@@ -862,6 +966,94 @@ impl ChatApp {
             }
             Some(Err(why)) => {
                 self.notice = Some((format!("{name}: {why}."), now + NOTICE_SECS));
+            }
+        }
+    }
+
+    /// Files the documents flow may use (ready and switched on).
+    fn ready_files(&self) -> Vec<String> {
+        #[cfg(test)]
+        if let Some(ids) = &self.docs_test_ready {
+            return ids.clone();
+        }
+        self.docs_panel.ready_ids()
+    }
+
+    /// A typed question goes to the documents when "Ask my documents" is on and
+    /// a file is ready. Messages with attached text files, widget changes or
+    /// the swarm toggle stay an ordinary chat turn.
+    fn use_docs(&self, typed: &str, changes: &[String], attachments: &[Attachment]) -> bool {
+        self.ask_docs
+            && !self.ask_swarm
+            && changes.is_empty()
+            && attachments.is_empty()
+            && !typed.trim().is_empty()
+            && !self.ready_files().is_empty()
+    }
+
+    fn start_docs_turn(&mut self, ctx: &egui::Context, q: &str) {
+        self.generating = true;
+        self.docs_seq += 1;
+        let id = self.docs_seq;
+        let budget = self.plan.as_ref().map(|p| p.budget);
+        let limits = budget.map_or(Limits::default(), |b| Limits { budget_tokens: b });
+        let run = DocsRun::new(q, self.ready_files(), limits);
+        let step = run.start();
+        self.docs_run = Some((id, run));
+        self.docs_step(ctx, id, step);
+    }
+
+    fn docs_step(&mut self, ctx: &egui::Context, id: u64, step: Step) {
+        match step {
+            Step::Do(action) => {
+                let status = self.docs_run.as_ref().map_or("", |(_, r)| r.status());
+                if let Some(turn) = self.transcript.last_mut() {
+                    turn.reply.status = status.to_owned();
+                }
+                self.docs_io.perform(id, action, self.docs_events.clone(), ctx);
+            }
+            Step::Done(answer) => {
+                self.docs_run = None;
+                self.generating = false;
+                if let Some(turn) = self.transcript.last_mut() {
+                    let r = &mut turn.reply;
+                    r.status.clear();
+                    match answer.outcome {
+                        Outcome::Failed(why) => r.error = Some(why),
+                        _ => {
+                            r.nodes = NodeInstance::from_nodes(answer.nodes);
+                            r.baseline = r.nodes.clone();
+                            r.citations = answer.citations;
+                            r.plain = Some(answer.plain);
+                        }
+                    }
+                    r.done = true;
+                }
+            }
+        }
+    }
+
+    /// Fold finished bridge and model calls into the documents turn in flight.
+    fn pump_docs(&mut self, ctx: &egui::Context) {
+        loop {
+            let event = self.docs_events.borrow_mut().pop_front();
+            let Some((id, input)) = event else { break };
+            let step = match self.docs_run.as_mut() {
+                Some((cur, run)) if *cur == id => run.feed(input),
+                _ => continue, // a call from a stopped turn
+            };
+            self.docs_step(ctx, id, step);
+        }
+    }
+
+    /// Stop ends the documents turn; its late replies are ignored.
+    fn cancel_docs(&mut self) {
+        if self.docs_run.take().is_some() {
+            self.generating = false;
+            if let Some(turn) = self.transcript.last_mut() {
+                turn.reply.status.clear();
+                turn.reply.error = Some("Stopped.".to_owned());
+                turn.reply.done = true;
             }
         }
     }
@@ -914,6 +1106,7 @@ impl ChatApp {
             sent = request::ATTACHMENT_ONLY.to_owned();
         }
         let attachments = std::mem::take(&mut self.pending_files);
+        let to_docs = self.use_docs(typed, &changes, &attachments);
         // A message that carries files stays in context by default.
         let user_pinned = !attachments.is_empty();
         let content = request::user_content(&attachments, &sent);
@@ -943,6 +1136,10 @@ impl ChatApp {
             user_pinned,
             reply: Reply::pending(ui_mode),
         });
+        if to_docs {
+            self.start_docs_turn(ctx, typed.trim());
+            return true;
+        }
         let request_json = request::messages_json(&messages);
         if self.ask_swarm {
             self.start_swarm(ctx, content, request_json, ui_mode);
@@ -1270,6 +1467,26 @@ fn shared_widget_ui(
 }
 
 /// A small 📌 toggle. Returns true when it was clicked.
+/// Source chips under a documents answer; returns the one clicked.
+fn citation_chips(ui: &mut egui::Ui, citations: &[Source]) -> Option<Source> {
+    let mut clicked = None;
+    if !citations.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for s in citations {
+                let label = docs_chat::chip_label(s);
+                if ui
+                    .small_button(label)
+                    .on_hover_text("Open this source in the Documents panel")
+                    .clicked()
+                {
+                    clicked = Some(s.clone());
+                }
+            }
+        });
+    }
+    clicked
+}
+
 fn pin_toggle(ui: &mut egui::Ui, pinned: &mut bool) -> bool {
     let text = egui::RichText::new("📌").small();
     let response = ui
@@ -1398,7 +1615,9 @@ fn assistant_reply(ui: &mut egui::Ui, reply: &mut Reply) -> Option<String> {
         }
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.weak(if reply.ui {
+            ui.weak(if !reply.status.is_empty() {
+                reply.status.as_str()
+            } else if reply.ui {
                 "building UI…"
             } else {
                 "thinking…"
@@ -1894,6 +2113,9 @@ mod tests {
         let mut app = two_turn_app();
         app.ready = true;
         app.accept_file("notes.md", Some(b"hello"), 0.0);
+        // The documents panel slides in over the first frames and moves the
+        // pins; this test is about the transcript, so start it collapsed.
+        app.docs_open = false;
         let mut h = Harness::builder()
             .with_size(egui::vec2(900.0, 900.0))
             .build_ui_state(|ui, app: &mut ChatApp| app.ui_inner(ui), app);
@@ -2098,5 +2320,133 @@ mod tests {
         );
         assert_eq!(parse_loaded(""), None);
         assert_eq!(parse_loaded("{}"), None);
+    }
+
+    // ---- documents turns
+
+    /// Answers every action from a fixed script, synchronously.
+    struct Scripted(std::cell::RefCell<Vec<String>>);
+
+    impl DocsIo for Scripted {
+        fn perform(&self, id: u64, action: docs_chat::Action, out: Events, ctx: &egui::Context) {
+            use docs_chat::{Action, Input};
+            use crate::apps::docs_bridge::{Candidate, Passage, Resolution, SearchResult};
+            self.0.borrow_mut().push(format!("{action:?}").split(|c: char| !c.is_alphanumeric()).next().unwrap().to_owned());
+            let input = match action {
+                Action::Resolve { .. } => Input::Resolution(Ok(Resolution {
+                    route: "doc".into(),
+                    candidates: vec![Candidate { query: serde_json::json!({"kind":"search","q":"x"}), score: 1.0, why: "s".into() }],
+                    decided: false,
+                    ask: None,
+                })),
+                Action::Cards { .. } => Input::Cards(Ok(vec![])),
+                Action::Model { kind: docs_chat::ModelKind::Choice, .. } => Input::Text(Ok(r#"{"choice":"none"}"#.into())),
+                Action::Model { .. } => Input::Text(Ok("Refunds take 30 days.".into())),
+                Action::Search { .. } => Input::Search(Ok(SearchResult {
+                    passages: vec![Passage {
+                        file: "f1".into(),
+                        name: "policy.pdf".into(),
+                        block: "b1".into(),
+                        text: "Refunds within 30 days.".into(),
+                        prov: serde_json::json!({"page": 2}),
+                        score: 1.0,
+                    }],
+                    ..Default::default()
+                })),
+                Action::Run { .. } => unreachable!(),
+            };
+            out.borrow_mut().push_back((id, input));
+            ctx.request_repaint();
+        }
+    }
+
+    #[test]
+    fn a_question_goes_to_the_documents_and_comes_back_cited_and_in_the_history() {
+        let ctx = egui::Context::default();
+        let mut app = ChatApp::default();
+        app.ready = true;
+        app.ask_docs = true;
+        app.docs_test_ready = Some(vec!["f1".into()]);
+        let io = Rc::new(Scripted(Default::default()));
+        app.docs_io = io.clone();
+        assert!(app.send(&ctx, "what is the refund window?"));
+        assert!(app.generating, "in flight until the events are pumped");
+        app.pump_docs(&ctx);
+        assert!(!app.generating && app.docs_run.is_none());
+        assert_eq!(io.0.borrow().as_slice(), ["Resolve", "Cards", "Model", "Search", "Model"]);
+        let reply = &app.transcript.last().unwrap().reply;
+        assert!(reply.done && reply.error.is_none());
+        assert_eq!(reply.citations[0].page, Some(2));
+        assert_eq!(app.history_messages().last().unwrap().content, "Refunds take 30 days.");
+    }
+
+    #[test]
+    fn documents_are_used_only_when_on_ready_and_not_an_attachment_or_swarm_turn() {
+        let mut app = ChatApp::default();
+        app.docs_test_ready = Some(vec!["f1".into()]);
+        assert!(!app.use_docs("q", &[], &[]), "off by default");
+        app.ask_docs = true;
+        assert!(app.use_docs("q", &[], &[]));
+        assert!(!app.use_docs("  ", &[], &[]));
+        assert!(!app.use_docs("q", &["changed".into()], &[]));
+        assert!(!app.use_docs("q", &[], &[Attachment::default()]));
+        app.ask_swarm = true;
+        assert!(!app.use_docs("q", &[], &[]));
+        app.ask_swarm = false;
+        app.docs_test_ready = Some(vec![]);
+        assert!(!app.use_docs("q", &[], &[]), "no ready file: ordinary chat");
+    }
+
+    #[test]
+    fn a_bridge_failure_is_the_turns_error_and_a_stopped_turn_ignores_late_replies() {
+        let ctx = egui::Context::default();
+        let mut app = ChatApp::default();
+        app.ready = true;
+        app.ask_docs = true;
+        app.docs_test_ready = Some(vec!["f1".into()]);
+        app.docs_io = Rc::new(docs_chat::NoDocsIo);
+        assert!(app.send(&ctx, "q"));
+        app.pump_docs(&ctx);
+        assert!(app.transcript.last().unwrap().reply.error.as_deref().unwrap().contains("WASM"));
+        assert!(!app.generating);
+
+        let io = Rc::new(Scripted(Default::default()));
+        app.docs_io = io;
+        assert!(app.send(&ctx, "again"));
+        app.cancel_docs();
+        app.pump_docs(&ctx); // the stale replies are dropped
+        let reply = &app.transcript.last().unwrap().reply;
+        assert_eq!(reply.error.as_deref(), Some("Stopped."));
+        assert!(reply.citations.is_empty() && !app.generating);
+    }
+
+    #[test]
+    fn documents_taken_by_the_panel_are_not_attached_as_text() {
+        let mut app = ChatApp::default();
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.dropped_files = vec![
+            egui::DroppedFile { name: "notes.txt".into(), bytes: Some(b"hello".to_vec().into()), ..Default::default() },
+            egui::DroppedFile { name: "sheet.xlsx".into(), bytes: Some(vec![1, 2].into()), ..Default::default() },
+        ];
+        let _ = ctx.run_ui(raw, |ui| app.take_dropped_files(ui.ctx(), &["sheet.xlsx".to_owned()]));
+        assert_eq!(app.pending_files.len(), 1);
+        assert_eq!(app.pending_files[0].name, "notes.txt");
+    }
+
+    #[test]
+    fn citation_chips_name_the_cell_page_or_section() {
+        let s = |r: Option<&str>, p, sec: Option<&str>| Source {
+            file: "f".into(),
+            name: "a.x".into(),
+            r#ref: r.map(Into::into),
+            page: p,
+            section: sec.map(Into::into),
+            block: None,
+        };
+        assert_eq!(docs_chat::chip_label(&s(Some("Sales!B2"), None, None)), "📊 a.x · Sales!B2");
+        assert_eq!(docs_chat::chip_label(&s(None, Some(3), None)), "📄 a.x · p. 3");
+        assert_eq!(docs_chat::chip_label(&s(None, None, Some("A > B"))), "📄 a.x · A > B");
+        assert_eq!(docs_chat::chip_label(&s(None, None, None)), "📄 a.x");
     }
 }
