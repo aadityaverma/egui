@@ -15,6 +15,7 @@ pub mod markdown;
 pub mod model;
 pub mod render;
 pub mod request;
+pub mod retrieve;
 pub mod stream;
 pub mod validate;
 
