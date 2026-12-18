@@ -79,15 +79,25 @@ struct LocalModel {
     /// Measured tokens/second from the last finished generation, carried out of
     /// the async task. `GenQueue` owns the arithmetic so it is not duplicated.
     rate: std::rc::Rc<std::cell::RefCell<crate::apps::llm::GenQueue>>,
+    /// Test-only hold: answers matching `failover me` stay pending until this
+    /// many milliseconds pass, so a peer-death E2E can kill the assignee.
+    hold_ms: u64,
+    tok_per_s: f32,
+    #[cfg(target_arch = "wasm32")]
+    held: std::rc::Rc<std::cell::RefCell<Vec<(TaskId, Completed, u64)>>>,
 }
 
 impl LocalModel {
-    fn new(test_mode: bool) -> Self {
+    fn new(test_mode: bool, hold_ms: u64, tok_per_s: f32) -> Self {
         Self {
             test_mode,
+            hold_ms,
+            tok_per_s,
             running: 0,
             rate: Default::default(),
             done: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            held: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             ready: std::rc::Rc::new(std::cell::Cell::new(
                 test_mode || cfg!(not(target_arch = "wasm32")),
             )),
@@ -183,6 +193,10 @@ impl Inference for LocalModel {
                         r#"{"action":"answer"}"#.to_string()
                     } else if prompt.contains("split test") {
                         r#"{"action":"split","subtasks":["part one","part two"]}"#.to_string()
+                    } else if prompt.contains("failover me") {
+                        // Answer-only route for the peer-death E2E: the root
+                        // must offer the whole task and reassign if the assignee dies.
+                        r#"{"action":"answer"}"#.to_string()
                     } else {
                         r#"{"action":"split","subtasks":["part one","part two"]}"#.to_string()
                     }
@@ -193,6 +207,18 @@ impl Inference for LocalModel {
                     format!("[stub] {answer}")
                 }
             };
+            if job == Job::Answer && self.hold_ms > 0 && prompt.contains("failover me") {
+                // Hold this answer so the E2E can kill the assignee before it
+                // finishes; the root should reassign instead of waiting.
+                let ready = web_sys::window()
+                    .and_then(|win| win.performance())
+                    .map(|p| p.now() as u64 + self.hold_ms)
+                    .unwrap_or(u64::MAX);
+                self.held
+                    .borrow_mut()
+                    .push((task_id.to_owned(), Completed::Text(text), ready));
+                return;
+            }
             if self.test_mode && job == Job::Answer {
                 // Emit the answer as token deltas so the UI/stream path is
                 // exercised without a model download. Route jobs stay whole.
@@ -283,6 +309,29 @@ impl Inference for LocalModel {
     #[cfg(target_arch = "wasm32")]
     fn poll_events(&mut self) -> Vec<(TaskId, InferenceEvent)> {
         let mut out = Vec::new();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let now = web_sys::window()
+                .and_then(|win| win.performance())
+                .map(|p| p.now() as u64)
+                .unwrap_or(u64::MAX);
+            let due: Vec<_> = {
+                let mut held = self.held.borrow_mut();
+                let mut due = Vec::new();
+                held.retain(|(task_id, done, ready)| {
+                    if *ready <= now {
+                        due.push((task_id.clone(), done.clone()));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                due
+            };
+            for (task_id, done) in due {
+                self.inbox.borrow_mut().push((task_id, done));
+            }
+        }
         let tokens = std::mem::take(&mut *self.tokens.borrow_mut());
         out.extend(
             tokens
@@ -331,7 +380,7 @@ impl Inference for LocalModel {
 
     fn tok_per_s(&self) -> f32 {
         if self.test_mode {
-            return 120.0;
+            return self.tok_per_s;
         }
         // Never advertise a speed that has not been measured.
         self.rate.borrow().tok_per_s().unwrap_or(0.0)
@@ -525,21 +574,39 @@ impl SwarmDemo {
         // Test mode injects a ready canned model so the transport/lease path can
         // be driven in a browser without downloading weights.
         let test_mode = Self::swarm_test_mode();
+        let search = Self::swarm_search();
         let mut agent = Agent::new(
             peer_id.clone(),
             self.nickname.clone(),
             // Must match what is actually loaded: peers route on this.
             super::llm::ModelConfig::default().model_id,
         );
-        if Self::swarm_test_mode() {
-            // Give background tabs room to answer before the lease expires.
-            super::swarm::agent::set_lease_ms(&mut agent, 60_000);
-            // Root-side planning: the root routes locally, then owns its
-            // children (or falls back to offering an answer-only task).
-            agent.set_plan_first(true);
+        if test_mode {
+            // Test/demo-only overrides: a short lease for failover E2E, and
+            // plan_first=0 to exercise the offer/assign path instead of the
+            // root planning locally.
+            let lease_ms = Self::url_param(&search, "lease_ms")
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(60_000);
+            super::swarm::agent::set_lease_ms(&mut agent, lease_ms);
+            let plan_first = Self::url_param(&search, "plan_first")
+                .map(|v| v != "0")
+                .unwrap_or(true);
+            if plan_first {
+                // Root-side planning: the root routes locally, then owns its
+                // children (or falls back to offering an answer-only task).
+                agent.set_plan_first(true);
+            }
         }
         self.agent = Some(agent);
-        self.model = Some(LocalModel::new(test_mode));
+        let hold_ms = Self::url_param(&search, "hold_ms")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let tok_per_s = Self::url_param(&search, "tok_per_s")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(120.0);
+        self.model = Some(LocalModel::new(test_mode, hold_ms, tok_per_s));
         let mut rungs = Rungs {
             hub_url: self.hub_url.clone(),
             relay_addr: self.relay_addr.clone(),
@@ -832,19 +899,21 @@ impl SwarmDemo {
         }
     }
 
-    fn swarm_test_mode() -> bool {
+    fn swarm_search() -> String {
         #[cfg(target_arch = "wasm32")]
         {
-            let Some(win) = web_sys::window() else {
-                return false;
-            };
-            let search = win.location().search().ok().unwrap_or_default();
-            search.split('&').any(|pair| pair == "test=1")
+            web_sys::window()
+                .and_then(|win| win.location().search().ok())
+                .unwrap_or_default()
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            false
+            String::new()
         }
+    }
+
+    fn swarm_test_mode() -> bool {
+        Self::swarm_search().split('&').any(|pair| pair == "test=1")
     }
 
     fn url_param<'a>(search: &'a str, key: &str) -> Option<String> {

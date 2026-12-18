@@ -773,19 +773,48 @@ impl Agent {
             .collect();
 
         for task_id in stale {
-            let (root_id, attempt, deadline, offered, text) = match self.pending.get_mut(&task_id) {
-                Some(p) => (
-                    p.root_id.clone(),
-                    p.attempt,
-                    p.deadline,
-                    p.offered.clone(),
-                    p.text.clone(),
-                ),
-                None => continue,
-            };
+            let (root_id, attempt, deadline, mut offered, text) =
+                match self.pending.get_mut(&task_id) {
+                    Some(p) => (
+                        p.root_id.clone(),
+                        p.attempt,
+                        p.deadline,
+                        p.offered.clone(),
+                        p.text.clone(),
+                    ),
+                    None => continue,
+                };
+            let previous = self.lease_plan.live(&task_id).map(|a| a.peer.clone());
             if let Some(lease) = self.lease_plan.live(&task_id) {
                 if lease.expires_ms <= now_ms {
                     self.lease_plan.release(&task_id);
+                }
+            }
+            // Do not immediately retry a peer whose lease lapsed when a
+            // strictly better offered peer exists. Merely preferring any
+            // alternative can reassign away from a live peer that was simply
+            // slow; a dead or overloaded peer is the case that needs the
+            // immediate retry avoided. If no peer is strictly better, fall
+            // back to the original offer so single-peer deployments retry.
+            if let Some(previous) = previous.as_deref() {
+                let previous_info = self.peers.get(previous);
+                let better: Vec<PeerId> = offered
+                    .iter()
+                    .filter(|p| *p != previous)
+                    .filter(|p| {
+                        let Some(prev) = previous_info else {
+                            return false;
+                        };
+                        let Some(alt) = self.peers.get(p) else {
+                            return false;
+                        };
+                        alt.tok_per_s > prev.tok_per_s
+                            || (alt.tok_per_s == prev.tok_per_s && alt.load < prev.load)
+                    })
+                    .cloned()
+                    .collect();
+                if !better.is_empty() {
+                    offered = better;
                 }
             }
             if attempt >= super::leases::MAX_ATTEMPTS || deadline <= now_ms {
