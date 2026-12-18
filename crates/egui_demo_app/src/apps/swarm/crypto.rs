@@ -18,7 +18,7 @@
 //!   `deadline`. `hops` and `path` are excluded because relays rewrite them.
 //! - Sealed kinds (by payload): Opine, Chunk, Call, Raw, Result, Token, Offer. These
 //!   carry prompts or answers. Clear: Hello (bootstraps keys), Close, Bid, Assign, Ack,
-//!   Renew, RenewAck, Reject (routing/control, no user content).
+//!   `Renew`, `RenewAck`, Reject (routing/control, no user content).
 //! - Order on the wire: seal, then sign (the signature covers ciphertext); decrypt only
 //!   after verification.
 
@@ -99,10 +99,11 @@ pub fn note_peer(peer: &PeerId, ed_pk: &[u8; 32]) {
     KNOWN.with(|k| {
         let (map, tick) = &mut *k.borrow_mut();
         *tick += 1;
-        if map.len() >= MAX_KNOWN && !map.contains_key(peer) {
-            if let Some(old) = map.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| k.clone()) {
-                map.remove(&old);
-            }
+        if let (true, Some(old)) = (
+            map.len() >= MAX_KNOWN && !map.contains_key(peer),
+            map.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| k.clone()),
+        ) {
+            map.remove(&old);
         }
         map.insert(peer.clone(), (*ed_pk, *tick));
     });
