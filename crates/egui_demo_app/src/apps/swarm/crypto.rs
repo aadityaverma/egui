@@ -14,8 +14,8 @@
 //!   as AAD). CK is wrapped per recipient under
 //!   HKDF-SHA256(ECDH(sender, recipient), salt = nonce, info = domain||sender||recipient),
 //!   AAD = header || recipient. Targeted = a one-entry recipient list.
-//! - Header AAD covers msg_id, task_id, root_id, kind, origin, target, max_hops and
-//!   deadline. `hops` and `path` are excluded because relays rewrite them.
+//! - Header AAD covers `msg_id`, `task_id`, `root_id`, `kind`, `origin`, `target`, `max_hops` and
+//!   `deadline`. `hops` and `path` are excluded because relays rewrite them.
 //! - Sealed kinds (by payload): Opine, Chunk, Call, Raw, Result, Token, Offer. These
 //!   carry prompts or answers. Clear: Hello (bootstraps keys), Close, Bid, Assign, Ack,
 //!   Renew, RenewAck, Reject (routing/control, no user content).
