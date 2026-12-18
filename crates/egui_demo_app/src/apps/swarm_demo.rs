@@ -1554,6 +1554,7 @@ impl SwarmDemo {
             "dropped_unsigned": super::swarm::identity::wire::stats().0,
             "dropped_forged": super::swarm::identity::wire::stats().1,
             "dropped_undecryptable": super::swarm::crypto::stats().dropped_undecryptable,
+            "dropped_foreign_close": core.agent.as_ref().map_or(0, |a| a.foreign_closes_dropped()),
             "sealed": super::swarm::crypto::stats().sealed,
             "opened": super::swarm::crypto::stats().opened,
             "sealed_required": cfg!(feature = "swarm-sealed"),

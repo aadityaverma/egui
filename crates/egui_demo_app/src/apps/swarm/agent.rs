@@ -257,6 +257,14 @@ pub struct Agent {
     deferred: Vec<(u64, Envelope)>,
     seen_msgs: SeenMsgs,
     closed_roots: std::collections::HashSet<TaskId>,
+    /// Who started each root, from the first Task or Offer seen for it. Only
+    /// that peer may close the root: anyone else in a shared room could
+    /// otherwise end tasks that are not theirs.
+    root_owners: std::collections::HashMap<TaskId, PeerId>,
+    /// A Close that arrived before any Task for its root (transports reorder):
+    /// held until the owner is known, then applied only if it came from them.
+    early_closes: std::collections::HashMap<TaskId, PeerId>,
+    foreign_closes_dropped: u64,
     /// `None` until the first gossip: a peer must announce itself immediately,
     /// not one full interval after it starts.
     last_hello_ms: Option<u64>,
@@ -359,6 +367,9 @@ impl Agent {
             deferred: Vec::new(),
             seen_msgs: SeenMsgs::default(),
             closed_roots: std::collections::HashSet::new(),
+            root_owners: std::collections::HashMap::new(),
+            early_closes: std::collections::HashMap::new(),
+            foreign_closes_dropped: 0,
             last_hello_ms: None,
             counter: 0,
             declines: Vec::new(),
@@ -426,6 +437,40 @@ impl Agent {
 
     pub fn root(&self, root_id: &str) -> Option<&RootTracker> {
         self.roots.iter().find(|r| r.root_id == root_id)
+    }
+
+    /// Close envelopes ignored because they did not come from the root's owner.
+    pub fn foreign_closes_dropped(&self) -> u64 {
+        self.foreign_closes_dropped
+    }
+
+    /// The peer allowed to close `root_id`, if known: ourselves for our own
+    /// roots, else whoever the first Task or Offer for it named as its start.
+    fn root_owner(&self, root_id: &str) -> Option<&PeerId> {
+        if self.roots.iter().any(|r| r.root_id == root_id) {
+            return Some(&self.peer_id);
+        }
+        self.root_owners.get(root_id)
+    }
+
+    fn learn_root_owner(&mut self, env: &Envelope) {
+        if !matches!(env.kind, Kind::Task | Kind::Offer)
+            || self.root_owners.contains_key(&env.root_id)
+        {
+            return;
+        }
+        let owner = env.path.first().unwrap_or(&env.origin).clone();
+        if self.root_owners.len() >= 4096 {
+            self.root_owners.clear();
+        }
+        if let Some(closer) = self.early_closes.remove(&env.root_id) {
+            if closer == owner {
+                self.closed_roots.insert(env.root_id.clone());
+            } else {
+                self.foreign_closes_dropped += 1;
+            }
+        }
+        self.root_owners.insert(env.root_id.clone(), owner);
     }
 
     pub fn in_flight(&self) -> &[InFlight] {
@@ -1386,6 +1431,8 @@ impl Agent {
             return Vec::new();
         }
 
+        self.learn_root_owner(&env);
+
         match env.kind {
             Kind::Hello => {
                 self.peers.observe(&env, now_ms);
@@ -1393,6 +1440,20 @@ impl Agent {
             }
 
             Kind::Close => {
+                match self.root_owner(&env.root_id) {
+                    Some(owner) if owner == &env.origin => {}
+                    Some(_) => {
+                        self.foreign_closes_dropped += 1;
+                        return Vec::new();
+                    }
+                    None => {
+                        if self.early_closes.len() >= 1024 {
+                            self.early_closes.clear();
+                        }
+                        self.early_closes.insert(env.root_id.clone(), env.origin.clone());
+                        return Vec::new();
+                    }
+                }
                 let mut actions = Vec::new();
                 // If this peer was aggregating children, send what it has
                 // before dropping the fan-out; the root can show a partial.
@@ -2738,6 +2799,64 @@ mod tests {
             agent.in_flight().is_empty(),
             "late task for closed root ignored"
         );
+    }
+
+    fn close_from(origin: &str) -> Envelope {
+        Envelope {
+            msg_id: format!("c-{origin}"),
+            task_id: "r-remote".into(),
+            root_id: "r-remote".into(),
+            kind: Kind::Close,
+            origin: origin.into(),
+            target: None,
+            hops: 0,
+            max_hops: 0,
+            deadline: u64::MAX,
+            path: vec![],
+            payload: Payload::Close {
+                reason: CloseReason::Cancelled,
+            },
+        }
+    }
+
+    #[test]
+    fn close_from_a_peer_that_does_not_own_the_root_is_ignored() {
+        let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
+        let mut model = ScriptedModel::ready(vec![r#"{"action":"answer"}"#]);
+        agent.on_envelope(incoming_task("them", Some("me"), 0), &mut model, 0, 0.0);
+        assert_eq!(agent.in_flight().len(), 1);
+
+        let out = agent.on_envelope(close_from("stranger"), &mut model, 1, 0.0);
+        assert!(out.is_empty(), "no Closed action for a stranger's close");
+        assert_eq!(agent.in_flight().len(), 1, "work keeps running");
+        assert_eq!(agent.foreign_closes_dropped(), 1);
+
+        agent.on_envelope(close_from("them"), &mut model, 2, 0.0);
+        assert!(agent.in_flight().is_empty(), "the owner can still close it");
+    }
+
+    #[test]
+    fn early_close_from_a_stranger_does_not_block_the_task() {
+        let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
+        let mut model = ScriptedModel::ready(vec![r#"{"action":"answer"}"#]);
+        agent.on_envelope(close_from("stranger"), &mut model, 0, 0.0);
+        agent.on_envelope(incoming_task("them", Some("me"), 0), &mut model, 1, 0.0);
+        assert_eq!(agent.in_flight().len(), 1, "task still runs");
+        assert_eq!(agent.foreign_closes_dropped(), 1);
+    }
+
+    #[test]
+    fn nobody_else_can_close_my_own_root() {
+        let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
+        agent.submit("q".into(), None, 0);
+        let root_id = agent.roots.last().expect("root").root_id.clone();
+        let mut model = ScriptedModel::ready(vec![]);
+        let mut close = close_from("stranger");
+        close.root_id = root_id.clone();
+        close.task_id = root_id;
+        let out = agent.on_envelope(close, &mut model, 1, 0.0);
+        assert!(out.is_empty());
+        assert_eq!(agent.foreign_closes_dropped(), 1);
     }
 
     #[test]
