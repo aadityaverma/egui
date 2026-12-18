@@ -51,6 +51,16 @@ pub fn strip(text: &str) -> (bool, &str) {
     }
 }
 
+/// `text` as a person should read it: the wire marker (and the blank after it)
+/// removed. Use this for anything shown in the UI; never for what goes on the wire.
+pub fn for_display(text: &str) -> &str {
+    let t = text.trim_start();
+    match t.strip_prefix(FILES_MARKER.trim_end()) {
+        Some(rest) => rest.trim_start(),
+        None => text,
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SharedFile {
@@ -390,6 +400,19 @@ mod tests {
         // One shared term out of four is below the coverage threshold.
         assert!(l.ground("zeppelin quantum chromodynamics lattice").is_none());
         assert!(FileLibrary::default().ground("zeppelin").is_none());
+    }
+
+    #[test]
+    fn for_display_hides_the_marker_but_the_wire_text_keeps_it() {
+        let wire = mark("what is the budget?");
+        assert!(wire.starts_with(FILES_MARKER));
+        assert_eq!(for_display(&wire), "what is the budget?");
+        assert_eq!(for_display("plain question"), "plain question");
+        assert_eq!(for_display("[[swarm:files]]   spaced"), "spaced");
+        assert_eq!(for_display("[[swarm:files]]"), "");
+        // Only a leading marker is a marker.
+        assert_eq!(for_display("a [[swarm:files]] b"), "a [[swarm:files]] b");
+        assert!(!for_display(&wire).contains("swarm:files"));
     }
 
     #[test]

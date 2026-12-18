@@ -70,6 +70,17 @@ enum ShowKind {
     Answer(String),
 }
 
+/// Shown to the user (via the local-model fallback) when every peer replied
+/// that its shared files had nothing relevant.
+pub const NOTHING_RELEVANT_WHY: &str =
+    "no peer found anything relevant in its shared files";
+
+/// The sentinel a peer sends when it has no relevant private file. It is a
+/// wire value for the vote, not an answer a person should read.
+fn is_no_relevant(text: &str) -> bool {
+    text.trim() == super::swarm::files::NO_RELEVANT
+}
+
 fn classify_show(text: &str) -> ShowKind {
     let t = text.trim();
     if t.starts_with("(delegated") || t.starts_with("(fan-out") {
@@ -142,10 +153,13 @@ impl ChatSwarmState {
             Action::Partial {
                 root_id, by, text, ..
             } if self.ours(root_id) => {
-                // `text` is cumulative: replace, never append.
-                self.text.clone_from(text);
-                self.by = Some(short(by));
-                self.phase = Phase::Streaming;
+                // `text` is cumulative: replace, never append. A "nothing
+                // relevant" sentinel is not shown, even briefly.
+                if !is_no_relevant(text) {
+                    self.text.clone_from(text);
+                    self.by = Some(short(by));
+                    self.phase = Phase::Streaming;
+                }
                 self.last_progress_ms = now_ms;
             }
             Action::Show {
@@ -160,6 +174,9 @@ impl ChatSwarmState {
                 }
                 // A sub-task's result: shown as progress, the root's own
                 // result (or the close) finishes the turn.
+                ShowKind::Answer(answer) if is_no_relevant(&answer) => {
+                    self.last_progress_ms = now_ms;
+                }
                 ShowKind::Answer(answer) => {
                     self.text = answer;
                     self.by = Some(short(by));
@@ -198,6 +215,14 @@ impl ChatSwarmState {
     }
 
     fn finish(&mut self, text: String, by: Option<String>, now_ms: u64) {
+        if is_no_relevant(&text) {
+            // Every peer said it has nothing relevant: that is not an answer.
+            // Fall back to the local model (or, with none ready, a plain
+            // human explanation) instead of showing the sentinel.
+            self.text.clear();
+            self.fail(NOTHING_RELEVANT_WHY.to_owned());
+            return;
+        }
         self.text = text;
         if by.is_some() {
             self.by = by;
@@ -785,6 +810,41 @@ mod tests {
         ] });
         assert!(!board.on_wire_from("mallory", sync));
         assert_eq!(board.get("w1").unwrap().tally(), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_nothing_relevant_result_falls_back_instead_of_showing_the_sentinel() {
+        use crate::apps::swarm::files::NO_RELEVANT;
+        // Direct root result.
+        let mut s = started();
+        let v = s.apply(&show("r1", "r1", "abcd1234", NO_RELEVANT), 1);
+        assert!(v.fallback && !v.finished);
+        assert!(v.text.is_empty(), "{:?}", v.text);
+        assert_eq!(v.error.as_deref(), Some(NOTHING_RELEVANT_WHY));
+        // Wrapped by the aggregator.
+        let mut s = started();
+        let wrapped = format!("(aggregated: {NO_RELEVANT})");
+        assert!(s.apply(&show("r1", "r1", "abcd1234", &wrapped), 1).fallback);
+        // The merged vote of all-sentinel replies.
+        let mut s = started();
+        let merged = Action::Merged {
+            root_id: "r1".into(),
+            reply: NO_RELEVANT.into(),
+            agreement: "1/1 agree".into(),
+            voters: 1,
+        };
+        let v = s.apply(&merged, 1);
+        assert!(v.fallback && !v.text.contains("nothing relevant"));
+        // A sentinel partial or sub-task result is never shown as progress.
+        let mut s = started();
+        let v = s.apply(&partial("r1", "abcd1234", NO_RELEVANT), 1);
+        assert!(v.text.is_empty() && !v.fallback);
+        let v = s.apply(&show("r1", "sub", "abcd1234", NO_RELEVANT), 2);
+        assert!(v.text.is_empty() && !v.fallback);
+        // A real answer is untouched.
+        let mut s = started();
+        let v = s.apply(&show("r1", "r1", "abcd1234", "Fees are 0.26 percent."), 1);
+        assert!(v.finished && !v.fallback && v.text == "Fees are 0.26 percent.");
     }
 
     #[test]

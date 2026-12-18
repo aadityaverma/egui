@@ -2066,6 +2066,28 @@ mod tests {
     }
 
     #[test]
+    fn nothing_relevant_without_a_local_model_gives_a_human_message() {
+        let mut app = ChatApp::default();
+        app.transcript.push(Turn {
+            typed: "q".into(),
+            changes: Vec::new(),
+            sent: "q".into(),
+            attachments: Vec::new(),
+            user_pinned: false,
+            reply: Reply::pending(false),
+        });
+        app.ready = false;
+        app.generating = true;
+        let ctx = egui::Context::default();
+        app.fall_back_to_local(&ctx, "{}", false, crate::apps::chat_swarm::NOTHING_RELEVANT_WHY);
+        let reply = &app.transcript[0].reply;
+        let err = reply.error.as_deref().expect("a clear message, not the sentinel");
+        assert!(err.contains("no peer found anything relevant"), "{err}");
+        assert!(!err.contains(crate::apps::swarm::files::NO_RELEVANT), "{err}");
+        assert!(reply.done && !app.generating);
+    }
+
+    #[test]
     fn loaded_model_json_parses() {
         assert_eq!(
             parse_loaded(r#"{"engine":"webllm","model":"X-MLC"}"#),

@@ -1297,6 +1297,8 @@ impl SwarmDemo {
             Payload::Call { cap, args } => format!("{cap:?}: {args}"),
             _ => String::new(),
         };
+        // The wire text may carry the private-files marker; a person must not see it.
+        let label = super::swarm::files::for_display(&label);
         tree.push(TaskNode {
             root_id: env.root_id.clone(),
             task_id: env.task_id.clone(),
@@ -1350,7 +1352,7 @@ impl SwarmDemo {
         };
         let node = Self::task_node(tree, &env.root_id, &env.task_id);
         if node.label.is_empty() {
-            node.label = text.chars().take(60).collect();
+            node.label = super::swarm::files::for_display(text).chars().take(60).collect();
         }
         if *attempt > node.attempt {
             node.event = if node.attempt > 0 {
@@ -2385,5 +2387,65 @@ mod session_tests {
         core.borrow_mut().pump(5);
         assert!(!core.borrow().is_started());
         assert_eq!(core.borrow_mut().health().1.as_deref(), Some("not connected"));
+    }
+}
+
+#[cfg(test)]
+mod marker_label_tests {
+    use super::*;
+    use crate::apps::swarm::files;
+    use crate::apps::swarm::proto::{Envelope, Kind, Payload};
+
+    fn task(payload: Payload, kind: Kind) -> Envelope {
+        Envelope {
+            msg_id: "m1".into(),
+            task_id: "t1".into(),
+            root_id: "root".into(),
+            kind,
+            origin: "root".into(),
+            target: None,
+            hops: 0,
+            max_hops: 4,
+            deadline: u64::MAX,
+            path: vec!["root".into()],
+            payload,
+        }
+    }
+
+    #[test]
+    fn a_private_files_task_label_never_shows_the_marker() {
+        let wire = files::mark("what was the zeppelin maintenance budget?");
+        let env = task(Payload::Opine { topic: wire.clone() }, Kind::Task);
+        let mut tree = Vec::new();
+        SwarmDemo::note_publish(&mut tree, &env);
+        assert_eq!(tree[0].label, "what was the zeppelin maintenance budget?");
+        // The wire text is untouched.
+        assert!(matches!(&env.payload, Payload::Opine { topic } if topic == &wire));
+    }
+
+    #[test]
+    fn the_marker_does_not_eat_into_the_label_length() {
+        let long = "x".repeat(100);
+        let env = task(Payload::Opine { topic: files::mark(&long) }, Kind::Task);
+        let mut tree = Vec::new();
+        SwarmDemo::note_publish(&mut tree, &env);
+        assert_eq!(tree[0].label, "x".repeat(60));
+    }
+
+    #[test]
+    fn an_offer_label_never_shows_the_marker_either() {
+        let env = task(
+            Payload::Offer {
+                text: files::mark("budget?"),
+                caps: vec![],
+                max_ctx: 0,
+                deadline: u64::MAX,
+                attempt: 1,
+            },
+            Kind::Offer,
+        );
+        let mut tree = Vec::new();
+        SwarmDemo::note_offer(&mut tree, &env);
+        assert_eq!(tree[0].label, "budget?");
     }
 }
