@@ -24,6 +24,8 @@ pub mod libp2p_relay;
 // web-sys RTC bindings exist only on the web target.
 pub mod proto;
 pub mod stream;
+#[cfg(target_arch = "wasm32")]
+pub mod ticker;
 pub mod transport;
 #[cfg(target_arch = "wasm32")]
 pub mod webrtc_mesh;

@@ -12,6 +12,7 @@ use super::swarm::{
     transport::{SwarmTransport, TransportHealth, TransportKind, WsHub, default_hub_url},
 };
 use serde::{Deserialize, Serialize};
+use std::{cell::RefCell, rc::Rc};
 
 /// One chat window on the demo screen.
 #[derive(Clone, Deserialize, Serialize)]
@@ -47,6 +48,9 @@ struct TaskNode {
     assignee: Option<String>,
     attempt: u32,
     lease_expires_ms: Option<u64>,
+    /// Length of one lease grant, so a renewal can be re-based on the local
+    /// clock instead of trusting the root's clock.
+    lease_len_ms: u64,
     event: String,
     state: NodeState,
 }
@@ -454,23 +458,13 @@ pub struct SwarmDemo {
     #[serde(skip)]
     selected: Option<usize>,
     #[serde(skip)]
-    agent: Option<Agent>,
-    #[serde(skip)]
-    model: Option<LocalModel>,
-    #[serde(skip)]
-    chain: Option<Chain>,
-    #[serde(skip)]
-    rungs: Option<Rungs>,
-    #[serde(skip)]
-    tree: Vec<TaskNode>,
-    #[serde(skip)]
-    status: String,
+    core: Rc<RefCell<Core>>,
     #[serde(skip)]
     started_at_ms: f64,
+    /// Keeps the web timer alive (dropping it stops the interval).
+    #[cfg(target_arch = "wasm32")]
     #[serde(skip)]
-    jitter: f32,
-    #[serde(skip)]
-    last_now_ms: u64,
+    ticker: Option<super::swarm::ticker::Ticker>,
     #[cfg(target_arch = "wasm32")]
     debug_last_time: f64,
     #[serde(skip)]
@@ -495,15 +489,14 @@ impl Default for SwarmDemo {
             }],
             next_session_id: 2,
             selected: Some(0),
-            agent: None,
-            model: None,
-            chain: None,
-            rungs: None,
-            tree: Vec::new(),
-            status: "not connected".to_owned(),
+            core: Rc::new(RefCell::new(Core {
+                status: "not connected".to_owned(),
+                jitter: 0.37,
+                ..Core::default()
+            })),
             started_at_ms: 0.0,
-            jitter: 0.37,
-            last_now_ms: 0,
+            #[cfg(target_arch = "wasm32")]
+            ticker: None,
             #[cfg(target_arch = "wasm32")]
             debug_last_time: 0.0,
             last_cmd: String::new(),
@@ -563,65 +556,71 @@ fn persistent_peer_id() -> String {
     }
 }
 
-impl SwarmDemo {
-    fn now_ms(&self, ctx: &egui::Context) -> u64 {
-        // egui's monotonic time, offset so the value is a plausible clock.
-        (self.started_at_ms + ctx.input(|i| i.time) * 1000.0) as u64
-    }
+/// Value of query parameter `key` in a `location.search`-style string, with or
+/// without the leading `?`. Percent-escapes and `+` are decoded. The first
+/// occurrence wins; a bare `key` with no `=` yields `Some("")`.
+fn query_param(search: &str, key: &str) -> Option<String> {
+    search
+        .strip_prefix('?')
+        .unwrap_or(search)
+        .split('&')
+        .find_map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (k == key).then(|| percent_decode(v))
+        })
+}
 
-    fn connect(&mut self) {
-        let peer_id = persistent_peer_id();
-        // Test mode injects a ready canned model so the transport/lease path can
-        // be driven in a browser without downloading weights.
-        let test_mode = Self::swarm_test_mode();
-        let search = Self::swarm_search();
-        let mut agent = Agent::new(
-            peer_id.clone(),
-            self.nickname.clone(),
-            // Must match what is actually loaded: peers route on this.
-            super::llm::ModelConfig::default().model_id,
-        );
-        if test_mode {
-            // Test/demo-only overrides: a short lease for failover E2E, and
-            // plan_first=0 to exercise the offer/assign path instead of the
-            // root planning locally.
-            let lease_ms = Self::url_param(&search, "lease_ms")
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(60_000);
-            super::swarm::agent::set_lease_ms(&mut agent, lease_ms);
-            let plan_first = Self::url_param(&search, "plan_first")
-                .map(|v| v != "0")
-                .unwrap_or(true);
-            if plan_first {
-                // Root-side planning: the root routes locally, then owns its
-                // children (or falls back to offering an answer-only task).
-                agent.set_plan_first(true);
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(byte);
+                i += 3;
+                continue;
             }
         }
-        self.agent = Some(agent);
-        let hold_ms = Self::url_param(&search, "hold_ms")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        let tok_per_s = Self::url_param(&search, "tok_per_s")
-            .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(120.0);
-        self.model = Some(LocalModel::new(test_mode, hold_ms, tok_per_s));
-        let mut rungs = Rungs {
-            hub_url: self.hub_url.clone(),
-            relay_addr: self.relay_addr.clone(),
-            signal_url: self.signal_url.clone(),
-            peer_id: peer_id.clone(),
-        };
-        self.chain = Some(Chain::start_at(self.start_kind, &mut rungs));
-        self.rungs = Some(rungs);
-        self.status = "connecting".to_owned();
+        out.push(bytes[i]);
+        i += 1;
     }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
-    /// Advance the swarm one frame.
-    fn pump(&mut self, ctx: &egui::Context) {
-        let now = self.now_ms(ctx);
+/// The timer skips a tick when the frame loop pumped this recently.
+#[cfg(target_arch = "wasm32")]
+const TIMER_MIN_GAP_MS: u64 = 200;
+
+/// Everything the swarm needs to make progress without the UI. Shared
+/// (`Rc<RefCell>`) between the egui frame and the web timer.
+#[derive(Default)]
+struct Core {
+    agent: Option<Agent>,
+    model: Option<LocalModel>,
+    chain: Option<Chain>,
+    rungs: Option<Rungs>,
+    tree: Vec<TaskNode>,
+    status: String,
+    jitter: f32,
+    last_now_ms: u64,
+    last_tick_ms: u64,
+    /// Log lines for session windows, drained by the UI.
+    events: Vec<(TaskId, Line)>,
+}
+
+impl Core {
+    /// Advance the swarm once. Called from the UI frame and, on the web, from
+    /// a timer that keeps running while the tab is hidden.
+    fn pump(&mut self, now: u64) {
         self.last_now_ms = now;
+        self.last_tick_ms = now;
         let (Some(agent), Some(model), Some(chain), Some(rungs)) = (
             self.agent.as_mut(),
             self.model.as_mut(),
@@ -641,9 +640,10 @@ impl SwarmDemo {
         for env in transport.drain() {
             // Record inbound tasks/offers too, not just ones we publish: otherwise a
             // peer doing all the work shows an empty task tree.
-            Self::note_publish(&mut self.tree, &env);
-            Self::note_offer(&mut self.tree, &env);
-            Self::note_assign(&mut self.tree, &env, now);
+            SwarmDemo::note_publish(&mut self.tree, &env);
+            SwarmDemo::note_offer(&mut self.tree, &env);
+            SwarmDemo::note_assign(&mut self.tree, &env, now);
+            SwarmDemo::note_renew(&mut self.tree, &env, now);
             actions.extend(agent.on_envelope(env, model, now, self.jitter));
         }
         actions.extend(agent.tick(model, now));
@@ -651,9 +651,10 @@ impl SwarmDemo {
         for action in actions {
             match action {
                 Action::Publish(env) => {
-                    Self::note_publish(&mut self.tree, &env);
-                    Self::note_offer(&mut self.tree, &env);
-                    Self::note_assign(&mut self.tree, &env, now);
+                    SwarmDemo::note_publish(&mut self.tree, &env);
+                    SwarmDemo::note_offer(&mut self.tree, &env);
+                    SwarmDemo::note_assign(&mut self.tree, &env, now);
+                    SwarmDemo::note_renew(&mut self.tree, &env, now);
                     transport.publish(&env);
                 }
                 Action::Show {
@@ -662,7 +663,7 @@ impl SwarmDemo {
                     by,
                     text,
                 } => {
-                    Self::note_result(&mut self.tree, &task_id, &by);
+                    SwarmDemo::note_result(&mut self.tree, &task_id, &by);
                     let final_line = Line {
                         who: short(&by),
                         text: text.clone(),
@@ -670,13 +671,9 @@ impl SwarmDemo {
                         task_id: Some(task_id.clone()),
                         partial: false,
                     };
-                    for session in &mut self.sessions {
-                        if session.root_id.as_deref() == Some(root_id.as_str()) {
-                            // Keep the partial lines visible: the final is a
-                            // separate line, not a replacement for the stream.
-                            session.log.push(final_line.clone());
-                        }
-                    }
+                    // Keep the partial lines visible: the final is a
+                    // separate line, not a replacement for the stream.
+                    self.events.push((root_id, final_line));
                 }
                 Action::Partial {
                     root_id,
@@ -684,40 +681,35 @@ impl SwarmDemo {
                     by,
                     text,
                 } => {
-                    if let Some(session) = self
-                        .sessions
-                        .iter_mut()
-                        .find(|s| s.root_id.as_deref() == Some(root_id.as_str()))
-                    {
-                        let partial = Line {
-                            who: short(&by),
-                            text: text.clone(),
-                            local: by == agent.peer_id,
-                            task_id: Some(task_id.clone()),
-                            partial: true,
-                        };
-                        // Append every partial instead of rewriting the last
-                        // one, so the UI keeps the partial lines on screen.
-                        session.log.push(partial);
-                    }
+                    // Append every partial instead of rewriting the last
+                    // one, so the UI keeps the partial lines on screen.
+                    let partial = Line {
+                        who: short(&by),
+                        text: text.clone(),
+                        local: by == agent.peer_id,
+                        task_id: Some(task_id.clone()),
+                        partial: true,
+                    };
+                    self.events.push((root_id, partial));
                 }
                 Action::Closed { root_id, reason } => {
                     for node in &mut self.tree {
                         if node.root_id == root_id {
                             node.state = NodeState::Closed(reason);
+                            // A closed task has no live lease to count down.
+                            node.lease_expires_ms = None;
                         }
                     }
-                    for session in &mut self.sessions {
-                        if session.root_id.as_deref() == Some(root_id.as_str()) {
-                            session.log.push(Line {
-                                who: "swarm".to_owned(),
-                                text: format!("— closed: {reason:?}"),
-                                local: false,
-                                task_id: None,
-                                partial: false,
-                            });
-                        }
-                    }
+                    self.events.push((
+                        root_id,
+                        Line {
+                            who: "swarm".to_owned(),
+                            text: format!("— closed: {reason:?}"),
+                            local: false,
+                            task_id: None,
+                            partial: false,
+                        },
+                    ));
                 }
             }
         }
@@ -751,9 +743,121 @@ impl SwarmDemo {
                 .join(" | ");
             self.status = format!("{} — tried {trail}", self.status);
         }
+    }
+}
 
+impl SwarmDemo {
+    fn now_ms(&self, ctx: &egui::Context) -> u64 {
+        #[cfg(target_arch = "wasm32")]
+        {
+            // Wall clock: shared with the frame-independent timer, which has no
+            // egui context to read a time from.
+            let _ = ctx;
+            return js_sys::Date::now() as u64;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // egui's monotonic time, offset so the value is a plausible clock.
+            (self.started_at_ms + ctx.input(|i| i.time) * 1000.0) as u64
+        }
+    }
+
+    fn connect(&mut self) {
+        let peer_id = persistent_peer_id();
+        // Test mode injects a ready canned model so the transport/lease path can
+        // be driven in a browser without downloading weights.
+        let test_mode = Self::swarm_test_mode();
+        let search = Self::swarm_search();
+        let mut agent = Agent::new(
+            peer_id.clone(),
+            self.nickname.clone(),
+            // Must match what is actually loaded: peers route on this.
+            super::llm::ModelConfig::default().model_id,
+        );
+        if test_mode {
+            // Test/demo-only overrides: a short lease for failover E2E, and
+            // plan_first=0 to exercise the offer/assign path instead of the
+            // root planning locally.
+            let lease_ms = query_param(&search, "lease_ms")
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(60_000);
+            super::swarm::agent::set_lease_ms(&mut agent, lease_ms);
+            let plan_first = query_param(&search, "plan_first")
+                .map(|v| v != "0")
+                .unwrap_or(true);
+            if plan_first {
+                // Root-side planning: the root routes locally, then owns its
+                // children (or falls back to offering an answer-only task).
+                agent.set_plan_first(true);
+            }
+        }
+        let hold_ms = query_param(&search, "hold_ms")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let tok_per_s = query_param(&search, "tok_per_s")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(120.0);
+        let model = LocalModel::new(test_mode, hold_ms, tok_per_s);
+        let mut rungs = Rungs {
+            hub_url: self.hub_url.clone(),
+            relay_addr: self.relay_addr.clone(),
+            signal_url: self.signal_url.clone(),
+            peer_id: peer_id.clone(),
+        };
+        {
+            let mut core = self.core.borrow_mut();
+            core.agent = Some(agent);
+            core.model = Some(model);
+            core.chain = Some(Chain::start_at(self.start_kind, &mut rungs));
+            core.rungs = Some(rungs);
+            core.status = "connecting".to_owned();
+        }
+        self.start_ticker();
+    }
+
+    /// Start the frame-independent timer (web only; a no-op elsewhere).
+    ///
+    /// Hidden tabs get no animation frames, so without this the agent stops
+    /// renewing leases and streaming tokens as soon as the tab is backgrounded.
+    fn start_ticker(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if self.ticker.is_none() {
+            let core = Rc::clone(&self.core);
+            self.ticker = super::swarm::ticker::Ticker::start(250, move || {
+                // The UI may be mid-frame (borrow held): then it is ticking
+                // anyway. Skip if a frame ticked very recently too.
+                let Ok(mut core) = core.try_borrow_mut() else {
+                    return;
+                };
+                let now = js_sys::Date::now() as u64;
+                if core.agent.is_some() && now.saturating_sub(core.last_tick_ms) >= TIMER_MIN_GAP_MS
+                {
+                    core.pump(now);
+                }
+            });
+        }
+    }
+
+    fn pump(&mut self, ctx: &egui::Context) {
+        let now = self.now_ms(ctx);
+        self.core.borrow_mut().pump(now);
+        self.drain_events();
         // Keep gossip and generation flowing without user input.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
+    /// Move log lines produced by the (possibly timer-driven) core into the
+    /// session windows.
+    fn drain_events(&mut self) {
+        let events = std::mem::take(&mut self.core.borrow_mut().events);
+        for (root_id, line) in events {
+            for session in &mut self.sessions {
+                if session.root_id.as_deref() == Some(root_id.as_str()) {
+                    session.log.push(line.clone());
+                }
+            }
+        }
     }
 
     fn note_publish(tree: &mut Vec<TaskNode>, env: &Envelope) {
@@ -782,6 +886,7 @@ impl SwarmDemo {
             assignee: None,
             attempt: 0,
             lease_expires_ms: None,
+            lease_len_ms: 0,
             event: String::new(),
             state: NodeState::Pending,
         });
@@ -807,6 +912,7 @@ impl SwarmDemo {
                     assignee: None,
                     attempt: 0,
                     lease_expires_ms: None,
+                    lease_len_ms: 0,
                     event: String::new(),
                     state: NodeState::Pending,
                 });
@@ -846,6 +952,7 @@ impl SwarmDemo {
         let node = Self::task_node(tree, &env.root_id, &env.task_id);
         node.assignee = Some(short(&assignee).to_owned());
         node.attempt = *attempt;
+        node.lease_len_ms = *lease_ms;
         node.lease_expires_ms = Some(now_ms.saturating_add(*lease_ms));
         node.event = format!("assigned attempt {attempt} to {}", short(&assignee));
         if !matches!(node.state, NodeState::Closed(_)) {
@@ -853,11 +960,40 @@ impl SwarmDemo {
         }
     }
 
+    /// A `RenewAck` extends the lease of the current attempt. The root's
+    /// `expires_ms` is on the root's clock, so when the grant length is known
+    /// the deadline is re-based on ours.
+    fn note_renew(tree: &mut [TaskNode], env: &Envelope, now_ms: u64) {
+        let Payload::RenewAck {
+            task_id,
+            attempt,
+            expires_ms,
+        } = &env.payload
+        else {
+            return;
+        };
+        let Some(node) = tree
+            .iter_mut()
+            .find(|n| n.root_id == env.root_id && n.task_id == *task_id)
+        else {
+            return;
+        };
+        if node.state != NodeState::Pending || node.attempt != *attempt {
+            return;
+        }
+        node.lease_expires_ms = Some(if node.lease_len_ms > 0 {
+            now_ms.saturating_add(node.lease_len_ms)
+        } else {
+            *expires_ms
+        });
+    }
+
     fn note_result(tree: &mut [TaskNode], task_id: &str, by: &str) {
         if let Some(node) = tree.iter_mut().find(|n| n.task_id == task_id) {
             node.by = Some(short(by));
             if node.state == NodeState::Pending {
                 node.state = NodeState::Answered;
+                node.lease_expires_ms = None;
             }
         }
     }
@@ -873,7 +1009,13 @@ impl SwarmDemo {
         let mention = parts.next().unwrap_or_default();
         let rest = parts.next().unwrap_or_default().to_owned();
 
-        match self.agent.as_ref().and_then(|a| a.peers.resolve(mention)) {
+        match self
+            .core
+            .borrow()
+            .agent
+            .as_ref()
+            .and_then(|a| a.peers.resolve(mention))
+        {
             Some(peer) => (Some(peer.peer_id.clone()), rest),
             // An unresolved mention is left in the text rather than silently
             // broadcast, so a typo is visible instead of quietly changing meaning.
@@ -895,43 +1037,14 @@ impl SwarmDemo {
     }
 
     fn swarm_test_mode() -> bool {
-        Self::swarm_search().split('&').any(|pair| pair == "test=1")
-    }
-
-    fn url_param<'a>(search: &'a str, key: &str) -> Option<String> {
-        search.trim_start_matches('?').split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            (k == key).then(|| Self::percent_decode(v))
-        })
-    }
-
-    fn percent_decode(input: &str) -> String {
-        let bytes = input.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'+' {
-                out.push(b' ');
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let Ok(byte) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
-                    out.push(byte);
-                    i += 3;
-                    continue;
-                }
-            }
-            out.push(bytes[i]);
-            i += 1;
-        }
-        String::from_utf8_lossy(&out).into_owned()
+        query_param(&Self::swarm_search(), "test").as_deref() == Some("1")
     }
 
     /// JSON snapshot for the browser smoke test: peers, task tree, logs.
     #[cfg(target_arch = "wasm32")]
     fn debug_snapshot_json(&self, search: &str) -> String {
-        let peers = self
+        let core = self.core.borrow();
+        let peers = core
             .agent
             .as_ref()
             .map(|a| {
@@ -950,7 +1063,7 @@ impl SwarmDemo {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let tree = self
+        let tree = core
             .tree
             .iter()
             .map(|n| {
@@ -988,13 +1101,13 @@ impl SwarmDemo {
             })
             .collect::<Vec<_>>();
         serde_json::to_string(&serde_json::json!({
-            "status": self.status,
-            "has_agent": self.agent.is_some(),
-            "has_chain": self.chain.is_some(),
-            "in_flight": self.agent.as_ref().map(|a| a.in_flight().len()).unwrap_or(0),
-            "streams": self.agent.as_ref().map(|a| a.stream_count()).unwrap_or(0),
-            "partials": self.agent.as_ref().map(|a| a.partials_seen()).unwrap_or(0),
-            "declines": self
+            "status": core.status,
+            "has_agent": core.agent.is_some(),
+            "has_chain": core.chain.is_some(),
+            "in_flight": core.agent.as_ref().map(|a| a.in_flight().len()).unwrap_or(0),
+            "streams": core.agent.as_ref().map(|a| a.stream_count()).unwrap_or(0),
+            "partials": core.agent.as_ref().map(|a| a.partials_seen()).unwrap_or(0),
+            "declines": core
                 .agent
                 .as_ref()
                 .map(|a| {
@@ -1006,7 +1119,7 @@ impl SwarmDemo {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default(),
-            "action": Self::url_param(&search, "action"),
+            "action": query_param(&search, "action"),
             "last_cmd": self.last_cmd.clone(),
             "search": search,
             "peers": peers,
@@ -1027,21 +1140,21 @@ impl SwarmDemo {
             return;
         };
         let search = win.location().search().ok().unwrap_or_default();
-        let is_test = search.split('&').any(|pair| pair == "test=1");
-        let has_action = Self::url_param(&search, "action").is_some();
+        let is_test = query_param(&search, "test").as_deref() == Some("1");
+        let has_action = query_param(&search, "action").is_some();
         if !is_test && !has_action {
             return;
         }
-        if let Some(hub) = Self::url_param(&search, "hub") {
+        if let Some(hub) = query_param(&search, "hub") {
             self.hub_url = hub;
         }
         if has_action && search != self.last_cmd {
             self.last_cmd = search.clone();
-            if let Some(action) = Self::url_param(&search, "action") {
+            if let Some(action) = query_param(&search, "action") {
                 match action.as_str() {
                     "connect" => self.connect(),
                     "submit" => {
-                        if let Some(text) = Self::url_param(&search, "text") {
+                        if let Some(text) = query_param(&search, "text") {
                             if !text.trim().is_empty() {
                                 if let Some(session) = self.sessions.get_mut(0) {
                                     session.input = text;
@@ -1075,7 +1188,9 @@ impl SwarmDemo {
             return;
         }
 
-        let Some(agent) = self.agent.as_mut() else {
+        let mut core = self.core.borrow_mut();
+        let core = &mut *core;
+        let Some(agent) = core.agent.as_mut() else {
             return;
         };
         let actions = agent.submit(text.clone(), target.clone(), now);
@@ -1087,9 +1202,9 @@ impl SwarmDemo {
         for action in &actions {
             if let Action::Publish(env) = action {
                 root_id = Some(env.root_id.clone());
-                Self::note_publish(&mut self.tree, env);
-                Self::note_offer(&mut self.tree, env);
-                if let Some(chain) = self.chain.as_mut() {
+                Self::note_publish(&mut core.tree, env);
+                Self::note_offer(&mut core.tree, env);
+                if let Some(chain) = core.chain.as_mut() {
                     chain.active().publish(env);
                 }
             }
@@ -1148,11 +1263,13 @@ impl SwarmDemo {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let core_rc = Rc::clone(&self.core);
         ui.horizontal_wrapped(|ui| {
             ui.heading("Swarm");
             ui.separator();
 
-            if self.agent.is_none() {
+            let joined = core_rc.borrow().agent.is_some();
+            if !joined {
                 ui.label("nickname:");
                 ui.add(egui::TextEdit::singleline(&mut self.nickname).desired_width(110.0));
                 ui.label("hub:");
@@ -1182,7 +1299,8 @@ impl SwarmDemo {
                     self.connect();
                 }
             } else {
-                let live = self
+                let mut core = core_rc.borrow_mut();
+                let live = core
                     .chain
                     .as_mut()
                     .is_some_and(|c| c.active().health().is_up());
@@ -1192,13 +1310,13 @@ impl SwarmDemo {
                     egui::Color32::from_rgb(0xb5, 0x4d, 0x00)
                 };
                 ui.colored_label(colour, if live { "●" } else { "○" });
-                ui.label(&self.status);
+                ui.label(&core.status);
                 ui.separator();
 
                 // A peer with no model gossips model_ready:false and declines
                 // unaddressed work, so this is the gate on being useful.
-                let model_ready = self.model.as_ref().is_some_and(|m| m.is_ready());
-                let model_status = self
+                let model_ready = core.model.as_ref().is_some_and(|m| m.is_ready());
+                let model_status = core
                     .model
                     .as_ref()
                     .map(LocalModel::status)
@@ -1207,7 +1325,7 @@ impl SwarmDemo {
                     ui.colored_label(egui::Color32::from_rgb(0x2e, 0xa0, 0x43), "model ready");
                 } else {
                     if ui.button("Load model").clicked() {
-                        if let Some(model) = self.model.as_mut() {
+                        if let Some(model) = core.model.as_mut() {
                             model.init();
                         }
                     }
@@ -1228,11 +1346,11 @@ impl SwarmDemo {
                     });
                 }
                 if ui.button("Leave").clicked() {
-                    self.agent = None;
-                    self.chain = None;
-                    self.rungs = None;
-                    self.model = None;
-                    self.status = "not connected".to_owned();
+                    core.agent = None;
+                    core.chain = None;
+                    core.rungs = None;
+                    core.model = None;
+                    core.status = "not connected".to_owned();
                 }
             }
             let _ = ctx;
@@ -1243,7 +1361,8 @@ impl SwarmDemo {
         ui.heading("Peers");
         ui.separator();
 
-        let Some(agent) = self.agent.as_ref() else {
+        let core = self.core.borrow();
+        let Some(agent) = core.agent.as_ref() else {
             ui.weak("join the swarm to discover peers");
             return;
         };
@@ -1254,7 +1373,7 @@ impl SwarmDemo {
         );
         ui.separator();
 
-        let now = self.last_now_ms;
+        let now = core.last_now_ms;
         let peers = agent.peers.sorted();
         if peers.is_empty() {
             ui.weak("no peers yet — open this page in another browser");
@@ -1292,10 +1411,10 @@ impl SwarmDemo {
             .id_salt("swarm_tree")
             .max_height(260.0)
             .show(ui, |ui| {
-                if self.tree.is_empty() {
+                if core.tree.is_empty() {
                     ui.weak("no tasks yet");
                 }
-                for node in &self.tree {
+                for node in &core.tree {
                     let indent = if node.parent.is_some() { 16.0 } else { 0.0 };
                     ui.horizontal(|ui| {
                         ui.add_space(indent);
@@ -1320,9 +1439,16 @@ impl SwarmDemo {
                                 .small(),
                             );
                         }
-                        if let Some(expires) = node.lease_expires_ms {
-                            let secs = expires.saturating_sub(self.last_now_ms) / 1000;
-                            ui.weak(egui::RichText::new(format!("lease {secs}s")).small());
+                        // Only a live (pending) task has a lease to count down.
+                        if let (Some(expires), NodeState::Pending) =
+                            (node.lease_expires_ms, &node.state)
+                        {
+                            let text = if expires <= core.last_now_ms {
+                                "lease expired".to_owned()
+                            } else {
+                                format!("lease {}s", (expires - core.last_now_ms).div_ceil(1000))
+                            };
+                            ui.weak(egui::RichText::new(text).small());
                         }
                         if !node.event.is_empty() {
                             ui.weak(egui::RichText::new(&node.event).small());
@@ -1335,7 +1461,9 @@ impl SwarmDemo {
     fn session_windows(&mut self, ctx: &egui::Context, style: &egui::Style) {
         let mut to_send: Option<usize> = None;
         let mut selected = self.selected;
-        let peer_labels: Vec<String> = self
+        let core_rc = Rc::clone(&self.core);
+        let mut core = core_rc.borrow_mut();
+        let peer_labels: Vec<String> = core
             .agent
             .as_ref()
             .map(|a| a.peers.sorted().iter().map(|p| p.label()).collect())
@@ -1442,14 +1570,14 @@ impl SwarmDemo {
                     let clicked = ui
                         .horizontal(|ui| {
                             let go = ui
-                                .add_enabled(self.agent.is_some(), egui::Button::new("Send"))
+                                .add_enabled(core.agent.is_some(), egui::Button::new("Send"))
                                 .clicked();
                             if let Some(root) = self.sessions[index].root_id.clone() {
                                 if ui.button("Stop").clicked() {
-                                    if let Some(agent) = self.agent.as_mut() {
+                                    if let Some(agent) = core.agent.as_mut() {
                                         for action in agent.cancel(&root) {
                                             if let Action::Publish(env) = action {
-                                                if let Some(c) = self.chain.as_mut() {
+                                                if let Some(c) = core.chain.as_mut() {
                                                     c.active().publish(&env);
                                                 }
                                             }
@@ -1471,6 +1599,7 @@ impl SwarmDemo {
 
         self.selected = selected;
         self.sessions.retain(|s| s.open);
+        drop(core);
 
         if let Some(index) = to_send {
             self.send(index, ctx);
@@ -1546,5 +1675,94 @@ mod lease_tree_tests {
         assert_eq!(tree[0].assignee.as_deref(), Some("p2"));
         assert_eq!(tree[0].lease_expires_ms, Some(7_000));
         assert!(tree[0].event.contains("assigned attempt 2 to p2"));
+    }
+
+    #[test]
+    fn renew_ack_extends_the_displayed_lease_and_closed_tasks_ignore_it() {
+        let mut tree = Vec::new();
+        let offer = env(Kind::Offer, 1, Some("p1"), 0);
+        SwarmDemo::note_publish(&mut tree, &offer);
+        SwarmDemo::note_offer(&mut tree, &offer);
+        SwarmDemo::note_assign(&mut tree, &env(Kind::Assign, 1, Some("p1"), 10_000), 1_000);
+        assert_eq!(tree[0].lease_expires_ms, Some(11_000));
+
+        let mut ack = env(Kind::Ack, 1, None, 0);
+        ack.payload = Payload::RenewAck {
+            task_id: tree[0].task_id.clone(),
+            attempt: 1,
+            // The root's clock is unrelated to ours; the grant length wins.
+            expires_ms: 99,
+        };
+        SwarmDemo::note_renew(&mut tree, &ack, 8_000);
+        assert_eq!(tree[0].lease_expires_ms, Some(18_000));
+
+        // A stale attempt does not move the deadline.
+        ack.payload = Payload::RenewAck {
+            task_id: tree[0].task_id.clone(),
+            attempt: 0,
+            expires_ms: 99,
+        };
+        SwarmDemo::note_renew(&mut tree, &ack, 9_000);
+        assert_eq!(tree[0].lease_expires_ms, Some(18_000));
+
+        // Once answered or closed there is no lease to extend.
+        let task_id = tree[0].task_id.clone();
+        SwarmDemo::note_result(&mut tree, &task_id, "p1");
+        assert_eq!(tree[0].lease_expires_ms, None);
+        ack.payload = Payload::RenewAck {
+            task_id: tree[0].task_id.clone(),
+            attempt: 1,
+            expires_ms: 99,
+        };
+        SwarmDemo::note_renew(&mut tree, &ack, 9_500);
+        assert_eq!(tree[0].lease_expires_ms, None);
+    }
+}
+
+#[cfg(test)]
+mod query_param_tests {
+    use super::query_param;
+
+    #[test]
+    fn first_param_with_leading_question_mark() {
+        assert_eq!(
+            query_param("?test=1&action=connect", "test").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            query_param("?test=1&action=connect", "action").as_deref(),
+            Some("connect")
+        );
+    }
+
+    #[test]
+    fn works_without_question_mark_and_in_any_position() {
+        assert_eq!(query_param("test=1", "test").as_deref(), Some("1"));
+        assert_eq!(query_param("?a=1&b=2&test=1", "test").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn missing_and_prefix_keys_do_not_match() {
+        assert_eq!(query_param("", "test"), None);
+        assert_eq!(query_param("?", "test"), None);
+        assert_eq!(query_param("?xtest=1&test2=1", "test"), None);
+        assert_eq!(query_param("?test=10", "test").as_deref(), Some("10"));
+    }
+
+    #[test]
+    fn decodes_values_and_keeps_first_occurrence() {
+        assert_eq!(
+            query_param("?text=hello+w%C3%B6rld%21", "text").as_deref(),
+            Some("hello wörld!")
+        );
+        assert_eq!(
+            query_param("?hub=ws%3A%2F%2Fh%3A1%2Fswarm", "hub").as_deref(),
+            Some("ws://h:1/swarm")
+        );
+        assert_eq!(query_param("?a=1&a=2", "a").as_deref(), Some("1"));
+        assert_eq!(query_param("?flag&x=1", "flag").as_deref(), Some(""));
+        // Truncated or invalid escapes pass through instead of panicking.
+        assert_eq!(query_param("?t=100%", "t").as_deref(), Some("100%"));
+        assert_eq!(query_param("?t=%zz%4", "t").as_deref(), Some("%zz%4"));
     }
 }
