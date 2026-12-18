@@ -40,6 +40,9 @@ pub struct Assignment {
     pub attempt: u32,
     pub peer: String,
     pub expires_ms: u64,
+    /// Window the root granted; renewal extends by this much, not by the
+    /// default, so a 60 s test lease is not shortened to 20 s.
+    pub lease_ms: u64,
 }
 
 impl Assignment {
@@ -116,6 +119,7 @@ impl Plan {
             attempt,
             peer,
             expires_ms: now_ms + lease_ms,
+            lease_ms,
         };
         // Superseding is explicit: the previous attempt is no longer live.
         self.live.insert(task.id.clone(), assignment.clone());
@@ -129,7 +133,7 @@ impl Plan {
     pub fn renew(&mut self, task_id: &str, attempt: u32, now_ms: u64) -> bool {
         match self.live.get_mut(task_id) {
             Some(a) if a.attempt == attempt && !a.is_expired(now_ms) => {
-                a.expires_ms = now_ms + DEFAULT_LEASE_MS;
+                a.expires_ms = now_ms + a.lease_ms;
                 true
             }
             _ => false,
@@ -287,6 +291,15 @@ mod tests {
         assert!(!plan.renew("t1", 1, 1000 + DEFAULT_LEASE_MS + 1)); // expired
         let a = plan.live("t1").unwrap();
         assert_eq!(a.expires_ms, 1000 + DEFAULT_LEASE_MS);
+    }
+
+    #[test]
+    fn renew_uses_the_granted_lease_window_not_the_default() {
+        let mut plan = Plan::new(vec![offer("a", 40.0, 0.1, 1000)]);
+        let granted = plan.grant_with_lease(&task(10), 1, 60_000, 0).unwrap();
+        assert_eq!(granted.lease_ms, 60_000);
+        assert!(plan.renew("t1", 1, 1000));
+        assert_eq!(plan.live("t1").unwrap().expires_ms, 61_000);
     }
 
     #[test]

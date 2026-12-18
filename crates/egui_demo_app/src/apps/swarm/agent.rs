@@ -88,10 +88,16 @@ pub fn task_text(payload: &Payload) -> Option<String> {
         | Payload::Bid { .. }
         | Payload::Assign { .. }
         | Payload::Ack { .. }
+        | Payload::Renew { .. }
+        | Payload::RenewAck { .. }
         | Payload::Reject { .. }
         | Payload::Token { .. } => None,
     }
 }
+
+/// Renew a lease this early in its final window so a delayed ack cannot
+/// expire the assignment before the worker finishes.
+const RENEW_MARGIN_MS: u64 = 5_000;
 
 /// A lease this peer holds (or the root granted it). `None` on the legacy
 /// claim path, which has no leases.
@@ -807,6 +813,72 @@ impl Agent {
         actions
     }
 
+    /// Worker side: ask the root to extend this attempt's lease before it
+    /// expires. Only assigned answer tasks hold a lease.
+    #[cfg(feature = "swarm-leases")]
+    fn tick_renewals(&mut self, now_ms: u64) -> Vec<Action> {
+        let due: Vec<(TaskId, u32, PeerId)> = self
+            .in_flight
+            .iter()
+            .filter_map(|f| {
+                let lease = f.lease.as_ref()?;
+                if f.job != Job::Answer || now_ms >= lease.expires_ms {
+                    return None;
+                }
+                if now_ms.saturating_add(RENEW_MARGIN_MS) < lease.expires_ms {
+                    return None;
+                }
+                Some((f.env.task_id.clone(), lease.attempt, f.env.origin.clone()))
+            })
+            .collect();
+        due.into_iter()
+            .map(|(task_id, attempt, target)| {
+                Action::Publish(self.renew_envelope(&task_id, attempt, &target))
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    fn renew_envelope(&mut self, task_id: &str, attempt: u32, target: &str) -> Envelope {
+        Envelope {
+            msg_id: self.next_id("rn"),
+            task_id: task_id.to_owned(),
+            root_id: task_id.to_owned(),
+            kind: Kind::Ack,
+            origin: self.peer_id.clone(),
+            target: Some(target.to_owned()),
+            hops: 1,
+            max_hops: DEFAULT_MAX_HOPS,
+            deadline: u64::MAX,
+            path: vec![self.peer_id.clone()],
+            payload: Payload::Renew {
+                task_id: task_id.to_owned(),
+                attempt,
+            },
+        }
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    fn renew_ack_envelope(&mut self, env: &Envelope, attempt: u32, expires_ms: u64) -> Envelope {
+        Envelope {
+            msg_id: self.next_id("ra"),
+            task_id: env.task_id.clone(),
+            root_id: env.root_id.clone(),
+            kind: Kind::Ack,
+            origin: self.peer_id.clone(),
+            target: Some(env.origin.clone()),
+            hops: env.hops,
+            max_hops: env.max_hops,
+            deadline: env.deadline,
+            path: env.path.clone(),
+            payload: Payload::RenewAck {
+                task_id: env.task_id.clone(),
+                attempt,
+                expires_ms,
+            },
+        }
+    }
+
     pub fn cancel(&mut self, root_id: &str) -> Vec<Action> {
         let Some(root) = self.roots.iter_mut().find(|r| r.root_id == root_id) else {
             return Vec::new();
@@ -1151,7 +1223,43 @@ impl Agent {
             #[cfg(feature = "swarm-leases")]
             Kind::Assign => self.on_assign(env, inf, now_ms),
             #[cfg(feature = "swarm-leases")]
-            Kind::Ack | Kind::Reject => Vec::new(),
+            Kind::Ack | Kind::Reject => match &env.payload {
+                Payload::Renew { task_id, attempt } => {
+                    let Some(lease) = self.lease_plan.live(task_id) else {
+                        return Vec::new();
+                    };
+                    if lease.attempt != *attempt {
+                        return Vec::new();
+                    }
+                    if !self.lease_plan.renew(task_id, *attempt, now_ms) {
+                        return Vec::new();
+                    }
+                    let expires_ms = self
+                        .lease_plan
+                        .live(task_id)
+                        .map(|a| a.expires_ms)
+                        .unwrap_or(0);
+                    vec![Action::Publish(
+                        self.renew_ack_envelope(&env, *attempt, expires_ms),
+                    )]
+                }
+                Payload::RenewAck {
+                    task_id,
+                    attempt,
+                    expires_ms,
+                } => {
+                    if let Some(flight) = self.in_flight.iter_mut().find(|f| {
+                        f.env.task_id == *task_id
+                            && f.lease.as_ref().is_some_and(|l| l.attempt == *attempt)
+                    }) {
+                        if let Some(lease) = &mut flight.lease {
+                            lease.expires_ms = *expires_ms;
+                        }
+                    }
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
 
             #[cfg(not(feature = "swarm-leases"))]
             // Lease messages don't exist in the default build; ignore them.
@@ -1325,6 +1433,8 @@ impl Agent {
 
         #[cfg(feature = "swarm-leases")]
         actions.extend(self.tick_leases(now_ms));
+        #[cfg(feature = "swarm-leases")]
+        actions.extend(self.tick_renewals(now_ms));
 
         let due = self
             .last_hello_ms
@@ -2768,6 +2878,140 @@ mod tests {
             }
             now += 1;
         }
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn root_extends_assignment_on_worker_heartbeat() {
+        use super::super::leases::{Offer, Task};
+
+        let mut root = Agent::new("root".into(), "root".into(), "qwen".into());
+        let mut model = ScriptedModel::ready(vec![]);
+        root.lease_plan.add_offer(Offer {
+            peer: "p1".into(),
+            model: "qwen".into(),
+            load: 0.0,
+            tok_per_s: 10.0,
+            max_ctx: 8192,
+        });
+        let granted = root
+            .lease_plan
+            .grant_with_lease(
+                &Task {
+                    id: "t1".into(),
+                    prompt_tokens: 10,
+                },
+                1,
+                60_000,
+                0,
+            )
+            .unwrap();
+        assert_eq!(granted.expires_ms, 60_000);
+
+        let renew = Envelope {
+            msg_id: "rn1".into(),
+            task_id: "t1".into(),
+            root_id: "r1".into(),
+            kind: Kind::Ack,
+            origin: "p1".into(),
+            target: Some("root".into()),
+            hops: 1,
+            max_hops: 1,
+            deadline: u64::MAX,
+            path: vec!["p1".into()],
+            payload: Payload::Renew {
+                task_id: "t1".into(),
+                attempt: 1,
+            },
+        };
+        let actions = root.on_envelope(renew, &mut model, 10_000, 0.0);
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::Publish(env)
+                if matches!(&env.payload, Payload::RenewAck { expires_ms, .. } if *expires_ms == 70_000)
+        )));
+        assert_eq!(root.lease_plan.live("t1").unwrap().expires_ms, 70_000);
+
+        // A stale attempt must not extend the live lease.
+        let stale = Envelope {
+            msg_id: "rn2".into(),
+            task_id: "t1".into(),
+            root_id: "r1".into(),
+            kind: Kind::Ack,
+            origin: "p1".into(),
+            target: Some("root".into()),
+            hops: 1,
+            max_hops: 1,
+            deadline: u64::MAX,
+            path: vec!["p1".into()],
+            payload: Payload::Renew {
+                task_id: "t1".into(),
+                attempt: 2,
+            },
+        };
+        let actions = root.on_envelope(stale, &mut model, 11_000, 0.0);
+        assert!(actions.is_empty(), "stale heartbeat must be ignored");
+        assert_eq!(root.lease_plan.live("t1").unwrap().expires_ms, 70_000);
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn worker_renews_lease_and_applies_the_new_expiry() {
+        let mut worker = Agent::new("p1".into(), "p1".into(), "qwen".into());
+        let mut model = ScriptedModel::ready(vec![]);
+        let env = incoming_task("root", Some("p1"), 0);
+        worker.in_flight.push(InFlight {
+            env,
+            job: Job::Answer,
+            lease: Some(Lease {
+                attempt: 2,
+                peer: "p1".into(),
+                expires_ms: 10_000,
+            }),
+        });
+
+        let actions = worker.tick(&mut model, 9_000);
+        let renews: Vec<Envelope> = actions
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Publish(env) if matches!(env.payload, Payload::Renew { .. }) => Some(env),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(renews.len(), 1, "one heartbeat due before expiry");
+        assert_eq!(renews[0].task_id, "t-remote");
+        assert_eq!(renews[0].target.as_deref(), Some("root"));
+        assert!(matches!(
+            renews[0].payload,
+            Payload::Renew { attempt: 2, .. }
+        ));
+
+        let ack = Envelope {
+            msg_id: "ra1".into(),
+            task_id: "t-remote".into(),
+            root_id: "r-remote".into(),
+            kind: Kind::Ack,
+            origin: "root".into(),
+            target: Some("p1".into()),
+            hops: 1,
+            max_hops: 1,
+            deadline: u64::MAX,
+            path: vec!["root".into()],
+            payload: Payload::RenewAck {
+                task_id: "t-remote".into(),
+                attempt: 2,
+                expires_ms: 20_000,
+            },
+        };
+        assert!(worker.on_envelope(ack, &mut model, 9_100, 0.0).is_empty());
+        let actions = worker.tick(&mut model, 12_000);
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                Action::Publish(env) if matches!(env.payload, Payload::Renew { .. })
+            )),
+            "renewed lease must not heartbeat again early"
+        );
     }
 
     #[cfg(feature = "swarm-leases")]

@@ -167,6 +167,18 @@ pub enum Payload {
     Ack {
         attempt: u32,
     },
+    /// Lease heartbeat from the assignee to the root; the root extends its
+    /// grant and replies with `RenewAck`.
+    Renew {
+        task_id: String,
+        attempt: u32,
+    },
+    /// Root response to a lease heartbeat: the new expiry for this attempt.
+    RenewAck {
+        task_id: String,
+        attempt: u32,
+        expires_ms: u64,
+    },
     /// Decline with a reason (also carries an attempt so stale rejects are ignored).
     Reject {
         attempt: u32,
