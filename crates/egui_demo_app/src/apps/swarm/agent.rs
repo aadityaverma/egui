@@ -91,6 +91,7 @@ pub fn task_text(payload: &Payload) -> Option<String> {
         | Payload::Renew { .. }
         | Payload::RenewAck { .. }
         | Payload::Reject { .. }
+        | Payload::Sealed { .. }
         | Payload::Token { .. } => None,
     }
 }
