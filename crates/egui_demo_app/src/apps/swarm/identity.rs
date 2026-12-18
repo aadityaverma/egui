@@ -296,15 +296,25 @@ pub mod wire {
     }
 
     thread_local! {
-        static LOCAL: RefCell<Option<Identity>> = const { RefCell::new(None) };
+        // Every identity this tab speaks as (the demo agent and the chat agent are
+        // separate peers); `encode` signs with the one whose peer id is the origin.
+        static LOCAL: RefCell<Vec<Identity>> = const { RefCell::new(Vec::new()) };
         static FORGE: Cell<Option<Forge>> = const { Cell::new(None) };
         static UNSIGNED: Cell<usize> = const { Cell::new(0) };
         static FORGED: Cell<usize> = const { Cell::new(0) };
         static REQUIRE: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
+    /// Install `id` for signing envelopes whose origin is `id.peer_id()`.
+    /// Re-installing the same identity replaces it; the latest one is also the
+    /// fallback for envelopes whose origin matches none.
     pub fn set_identity(id: Identity) {
-        LOCAL.with(|l| *l.borrow_mut() = Some(id));
+        LOCAL.with(|l| {
+            let mut l = l.borrow_mut();
+            let pid = id.peer_id();
+            l.retain(|x| x.peer_id() != pid);
+            l.push(id);
+        });
     }
 
     pub fn set_forge(f: Option<Forge>) {
@@ -335,7 +345,7 @@ pub mod wire {
     pub fn encode(env: &Envelope) -> String {
         LOCAL.with(|l| {
             let l = l.borrow();
-            let Some(id) = l.as_ref() else {
+            let Some(id) = l.iter().find(|i| i.peer_id() == env.origin).or_else(|| l.last()) else {
                 return serde_json::to_string(env).expect("envelope serialises");
             };
             match FORGE.with(Cell::get) {
@@ -408,7 +418,7 @@ mod tests {
     use super::super::proto::{Kind, Payload};
     use super::*;
 
-    fn env_for(id: &Identity) -> Envelope {
+    pub(super) fn env_for(id: &Identity) -> Envelope {
         Envelope {
             msg_id: "m1".into(),
             task_id: "t1".into(),
@@ -623,5 +633,25 @@ mod tests {
         forged.envelope.origin = "1111111111111111".into();
         assert!(v.accept(&forged.to_json()).is_none());
         assert!(Verifier { require_signed: false }.accept(&forged.to_json()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod multi_identity_tests {
+    use super::tests::env_for;
+    use super::*;
+
+    #[test]
+    fn each_origin_is_signed_by_its_own_identity() {
+        let demo = Identity::generate();
+        let chat = Identity::generate();
+        let (demo_env, chat_env) = (env_for(&demo), env_for(&chat));
+        wire::set_identity(demo);
+        wire::set_identity(chat);
+        for env in [demo_env, chat_env] {
+            let origin = env.origin.clone();
+            let signed = SignedEnvelope::from_json(&wire::encode(&env)).expect("parses");
+            assert_eq!(verify_envelope(&signed), Ok(origin));
+        }
     }
 }

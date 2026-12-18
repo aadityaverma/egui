@@ -419,31 +419,30 @@ fn now_ms() -> u64 {
     }
 }
 
-/// A fresh peer id, distinct from the demo window's.
+/// The chat agent's own signed identity: a peer distinct from the demo window's,
+/// installed for envelope signing so `swarm-signed` peers accept its messages.
 fn chat_peer_id() -> String {
+    use super::swarm::identity::wire;
     #[cfg(target_arch = "wasm32")]
-    {
+    let id = {
         // sessionStorage: per tab and survives refresh, so a peer keeps its one
         // vote per poll across a reload (localStorage would be shared by tabs).
-        const KEY: &str = "pocagi.chat.peer_id";
+        const KEY: &str = "pocagi.chat.identity";
         let store = web_sys::window().and_then(|w| w.session_storage().ok().flatten());
-        if let Some(existing) = store
-            .as_ref()
-            .and_then(|st| st.get_item(KEY).ok().flatten())
-            .filter(|id| !id.is_empty())
-        {
-            return existing;
-        }
-        let id = format!("chat{:08x}", (js_sys::Math::random() * f64::from(u32::MAX)) as u32);
-        if let Some(st) = &store {
-            let _ = st.set_item(KEY, &id);
-        }
-        id
-    }
+        super::swarm::identity::load_or_create(
+            || store.as_ref().and_then(|st| st.get_item(KEY).ok().flatten()),
+            |hex| {
+                if let Some(st) = &store {
+                    let _ = st.set_item(KEY, hex);
+                }
+            },
+        )
+    };
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        format!("chat{:04x}", std::process::id() & 0xFFFF)
-    }
+    let id = super::swarm::identity::Identity::generate();
+    let peer = id.peer_id();
+    wire::set_identity(id);
+    peer
 }
 
 /// The chat's handle on the swarm. Cheap until first used.
