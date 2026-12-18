@@ -32,6 +32,8 @@ pub use http_app::HttpApp;
 pub mod browser_llm;
 
 mod chat_app;
+/// Bindings and shapes for the documents feature's JS bridge (`pocagiDocs`).
+pub mod docs_bridge;
 mod chat_swarm;
 pub mod shared_widgets;
 pub mod model_picker;
