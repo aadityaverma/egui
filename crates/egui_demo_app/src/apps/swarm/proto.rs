@@ -197,6 +197,27 @@ pub enum Payload {
         attempt: u32,
         reason: RejectReason,
     },
+    /// End-to-end sealed inner payload (see `swarm/crypto.rs`). Only ever on the
+    /// wire; `identity::wire::decode` replaces it with the opened payload.
+    Sealed {
+        /// Format version.
+        v: u8,
+        /// Hex 12-byte AEAD nonce of `ct`.
+        nonce: String,
+        /// Hex ChaCha20-Poly1305 ciphertext of the JSON-encoded inner `Payload`.
+        ct: String,
+        /// One wrapped content key per recipient.
+        #[serde(default)]
+        keys: Vec<SealedKey>,
+    },
+}
+
+/// The content key of a [`Payload::Sealed`], wrapped for one recipient.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SealedKey {
+    pub to: PeerId,
+    /// Hex AEAD(wrap key, content key).
+    pub ct: String,
 }
 
 /// Base64 so `Raw` survives a JSON transport without ballooning.

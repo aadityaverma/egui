@@ -19,7 +19,7 @@
 // Not wired into the UI shell yet (a later lane does that), so the lib sees it as unused.
 #![allow(dead_code)]
 
-use super::proto::{Envelope, PeerId};
+use super::proto::{Envelope, Payload, PeerId};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -89,6 +89,11 @@ impl Identity {
     pub fn peer_id(&self) -> PeerId {
         peer_id_from_public_key(&self.public_key_bytes())
     }
+
+    /// Curve25519 scalar bytes (unclamped; X25519 clamps) for `swarm/crypto.rs`.
+    pub(super) fn dh_scalar_bytes(&self) -> [u8; 32] {
+        self.key.to_scalar_bytes()
+    }
 }
 
 impl std::fmt::Debug for Identity {
@@ -139,7 +144,7 @@ impl SignedEnvelope {
 }
 
 /// Deterministic JSON: sorted object keys, no whitespace.
-fn write_canonical(v: &serde_json::Value, out: &mut Vec<u8>) {
+pub(super) fn write_canonical(v: &serde_json::Value, out: &mut Vec<u8>) {
     use serde_json::Value;
     match v {
         Value::Object(m) => {
@@ -226,11 +231,17 @@ fn verify_parts(pk: Option<&str>, sig: Option<&str>, msg: &[u8], origin: &str) -
 /// is not an envelope at all (e.g. a hub control frame). Otherwise the parsed
 /// envelope and the verification result.
 pub fn parse_and_verify(json: &str) -> Option<(Envelope, Result<PeerId, VerifyError>)> {
+    parse_and_verify_pk(json).map(|(e, r, _pk)| (e, r))
+}
+
+/// As [`parse_and_verify`], also returning the received `pk` (decoded) when well formed.
+pub fn parse_and_verify_pk(json: &str) -> Option<(Envelope, Result<PeerId, VerifyError>, Option<[u8; 32]>)> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let env: Envelope = serde_json::from_value(v.clone()).ok()?;
     let field = |k: &str| v.get(k).and_then(serde_json::Value::as_str);
     let res = verify_parts(field("pk"), field("sig"), &canonical_bytes_value(&v), &env.origin);
-    Some((env, res))
+    let pk = field("pk").and_then(hex_decode).and_then(|b| b.try_into().ok());
+    Some((env, res, pk))
 }
 
 /// Inbound decision: accept (`true`) or drop. Pure, so the matrix is testable
@@ -317,6 +328,11 @@ pub mod wire {
         });
     }
 
+    /// Forget every installed identity (host tests that play several peers on one thread).
+    pub fn clear_identities() {
+        LOCAL.with(|l| l.borrow_mut().clear());
+    }
+
     pub fn set_forge(f: Option<Forge>) {
         FORGE.with(|c| c.set(f));
     }
@@ -348,6 +364,8 @@ pub mod wire {
             let Some(id) = l.iter().find(|i| i.peer_id() == env.origin).or_else(|| l.last()) else {
                 return serde_json::to_string(env).expect("envelope serialises");
             };
+            // Seal first, then sign: the signature covers the ciphertext.
+            let env = &maybe_seal(&l, id, env);
             match FORGE.with(Cell::get) {
                 None => sign_envelope(id, env.clone()).to_json(),
                 Some(Forge::WrongKey) => sign_envelope(&Identity::generate(), env.clone()).to_json(),
@@ -359,6 +377,35 @@ pub mod wire {
                 }
             }
         })
+    }
+
+    /// Seal user-content payloads for the currently known peers when enabled.
+    /// Never falls back to plaintext: with no known recipient the envelope is
+    /// sealed to nobody (unreadable) rather than sent in clear.
+    fn maybe_seal(local: &[Identity], id: &Identity, env: &Envelope) -> Envelope {
+        use super::super::crypto;
+        if !crypto::enabled() || !crypto::is_sealable(&env.payload) {
+            return env.clone();
+        }
+        let recipients: Vec<(PeerId, [u8; 32])> = match &env.target {
+            Some(t) => local
+                .iter()
+                .find(|i| &i.peer_id() == t)
+                .map(|i| (i.peer_id(), i.public_key_bytes()))
+                .or_else(|| crypto::known_peer(t).map(|pk| (t.clone(), pk)))
+                .into_iter()
+                .collect(),
+            None => {
+                let mut r = crypto::known_peers();
+                for i in local {
+                    if !r.iter().any(|(p, _)| *p == i.peer_id()) {
+                        r.push((i.peer_id(), i.public_key_bytes()));
+                    }
+                }
+                r
+            }
+        };
+        crypto::seal(id, env.clone(), &recipients)
     }
 
     #[allow(clippy::large_enum_variant)]
@@ -375,10 +422,43 @@ pub mod wire {
     }
 
     pub fn decode_with(text: &str, require: bool) -> Decoded {
-        let Some((env, res)) = parse_and_verify(text) else {
+        use super::super::crypto;
+        let Some((mut env, res, pk)) = parse_and_verify_pk(text) else {
             return Decoded::NotEnvelope;
         };
         if admit(&res, require) {
+            if let (Ok(_), Some(pk)) = (&res, &pk) {
+                crypto::note_peer(&env.origin, pk);
+            }
+            if matches!(env.payload, Payload::Sealed { .. }) {
+                // Open only after the signature verified (`res` is Ok); an unsigned
+                // sealed envelope has no sender key to derive from.
+                let opened = LOCAL.with(|l| {
+                    let l = l.borrow();
+                    if l.iter().any(|i| i.peer_id() == env.origin) {
+                        return None; // our own broadcast echoed back
+                    }
+                    let (Ok(_), Some(pk)) = (&res, &pk) else {
+                        return Some(Err(crypto::OpenError::Malformed));
+                    };
+                    let ids: Vec<&Identity> = l.iter().collect();
+                    Some(crypto::open(&ids, pk, &env))
+                });
+                match opened {
+                    Some(Ok(p)) => {
+                        env.payload = p;
+                        crypto::bump(|s| s.opened += 1);
+                    }
+                    Some(Err(_)) => {
+                        crypto::bump(|s| s.dropped_undecryptable += 1);
+                        return Decoded::Dropped;
+                    }
+                    None => return Decoded::Dropped,
+                }
+            } else if crypto::enabled() && crypto::is_sealable(&env.payload) {
+                crypto::bump(|s| s.dropped_plaintext += 1);
+                return Decoded::Dropped;
+            }
             return Decoded::Accept(env);
         }
         let counter = if res == Err(VerifyError::Unsigned) { &UNSIGNED } else { &FORGED };
@@ -577,6 +657,7 @@ mod tests {
     fn wire_encode_signs_and_decode_policy_counts() {
         use wire::{decode_with, Decoded};
         wire::reset_stats();
+        super::super::crypto::set_enabled(Some(false)); // this test is about signing only
         let id = Identity::generate();
         let env = env_for(&id);
         wire::set_identity(Identity::from_bytes(&id.to_bytes()));
