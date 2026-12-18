@@ -88,6 +88,12 @@ impl Plan {
         }
     }
 
+    /// Forget every advertised offer. A root calls this when a new attempt
+    /// starts so earlier attempts' bids cannot win the next choice.
+    pub fn clear_offers(&mut self) {
+        self.offers.clear();
+    }
+
     pub fn live(&self, task_id: &str) -> Option<&Assignment> {
         self.live.get(task_id)
     }
