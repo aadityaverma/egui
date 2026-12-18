@@ -10,8 +10,11 @@
 //!   whose JSON is the envelope's JSON plus optional `pk` and `sig` fields. The
 //!   current `Envelope` parser ignores unknown fields, and unsigned JSON parses
 //!   as a `SignedEnvelope` with no signature, so both directions interoperate.
-//! - Signed bytes are `DOMAIN || serde_json(envelope)`. All envelope fields are
-//!   structs, enums and Vecs (no maps), so serialisation order is fixed.
+//! - Signed bytes are `DOMAIN || canonical_json(envelope)`, where the canonical
+//!   form is the envelope's JSON *value* with object keys sorted and no
+//!   whitespace. The verifier canonicalises the JSON it actually received
+//!   (minus `pk`/`sig`) rather than re-serialising a parsed `Envelope`, so peers
+//!   on different app versions (extra / default-skipped fields) still verify.
 
 // Not wired into the UI shell yet (a later lane does that), so the lib sees it as unused.
 #![allow(dead_code)]
@@ -135,11 +138,56 @@ impl SignedEnvelope {
     }
 }
 
-/// Everything except the signature material, in a fixed order.
-pub fn canonical_bytes(env: &Envelope) -> Vec<u8> {
+/// Deterministic JSON: sorted object keys, no whitespace.
+fn write_canonical(v: &serde_json::Value, out: &mut Vec<u8>) {
+    use serde_json::Value;
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            out.push(b'{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend(serde_json::to_vec(k).expect("string serialises"));
+                out.push(b':');
+                write_canonical(&m[k], out);
+            }
+            out.push(b'}');
+        }
+        Value::Array(a) => {
+            out.push(b'[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canonical(x, out);
+            }
+            out.push(b']');
+        }
+        other => out.extend(serde_json::to_vec(other).expect("value serialises")),
+    }
+}
+
+/// Signed bytes for a received JSON object: `pk`/`sig` removed, keys sorted.
+pub fn canonical_bytes_value(v: &serde_json::Value) -> Vec<u8> {
+    let mut v = v.clone();
+    if let Some(m) = v.as_object_mut() {
+        m.remove("pk");
+        m.remove("sig");
+    }
     let mut out = DOMAIN.to_vec();
-    out.extend(serde_json::to_vec(env).expect("envelope serialises"));
+    write_canonical(&v, &mut out);
     out
+}
+
+/// Canonical bytes of a typed envelope. Goes through its serialised text (not
+/// `to_value`) so numbers are exactly what a receiver parses off the wire.
+pub fn canonical_bytes(env: &Envelope) -> Vec<u8> {
+    let text = serde_json::to_string(env).expect("envelope serialises");
+    let v: serde_json::Value = serde_json::from_str(&text).expect("own json parses");
+    canonical_bytes_value(&v)
 }
 
 /// Sign `env` as `id`. The caller should have set `env.origin` to `id.peer_id()`;
@@ -156,19 +204,43 @@ pub fn sign_envelope(id: &Identity, env: Envelope) -> SignedEnvelope {
 /// Check the signature against the embedded key AND that `origin` is that
 /// key's peer id. Returns the verified origin.
 pub fn verify_envelope(s: &SignedEnvelope) -> Result<PeerId, VerifyError> {
-    let (Some(pk), Some(sig)) = (&s.pk, &s.sig) else {
+    verify_parts(s.pk.as_deref(), s.sig.as_deref(), &canonical_bytes(&s.envelope), &s.envelope.origin)
+}
+
+fn verify_parts(pk: Option<&str>, sig: Option<&str>, msg: &[u8], origin: &str) -> Result<PeerId, VerifyError> {
+    let (Some(pk), Some(sig)) = (pk, sig) else {
         return Err(VerifyError::Unsigned);
     };
     let pk: [u8; 32] = hex_decode(pk).and_then(|v| v.try_into().ok()).ok_or(VerifyError::Malformed)?;
     let sig: [u8; 64] = hex_decode(sig).and_then(|v| v.try_into().ok()).ok_or(VerifyError::Malformed)?;
     let vk = VerifyingKey::from_bytes(&pk).map_err(|_e| VerifyError::Malformed)?;
-    vk.verify_strict(&canonical_bytes(&s.envelope), &Signature::from_bytes(&sig))
-        .map_err(|_e| VerifyError::BadSignature)?;
+    vk.verify_strict(msg, &Signature::from_bytes(&sig)).map_err(|_e| VerifyError::BadSignature)?;
     let id = peer_id_from_public_key(&pk);
-    if id != s.envelope.origin {
+    if id != origin {
         return Err(VerifyError::OriginMismatch);
     }
     Ok(id)
+}
+
+/// Parse wire JSON and verify against the exact received content. `None` if it
+/// is not an envelope at all (e.g. a hub control frame). Otherwise the parsed
+/// envelope and the verification result.
+pub fn parse_and_verify(json: &str) -> Option<(Envelope, Result<PeerId, VerifyError>)> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let env: Envelope = serde_json::from_value(v.clone()).ok()?;
+    let field = |k: &str| v.get(k).and_then(serde_json::Value::as_str);
+    let res = verify_parts(field("pk"), field("sig"), &canonical_bytes_value(&v), &env.origin);
+    Some((env, res))
+}
+
+/// Inbound decision: accept (`true`) or drop. Pure, so the matrix is testable
+/// independent of the cargo feature.
+pub fn admit(res: &Result<PeerId, VerifyError>, require_signed: bool) -> bool {
+    match res {
+        Ok(_) => true,
+        Err(VerifyError::Unsigned) => !require_signed,
+        Err(_) => false,
+    }
 }
 
 /// Inbound policy. Only available with `swarm-signed`; without it the agent
@@ -201,10 +273,119 @@ impl Verifier {
 
     /// Parse a wire string and apply the policy; `None` means drop.
     pub fn accept(&self, json: &str) -> Option<Envelope> {
-        let s = SignedEnvelope::from_json(json).ok()?;
-        self.check(&s).ok()?;
-        Some(s.envelope)
+        let (env, res) = parse_and_verify(json)?;
+        admit(&res, self.require_signed).then_some(env)
     }
+}
+
+/// Process-wide wire codec used by every transport: signs on the way out,
+/// verifies and counts drops on the way in. A single choke point keeps
+/// transports ignorant of identity. State is thread-local (wasm is
+/// single-threaded; native tests stay isolated per test thread).
+pub mod wire {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// Test-only misbehaviour, enabled by `?test=1&forge=...`.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Forge {
+        /// Sign with a throwaway key but keep our real `origin`.
+        WrongKey,
+        /// Sign correctly, then alter the JSON.
+        Tamper,
+    }
+
+    thread_local! {
+        static LOCAL: RefCell<Option<Identity>> = const { RefCell::new(None) };
+        static FORGE: Cell<Option<Forge>> = const { Cell::new(None) };
+        static UNSIGNED: Cell<usize> = const { Cell::new(0) };
+        static FORGED: Cell<usize> = const { Cell::new(0) };
+        static REQUIRE: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    pub fn set_identity(id: Identity) {
+        LOCAL.with(|l| *l.borrow_mut() = Some(id));
+    }
+
+    pub fn set_forge(f: Option<Forge>) {
+        FORGE.with(|c| c.set(f));
+    }
+
+    /// Override the feature-derived policy (tests).
+    pub fn set_require_signed(r: Option<bool>) {
+        REQUIRE.with(|c| c.set(r));
+    }
+
+    fn require_signed() -> bool {
+        REQUIRE.with(Cell::get).unwrap_or(cfg!(feature = "swarm-signed"))
+    }
+
+    /// (`dropped_unsigned`, `dropped_forged`)
+    pub fn stats() -> (usize, usize) {
+        (UNSIGNED.with(Cell::get), FORGED.with(Cell::get))
+    }
+
+    pub fn reset_stats() {
+        UNSIGNED.with(|c| c.set(0));
+        FORGED.with(|c| c.set(0));
+    }
+
+    /// Wire text for `env`. Signed when an identity is installed; unsigned
+    /// otherwise (host unit tests of bare transports).
+    pub fn encode(env: &Envelope) -> String {
+        LOCAL.with(|l| {
+            let l = l.borrow();
+            let Some(id) = l.as_ref() else {
+                return serde_json::to_string(env).expect("envelope serialises");
+            };
+            match FORGE.with(Cell::get) {
+                None => sign_envelope(id, env.clone()).to_json(),
+                Some(Forge::WrongKey) => sign_envelope(&Identity::generate(), env.clone()).to_json(),
+                Some(Forge::Tamper) => {
+                    let json = sign_envelope(id, env.clone()).to_json();
+                    let mut v: serde_json::Value = serde_json::from_str(&json).expect("own json");
+                    v["deadline"] = (env.deadline.wrapping_add(1)).into();
+                    v.to_string()
+                }
+            }
+        })
+    }
+
+    #[allow(clippy::large_enum_variant)]
+    pub enum Decoded {
+        Accept(Envelope),
+        /// Signature policy failure; already counted.
+        Dropped,
+        /// Not an envelope (hub control frame, garbage).
+        NotEnvelope,
+    }
+
+    pub fn decode(text: &str) -> Decoded {
+        decode_with(text, require_signed())
+    }
+
+    pub fn decode_with(text: &str, require: bool) -> Decoded {
+        let Some((env, res)) = parse_and_verify(text) else {
+            return Decoded::NotEnvelope;
+        };
+        if admit(&res, require) {
+            return Decoded::Accept(env);
+        }
+        let counter = if res == Err(VerifyError::Unsigned) { &UNSIGNED } else { &FORGED };
+        counter.with(|c| c.set(c.get() + 1));
+        Decoded::Dropped
+    }
+}
+
+/// Parse a persisted seed or create+persist a new identity. `get`/`set` abstract
+/// the storage so the round trip is host-testable.
+pub fn load_or_create(get: impl FnOnce() -> Option<String>, set: impl FnOnce(&str)) -> Identity {
+    if let Some(id) = get().and_then(|s| Identity::from_hex(s.trim())) {
+        return id;
+    }
+    let id = Identity::generate();
+    set(&id.to_hex());
+    id
 }
 
 pub fn hex_encode(b: &[u8]) -> String {
@@ -325,6 +506,99 @@ mod tests {
         let signed = sign_envelope(&id, env_for(&id)).to_json();
         let old: Envelope = serde_json::from_str(&signed).unwrap();
         assert_eq!(old, env_for(&id));
+    }
+
+    #[test]
+    fn unknown_extra_field_still_verifies() {
+        let id = Identity::generate();
+        let json = sign_envelope(&id, env_for(&id)).to_json();
+        // A newer peer's envelope carries a field we do not know, signed over it.
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v.as_object_mut().unwrap().remove("sig");
+        v["future_field"] = serde_json::json!({"b": 1, "a": [1, 2]});
+        let sig = id.key.sign(&canonical_bytes_value(&v));
+        v["sig"] = hex_encode(&sig.to_bytes()).into();
+        let (env, res) = parse_and_verify(&v.to_string()).unwrap();
+        assert_eq!(res, Ok(id.peer_id()));
+        assert_eq!(env, env_for(&id));
+        // Dropping that field afterwards breaks it.
+        v.as_object_mut().unwrap().remove("future_field");
+        assert_eq!(parse_and_verify(&v.to_string()).unwrap().1, Err(VerifyError::BadSignature));
+    }
+
+    #[test]
+    fn key_order_and_whitespace_irrelevant() {
+        let id = Identity::generate();
+        let json = sign_envelope(&id, env_for(&id)).to_json();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let mut pairs: Vec<_> = v.as_object().unwrap().iter().collect();
+        pairs.reverse();
+        let body: Vec<String> = pairs.iter().map(|(k, v)| format!("\"{k}\" : {v}")).collect();
+        let shuffled = format!("{{ {} }}", body.join(" ,\n "));
+        assert_eq!(parse_and_verify(&shuffled).unwrap().1, Ok(id.peer_id()));
+    }
+
+    #[test]
+    fn payload_text_round_trips_through_signature() {
+        let id = Identity::generate();
+        let mut e = env_for(&id);
+        e.payload = Payload::Opine { topic: "0.1".into() };
+        let s = sign_envelope(&id, e);
+        assert_eq!(parse_and_verify(&s.to_json()).unwrap().1, Ok(id.peer_id()));
+    }
+
+    #[test]
+    fn admit_matrix() {
+        let ok: Result<PeerId, VerifyError> = Ok("x".into());
+        let uns = Err(VerifyError::Unsigned);
+        let bad = Err(VerifyError::BadSignature);
+        let mm = Err(VerifyError::OriginMismatch);
+        for (res, require, want) in [
+            (&ok, true, true), (&ok, false, true),
+            (&uns, true, false), (&uns, false, true),
+            (&bad, true, false), (&bad, false, false),
+            (&mm, true, false), (&mm, false, false),
+        ] {
+            assert_eq!(admit(res, require), want, "{res:?} require={require}");
+        }
+    }
+
+    #[test]
+    fn wire_encode_signs_and_decode_policy_counts() {
+        use wire::{decode_with, Decoded};
+        wire::reset_stats();
+        let id = Identity::generate();
+        let env = env_for(&id);
+        wire::set_identity(Identity::from_bytes(&id.to_bytes()));
+        let good = wire::encode(&env);
+        assert!(SignedEnvelope::from_json(&good).unwrap().is_signed());
+        assert!(matches!(decode_with(&good, true), Decoded::Accept(e) if e == env));
+        let unsigned = serde_json::to_string(&env).unwrap();
+        assert!(matches!(decode_with(&unsigned, true), Decoded::Dropped));
+        assert!(matches!(decode_with(&unsigned, false), Decoded::Accept(_)));
+        wire::set_forge(Some(wire::Forge::WrongKey));
+        let wrong = wire::encode(&env);
+        wire::set_forge(Some(wire::Forge::Tamper));
+        let tampered = wire::encode(&env);
+        wire::set_forge(None);
+        for bad in [&wrong, &tampered] {
+            assert!(matches!(decode_with(bad, true), Decoded::Dropped));
+            assert!(matches!(decode_with(bad, false), Decoded::Dropped));
+        }
+        assert!(matches!(decode_with("{\"members\":3}", true), Decoded::NotEnvelope));
+        assert_eq!(wire::stats(), (1, 4));
+    }
+
+    #[test]
+    fn identity_seed_persistence_round_trip() {
+        let stored = std::cell::RefCell::new(None::<String>);
+        let a = load_or_create(|| stored.borrow().clone(), |s| *stored.borrow_mut() = Some(s.to_owned()));
+        assert!(stored.borrow().is_some());
+        let b = load_or_create(|| stored.borrow().clone(), |_| panic!("must not regenerate"));
+        assert_eq!(a.peer_id(), b.peer_id());
+        // Corrupt storage regenerates.
+        let c = load_or_create(|| Some("zz".into()), |s| *stored.borrow_mut() = Some(s.to_owned()));
+        assert_eq!(c.peer_id().len(), 16);
     }
 
     #[cfg(not(feature = "swarm-signed"))]

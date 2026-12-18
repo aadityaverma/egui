@@ -149,8 +149,12 @@ impl Libp2pRelay {
                             };
                         }
                         SwarmEvent::Behaviour(FloodsubEvent::Message(message)) => {
-                            if let Ok(env) = serde_json::from_slice::<Envelope>(&message.data) {
-                                task_inbox.borrow_mut().push(env);
+                            if let Ok(text) = std::str::from_utf8(&message.data) {
+                                if let super::identity::wire::Decoded::Accept(env) =
+                                    super::identity::wire::decode(text)
+                                {
+                                    task_inbox.borrow_mut().push(env);
+                                }
                             }
                         }
                         _ => {}
@@ -181,10 +185,7 @@ impl SwarmTransport for Libp2pRelay {
     }
 
     fn publish(&mut self, env: &Envelope) {
-        let Ok(bytes) = serde_json::to_vec(env) else {
-            *self.dropped.borrow_mut() += 1;
-            return;
-        };
+        let bytes = super::identity::wire::encode(env).into_bytes();
         if self.outbound.unbounded_send(bytes).is_err() {
             *self.dropped.borrow_mut() += 1;
         }

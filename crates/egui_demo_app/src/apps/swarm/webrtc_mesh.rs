@@ -216,6 +216,32 @@ fn handle_signal(shared: &Rc<RefCell<Shared>>, msg: serde_json::Value) {
     }
 }
 
+/// Model-weight sharing (backlog 2.9). If the page installed
+/// `globalThis.pocagiModelShare` (only when `share_model=1`), open a second,
+/// pre-negotiated data channel (id 1, label "model") on this connection and hand
+/// it to JS, which owns the shard protocol (`pocagi/src/model_share.js`). Both
+/// sides create it with the same id, so no extra signalling is needed and the
+/// existing signalling path is untouched. Bytes never touch Rust or the hub.
+fn attach_model_channel(pc: &RtcPeerConnection, other: &str) {
+    let global = js_sys::global();
+    let Ok(hook) = js_sys::Reflect::get(&global, &JsValue::from_str("pocagiModelShare")) else {
+        return;
+    };
+    if hook.is_undefined() || hook.is_null() {
+        return;
+    }
+    let init = web_sys::RtcDataChannelInit::new();
+    init.set_negotiated(true);
+    init.set_id(1);
+    let channel = pc.create_data_channel_with_data_channel_dict("model", &init);
+    channel.set_binary_type(web_sys::RtcDataChannelType::Arraybuffer);
+    if let Ok(add) = js_sys::Reflect::get(&hook, &JsValue::from_str("addPeer")) {
+        if let Some(f) = add.dyn_ref::<js_sys::Function>() {
+            let _ = f.call2(&hook, &JsValue::from_str(other), &channel);
+        }
+    }
+}
+
 fn new_peer_connection(
     shared: &Rc<RefCell<Shared>>,
     other: &str,
@@ -225,6 +251,7 @@ fn new_peer_connection(
     let cfg = RtcConfiguration::new();
     cfg.set_ice_servers(&servers);
     let pc = RtcPeerConnection::new_with_configuration(&cfg)?;
+    attach_model_channel(&pc, other);
 
     // Trickle our candidates to the far side as they are discovered.
     {
@@ -276,9 +303,11 @@ fn wire_channel(shared: &Rc<RefCell<Shared>>, other: &str, channel: &RtcDataChan
         let Some(text) = ev.data().as_string() else {
             return;
         };
-        match serde_json::from_str::<Envelope>(&text) {
-            Ok(env) => shared_msg.borrow_mut().inbox.push(env),
-            Err(_) => shared_msg.borrow_mut().dropped += 1,
+        match super::identity::wire::decode(&text) {
+            super::identity::wire::Decoded::Accept(env) => shared_msg.borrow_mut().inbox.push(env),
+            // Policy drops are counted in the wire stats.
+            super::identity::wire::Decoded::Dropped => {}
+            super::identity::wire::Decoded::NotEnvelope => shared_msg.borrow_mut().dropped += 1,
         }
     });
     channel.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
@@ -429,10 +458,7 @@ impl SwarmTransport for WebRtcMesh {
     }
 
     fn publish(&mut self, env: &Envelope) {
-        let Ok(text) = serde_json::to_string(env) else {
-            self.shared.borrow_mut().dropped += 1;
-            return;
-        };
+        let text = super::identity::wire::encode(env);
         let mut shared = self.shared.borrow_mut();
         let mut sent = 0usize;
         // Per-peer, not broadcast: a channel that is not open yet simply misses

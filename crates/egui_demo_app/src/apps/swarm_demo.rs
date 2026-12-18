@@ -520,40 +520,48 @@ fn default_nickname() -> String {
     "peer".to_owned()
 }
 
-/// Per-tab identity that survives a reload.
+/// Per-tab keypair identity that survives a reload.
 ///
-/// `sessionStorage`, not `localStorage`, is the right scope: localStorage is
-/// shared by every tab on an origin, so two tabs of the demo would claim the
-/// same `PeerId` and each would see the other as itself. sessionStorage is
-/// per-tab and survives refresh, which is what `@peer` needs to stay meaningful.
-fn persistent_peer_id() -> String {
+/// The secret seed lives in `sessionStorage` (key `pocagi.swarm.identity`), not
+/// `localStorage`: localStorage is shared by every tab on an origin, so two tabs
+/// would share one keypair, hence one `PeerId`, and each would treat the other's
+/// traffic as its own (and the e2e tests drive several tabs as distinct peers).
+/// sessionStorage is per-tab and survives refresh, so `@peer` stays meaningful.
+/// Trade-off: a closed tab loses its identity; a stable cross-session identity
+/// would need a user-visible "device key" in localStorage plus a per-tab
+/// sub-identity, which is out of scope here.
+///
+/// The peer id (`identity.peer_id()`) is mirrored to `pocagi.swarm.peer_id` for
+/// the e2e tests. Returns the identity; also installs it in the wire codec.
+fn load_identity() -> super::swarm::identity::Identity {
     #[cfg(target_arch = "wasm32")]
-    {
-        use std::fmt::Write as _;
-        if let Some(win) = web_sys::window() {
-            if let Ok(Some(store)) = win.session_storage() {
-                if let Ok(Some(existing)) = store.get_item("pocagi.swarm.peer_id") {
-                    if !existing.is_empty() {
-                        return existing;
-                    }
-                }
-                let mut bytes = [0u8; 8];
-                if getrandom_03::fill(&mut bytes).is_ok() {
-                    let mut id = String::new();
-                    for b in bytes {
-                        let _ = write!(id, "{b:02x}");
-                    }
-                    let _ = store.set_item("pocagi.swarm.peer_id", &id);
-                    return id;
-                }
-            }
+    let id = {
+        use super::swarm::identity::{load_or_create, Identity};
+        let store = web_sys::window().and_then(|w| w.session_storage().ok().flatten());
+        match &store {
+            Some(st) => load_or_create(
+                || st.get_item("pocagi.swarm.identity").ok().flatten(),
+                |hex| {
+                    let _ = st.set_item("pocagi.swarm.identity", hex);
+                },
+            ),
+            None => Identity::generate(),
         }
-        "unknown-peer".to_owned()
-    }
+    };
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        format!("host{:04x}", std::process::id() & 0xFFFF)
+    let id = super::swarm::identity::Identity::generate();
+    #[cfg(target_arch = "wasm32")]
+    if let Some(Ok(Some(st))) = web_sys::window().map(|w| w.session_storage()) {
+        let _ = st.set_item("pocagi.swarm.peer_id", &id.peer_id());
     }
+    id
+}
+
+fn persistent_peer_id() -> String {
+    let id = load_identity();
+    let peer = id.peer_id();
+    super::swarm::identity::wire::set_identity(id);
+    peer
 }
 
 /// Value of query parameter `key` in a `location.search`-style string, with or
@@ -768,6 +776,19 @@ impl SwarmDemo {
         // be driven in a browser without downloading weights.
         let test_mode = Self::swarm_test_mode();
         let search = Self::swarm_search();
+        {
+            use super::swarm::identity::wire::{set_forge, Forge};
+            // Forgery hooks are inert outside test mode.
+            set_forge(if test_mode {
+                match query_param(&search, "forge").as_deref() {
+                    Some("1") => Some(Forge::WrongKey),
+                    Some("tamper") => Some(Forge::Tamper),
+                    _ => None,
+                }
+            } else {
+                None
+            });
+        }
         let mut agent = Agent::new(
             peer_id.clone(),
             self.nickname.clone(),
@@ -1121,6 +1142,9 @@ impl SwarmDemo {
                 .unwrap_or_default(),
             "action": query_param(&search, "action"),
             "last_cmd": self.last_cmd.clone(),
+            "dropped_unsigned": super::swarm::identity::wire::stats().0,
+            "dropped_forged": super::swarm::identity::wire::stats().1,
+            "signed_required": cfg!(feature = "swarm-signed"),
             "search": search,
             "peers": peers,
             "tree": tree,
