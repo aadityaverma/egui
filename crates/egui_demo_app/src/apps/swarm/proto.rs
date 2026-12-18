@@ -54,6 +54,10 @@ pub enum Kind {
     Close,
     Hello,
     Result,
+    /// Incremental tokens for a task, addressed to the aggregator/root so a
+    /// UI or fan-out can render them live. Final chunks are still followed by
+    /// a Result; the Result remains the authoritative completion.
+    Token,
     Task,
     /// Root invitation: here is the work, bid if you can take it.
     Offer,
@@ -121,6 +125,14 @@ pub enum Payload {
         /// Attempt that produced this result; 0 for pre-lease peers.
         #[serde(default)]
         attempt: u32,
+    },
+    /// One streamed delta. `seq` is per `(task_id, attempt)`; `final` marks
+    /// the last chunk but does not replace the authoritative Result.
+    Token {
+        attempt: u32,
+        seq: u64,
+        text: String,
+        is_final: bool,
     },
     Close {
         reason: CloseReason,

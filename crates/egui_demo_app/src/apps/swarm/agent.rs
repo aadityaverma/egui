@@ -11,6 +11,7 @@ use super::proto::{
     Envelope, HELLO_INTERVAL_MS, Kind, LocalState, Payload, PeerId, PeerTable, RejectReason,
     RootTracker, TaskId, claim_delay_ms, derive_subtask, parse_decision, should_execute,
 };
+use super::stream::{StreamAccumulator, TokenChunk};
 
 /// What the local model is being asked to do for a given task.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,12 +28,30 @@ pub enum Completed {
     Failed(String),
 }
 
+/// One inference step: either a token delta or the final outcome. Token
+/// deltas are optional; implementations that cannot stream still return Done.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InferenceEvent {
+    Token { delta: String },
+    Done(Completed),
+}
+
 /// Local text generation. One outstanding job per task id.
 pub trait Inference {
     fn start(&mut self, task_id: &str, job: Job, prompt: &str);
 
     /// Non-blocking; returns whatever finished since the last call.
     fn poll(&mut self) -> Vec<(TaskId, Completed)>;
+
+    /// Non-blocking; returns token deltas and completions since the last call.
+    /// The default adapts the final-only `poll` API; streaming implementations
+    /// override this to expose partial output.
+    fn poll_events(&mut self) -> Vec<(TaskId, InferenceEvent)> {
+        self.poll()
+            .into_iter()
+            .map(|(task_id, done)| (task_id, InferenceEvent::Done(done)))
+            .collect()
+    }
 
     /// 0.0 idle .. 1.0 saturated. Drives both gossip and the accept threshold.
     fn load(&self) -> f32;
@@ -69,7 +88,8 @@ pub fn task_text(payload: &Payload) -> Option<String> {
         | Payload::Bid { .. }
         | Payload::Assign { .. }
         | Payload::Ack { .. }
-        | Payload::Reject { .. } => None,
+        | Payload::Reject { .. }
+        | Payload::Token { .. } => None,
     }
 }
 
@@ -112,6 +132,14 @@ pub enum Action {
     Publish(Envelope),
     /// A result the local UI should display, whoever produced it.
     Show {
+        root_id: TaskId,
+        task_id: TaskId,
+        by: PeerId,
+        text: String,
+    },
+    /// Incremental output for one task; `text` is the cumulative answer so
+    /// the UI can replace its partial line instead of appending every delta.
+    Partial {
         root_id: TaskId,
         task_id: TaskId,
         by: PeerId,
@@ -202,6 +230,10 @@ pub struct Agent {
     last_root_id: Option<TaskId>,
     /// Context chars this peer can accept; advertised in Hello/bids.
     max_ctx: u32,
+    /// Live per-(task, attempt) token streams. Final results remove them.
+    streams: std::collections::HashMap<(TaskId, u32), StreamAccumulator>,
+    /// Debug/tests: count of partial actions published by this agent.
+    partials_seen: usize,
 }
 
 /// Worker-side fan-out state: children of a delegated root and their results.
@@ -211,6 +243,25 @@ struct RootFanout {
     root_id: TaskId,
     children: Vec<TaskId>,
     results: Vec<(TaskId, String)>,
+}
+
+#[cfg(feature = "swarm-leases")]
+impl RootFanout {
+    /// Completed child answers, for the partial-completion path when the root
+    /// expires before every child reports.
+    fn partial(&self) -> Option<String> {
+        if self.results.is_empty() {
+            None
+        } else {
+            Some(
+                self.results
+                    .iter()
+                    .map(|(_task_id, text): &(TaskId, String)| text.clone())
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            )
+        }
+    }
 }
 
 #[cfg(feature = "swarm-leases")]
@@ -253,6 +304,8 @@ impl Agent {
             plan_first: false,
             last_root_id: None,
             max_ctx: 8192,
+            streams: std::collections::HashMap::new(),
+            partials_seen: 0,
         }
     }
 
@@ -273,6 +326,16 @@ impl Agent {
 
     pub fn in_flight(&self) -> &[InFlight] {
         &self.in_flight
+    }
+
+    /// Debug/tests: number of live token streams (partials seen but not final).
+    pub fn stream_count(&self) -> usize {
+        self.streams.len()
+    }
+
+    /// Debug/tests: count of partial actions published by this agent.
+    pub fn partials_seen(&self) -> usize {
+        self.partials_seen
     }
 
     /// Takes `&mut self` because each Hello needs a *fresh* `msg_id`.
@@ -810,6 +873,37 @@ impl Agent {
             }
 
             Kind::Close => {
+                let mut actions = Vec::new();
+                // If this peer was aggregating children, send what it has
+                // before dropping the fan-out; the root can show a partial.
+                #[cfg(feature = "swarm-leases")]
+                let partials: Vec<(TaskId, u32, String)> = self
+                    .fanouts
+                    .iter()
+                    .filter(|(root_id, fanout)| {
+                        root_id.as_str() == env.root_id && !fanout.results.is_empty()
+                    })
+                    .map(|(root_id, fanout)| {
+                        let partial = fanout
+                            .results
+                            .iter()
+                            .map(|(_, text): &(TaskId, String)| text.clone())
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        (root_id.clone(), fanout.attempt, partial)
+                    })
+                    .collect();
+                #[cfg(feature = "swarm-leases")]
+                for (_root_id, attempt, partial) in partials {
+                    actions.push(Action::Publish(self.result_envelope(
+                        &env,
+                        format!("(partial: {partial})"),
+                        attempt,
+                    )));
+                }
+                #[cfg(feature = "swarm-leases")]
+                self.fanouts.retain(|root_id, _| root_id != &env.root_id);
+
                 self.closed_roots.insert(env.root_id.clone());
                 // Abandon anything still queued or running for this root.
                 self.deferred.retain(|(_, e)| e.root_id != env.root_id);
@@ -829,10 +923,43 @@ impl Agent {
                     Payload::Close { reason } => reason,
                     _ => CloseReason::Cancelled,
                 };
-                vec![Action::Closed {
+                actions.push(Action::Closed {
                     root_id: env.root_id,
                     reason,
-                }]
+                });
+                actions
+            }
+
+            Kind::Token => {
+                let Payload::Token {
+                    attempt,
+                    seq,
+                    text,
+                    is_final,
+                } = &env.payload
+                else {
+                    return Vec::new();
+                };
+                let key = (env.task_id.clone(), *attempt);
+                let cumulative = self.streams.entry(key).or_default().push(TokenChunk {
+                    task_id: env.task_id.clone(),
+                    attempt: *attempt,
+                    seq: *seq,
+                    text: text.clone(),
+                    is_final: *is_final,
+                });
+                match cumulative {
+                    Some(text) => {
+                        self.partials_seen = self.partials_seen.saturating_add(1);
+                        vec![Action::Partial {
+                            root_id: env.root_id.clone(),
+                            task_id: env.task_id.clone(),
+                            by: env.origin.clone(),
+                            text,
+                        }]
+                    }
+                    None => Vec::new(),
+                }
             }
 
             Kind::Result => {
@@ -845,7 +972,8 @@ impl Agent {
                 #[cfg(feature = "swarm-leases")]
                 if let Some(rf) = self.root_fanouts.get_mut(&env.root_id) {
                     if rf.children.iter().any(|c| c == &env.task_id) {
-                        if let Payload::Result { text, .. } = &env.payload {
+                        if let Payload::Result { text, attempt, .. } = &env.payload {
+                            self.streams.remove(&(env.task_id.clone(), *attempt));
                             if !rf.results.iter().any(|(tid, _)| tid == &env.task_id) {
                                 rf.results.push((env.task_id.clone(), text.clone()));
                             }
@@ -885,7 +1013,8 @@ impl Agent {
                 #[cfg(feature = "swarm-leases")]
                 if let Some(fanout) = self.fanouts.get_mut(&env.root_id) {
                     if fanout.children.iter().any(|c| c == &env.task_id) {
-                        if let Payload::Result { text, .. } = &env.payload {
+                        if let Payload::Result { text, attempt, .. } = &env.payload {
+                            self.streams.remove(&(env.task_id.clone(), *attempt));
                             if !fanout.results.iter().any(|(tid, _)| tid == &env.task_id) {
                                 fanout.results.push((env.task_id.clone(), text.clone()));
                             }
@@ -1044,8 +1173,150 @@ impl Agent {
             Job::Answer => text,
             Job::Route => route_prompt(&text, env.hops_remaining()),
         };
-        inf.start(&env.task_id, job, &prompt);
-        self.in_flight.push(InFlight { env, job, lease });
+        if job == Job::Answer {
+            self.start_answer(env, inf, lease);
+        } else {
+            inf.start(&env.task_id, job, &prompt);
+            self.in_flight.push(InFlight { env, job, lease });
+        }
+    }
+
+    fn start_answer(&mut self, env: Envelope, inf: &mut dyn Inference, lease: Option<Lease>) {
+        let attempt = lease.as_ref().map(|l| l.attempt).unwrap_or(0);
+        let text = task_text(&env.payload).unwrap_or_default();
+        self.streams
+            .insert((env.task_id.clone(), attempt), StreamAccumulator::new());
+        inf.start(&env.task_id, Job::Answer, &text);
+        self.in_flight.push(InFlight {
+            env,
+            job: Job::Answer,
+            lease,
+        });
+    }
+
+    /// Local token delta: append to the per-task accumulator, expose a
+    /// cumulative partial, and forward the delta to the root when this peer is
+    /// not the root (so the root can render the worker's progress live).
+    fn partial_action(&mut self, task_id: &str, delta: &str) -> Vec<Action> {
+        let Some(idx) = self.in_flight.iter().position(|f| f.env.task_id == task_id) else {
+            return Vec::new();
+        };
+        let (root_id, origin, attempt, env_for_token, aggregator) = {
+            let flight = &self.in_flight[idx];
+            if flight.job != Job::Answer {
+                return Vec::new();
+            }
+            // For worker fan-outs the aggregator is the root that delegated
+            // this worker, not the immediate parent task origin.
+            #[cfg(feature = "swarm-leases")]
+            let fanout_origin = self
+                .fanouts
+                .get(&flight.env.root_id)
+                .map(|f| f.origin.clone());
+            #[cfg(not(feature = "swarm-leases"))]
+            let fanout_origin: Option<PeerId> = None;
+            let aggregator = fanout_origin.unwrap_or_else(|| flight.env.origin.clone());
+            (
+                flight.env.root_id.clone(),
+                flight.env.origin.clone(),
+                flight.lease.as_ref().map(|l| l.attempt).unwrap_or(0),
+                flight.env.clone(),
+                aggregator,
+            )
+        };
+        let key = (task_id.to_owned(), attempt);
+        let (cumulative, seq) = self.streams.entry(key).or_default().append(delta);
+        let mut actions = vec![Action::Partial {
+            root_id: root_id.clone(),
+            task_id: task_id.to_owned(),
+            by: origin.clone(),
+            text: cumulative,
+        }];
+        if aggregator != self.peer_id {
+            actions.push(Action::Publish(self.token_envelope(
+                &env_for_token,
+                &aggregator,
+                attempt,
+                seq,
+                delta.to_owned(),
+                false,
+            )));
+        }
+        actions
+    }
+
+    /// When a generation finishes, emit one final token for non-root workers
+    /// so the aggregator's stream reaches the final text. The authoritative
+    /// Result still follows.
+    fn final_token_action(&mut self, task_id: &str) -> Vec<Action> {
+        let Some(idx) = self.in_flight.iter().position(|f| f.env.task_id == task_id) else {
+            return Vec::new();
+        };
+        let (aggregator, attempt, env_for_token, final_text, seq) = {
+            let flight = &self.in_flight[idx];
+            if flight.job != Job::Answer {
+                return Vec::new();
+            }
+            #[cfg(feature = "swarm-leases")]
+            let fanout_origin = self
+                .fanouts
+                .get(&flight.env.root_id)
+                .map(|f| f.origin.clone());
+            #[cfg(not(feature = "swarm-leases"))]
+            let fanout_origin: Option<PeerId> = None;
+            let aggregator = fanout_origin.unwrap_or_else(|| flight.env.origin.clone());
+            let attempt = flight.lease.as_ref().map(|l| l.attempt).unwrap_or(0);
+            let stream = self.streams.get(&(task_id.to_owned(), attempt));
+            let (final_text, seq) = match stream {
+                Some(stream) if !stream.text().is_empty() => {
+                    (stream.text().to_owned(), stream.seq())
+                }
+                _ => return Vec::new(),
+            };
+            (aggregator, attempt, flight.env.clone(), final_text, seq)
+        };
+        if aggregator == self.peer_id {
+            return Vec::new();
+        }
+        vec![Action::Publish(self.token_envelope(
+            &env_for_token,
+            &aggregator,
+            attempt,
+            seq,
+            // Empty final delta: the accumulated text is already in the
+            // root's stream; this only advances it to the final state.
+            String::new(),
+            true,
+        ))]
+    }
+
+    fn token_envelope(
+        &mut self,
+        env: &Envelope,
+        target: &str,
+        attempt: u32,
+        seq: u64,
+        delta: String,
+        is_final: bool,
+    ) -> Envelope {
+        Envelope {
+            msg_id: self.next_id("tok"),
+            task_id: env.task_id.clone(),
+            root_id: env.root_id.clone(),
+            kind: Kind::Token,
+            origin: self.peer_id.clone(),
+            target: Some(target.to_owned()),
+            hops: 0,
+            max_hops: env.max_hops,
+            deadline: env.deadline,
+            path: env.path.clone(),
+            payload: Payload::Token {
+                attempt,
+                seq,
+                text: delta,
+                is_final,
+            },
+        }
     }
 
     /// Periodic work: gossip, expiry, deferred claims, finished generations.
@@ -1090,13 +1361,39 @@ impl Agent {
             })
             .collect();
         for (root_id, reason) in expired {
+            // If any children already answered, expose them before the
+            // expiry close instead of throwing the completed work away.
+            #[cfg(feature = "swarm-leases")]
+            {
+                if let Some(rf) = self.root_fanouts.get(&root_id) {
+                    if let Some(partial) = rf.partial() {
+                        actions.push(Action::Show {
+                            root_id: root_id.clone(),
+                            task_id: root_id.clone(),
+                            by: self.peer_id.clone(),
+                            text: format!("(partial: {partial})"),
+                        });
+                    }
+                }
+                self.root_fanouts.remove(&root_id);
+            }
             self.closed_roots.insert(root_id.clone());
             actions.push(Action::Publish(self.close_envelope(&root_id, reason)));
             actions.push(Action::Closed { root_id, reason });
         }
 
-        for (task_id, outcome) in inf.poll() {
-            actions.extend(self.finish(&task_id, outcome, inf, now_ms));
+        for (task_id, event) in inf.poll_events() {
+            match event {
+                InferenceEvent::Token { delta } => {
+                    actions.extend(self.partial_action(&task_id, &delta));
+                }
+                InferenceEvent::Done(outcome) => {
+                    // Send a final token so a root that has been collecting
+                    // deltas can finalize even if the Result is delayed.
+                    actions.extend(self.final_token_action(&task_id));
+                    actions.extend(self.finish(&task_id, outcome, inf, now_ms));
+                }
+            }
         }
         actions
     }
@@ -1113,6 +1410,7 @@ impl Agent {
         };
         let InFlight { env, job, lease } = self.in_flight.remove(idx);
         let attempt = lease.as_ref().map(|l| l.attempt).unwrap_or(0);
+        self.streams.remove(&(env.task_id.clone(), attempt));
 
         if self.closed_roots.contains(&env.root_id) {
             return Vec::new();
@@ -1339,15 +1637,9 @@ impl Agent {
     pub fn answer_locally(&mut self, env: Envelope, inf: &mut dyn Inference, lease: Option<Lease>) {
         let mut env = env;
         env.kind = Kind::Task;
-        let Some(text) = task_text(&env.payload) else {
-            return;
-        };
-        inf.start(&env.task_id, Job::Answer, &text);
-        self.in_flight.push(InFlight {
-            env,
-            job: Job::Answer,
-            lease,
-        });
+        if task_text(&env.payload).is_some() {
+            self.start_answer(env, inf, lease);
+        }
     }
 
     fn result_envelope(&mut self, env: &Envelope, text: String, attempt: u32) -> Envelope {
@@ -1648,6 +1940,365 @@ mod tests {
             agent.in_flight().is_empty(),
             "late task for closed root ignored"
         );
+    }
+
+    #[test]
+    fn answer_stream_emits_partial_then_a_single_final() {
+        #[derive(Clone)]
+        struct StreamingModel {
+            queue: std::collections::VecDeque<(TaskId, InferenceEvent)>,
+        }
+
+        impl Inference for StreamingModel {
+            fn start(&mut self, task_id: &str, _job: Job, _prompt: &str) {
+                for delta in ["Hel", "lo", "!"] {
+                    self.queue.push_back((
+                        task_id.to_owned(),
+                        InferenceEvent::Token {
+                            delta: delta.to_owned(),
+                        },
+                    ));
+                }
+                self.queue.push_back((
+                    task_id.to_owned(),
+                    InferenceEvent::Done(Completed::Text("Hello!".to_owned())),
+                ));
+            }
+
+            fn poll(&mut self) -> Vec<(TaskId, Completed)> {
+                Vec::new()
+            }
+
+            fn poll_events(&mut self) -> Vec<(TaskId, InferenceEvent)> {
+                self.queue.drain(..).collect()
+            }
+
+            fn load(&self) -> f32 {
+                0.0
+            }
+
+            fn is_ready(&self) -> bool {
+                true
+            }
+
+            fn tok_per_s(&self) -> f32 {
+                100.0
+            }
+        }
+
+        let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
+        let mut model = StreamingModel {
+            queue: Default::default(),
+        };
+        agent.on_envelope(
+            incoming_task("them", Some("me"), DEFAULT_MAX_HOPS),
+            &mut model,
+            0,
+            0.0,
+        );
+
+        let mut partials = Vec::new();
+        let mut results = Vec::new();
+        for tick in 0..10 {
+            for action in agent.tick(&mut model, tick as u64 + 1) {
+                match action {
+                    Action::Partial { task_id, text, .. } => partials.push((task_id, text)),
+                    Action::Publish(env) if env.kind == Kind::Result => {
+                        if let Payload::Result { text, .. } = env.payload {
+                            results.push(text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(
+            partials,
+            vec![
+                ("t-remote".into(), "Hel".into()),
+                ("t-remote".into(), "Hello".into()),
+                ("t-remote".into(), "Hello!".into()),
+            ],
+            "partials should be cumulative and in order"
+        );
+        assert_eq!(
+            results,
+            vec!["Hello!".to_owned()],
+            "final result must arrive once"
+        );
+    }
+
+    #[test]
+    fn incoming_tokens_dedupe_reorder_and_emit_cumulative_partials() {
+        let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
+        let mut model = ScriptedModel::ready(vec![]);
+        let token = |seq: u64, text: &str, done: bool| Envelope {
+            msg_id: format!("tok-{seq}"),
+            task_id: "t-remote".into(),
+            root_id: "r-remote".into(),
+            kind: Kind::Token,
+            origin: "them".into(),
+            target: Some("me".into()),
+            hops: 1,
+            max_hops: DEFAULT_MAX_HOPS,
+            deadline: 100_000,
+            path: vec!["them".into()],
+            payload: Payload::Token {
+                attempt: 1,
+                seq,
+                text: text.into(),
+                is_final: done,
+            },
+        };
+
+        let mut partials = Vec::new();
+        for action in agent.on_envelope(token(2, "!", true), &mut model, 1, 0.0) {
+            if let Action::Partial { text, .. } = action {
+                partials.push(text);
+            }
+        }
+        assert!(partials.is_empty(), "gap must buffer the final chunk");
+        for action in agent.on_envelope(token(0, "Hel", false), &mut model, 2, 0.0) {
+            if let Action::Partial { text, .. } = action {
+                partials.push(text);
+            }
+        }
+        for action in agent.on_envelope(token(1, "lo", false), &mut model, 3, 0.0) {
+            if let Action::Partial { text, .. } = action {
+                partials.push(text);
+            }
+        }
+        let before = partials.len();
+        for action in agent.on_envelope(token(0, "Hel", false), &mut model, 4, 0.0) {
+            if let Action::Partial { text, .. } = action {
+                partials.push(text);
+            }
+        }
+        assert_eq!(partials.len(), before, "duplicate seq must not re-render");
+        assert_eq!(
+            partials,
+            vec!["Hello!".to_owned()],
+            "reordered chunks should complete when the gap fills"
+        );
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn root_fanout_partial_returns_completed_children_only() {
+        let rf = RootFanout {
+            root_id: "r".into(),
+            children: vec!["t1".into(), "t2".into(), "t3".into()],
+            results: vec![("t1".into(), "one".into()), ("t3".into(), "three".into())],
+        };
+        assert_eq!(rf.partial(), Some("one | three".to_owned()));
+        let empty = RootFanout {
+            root_id: "r".into(),
+            children: vec!["t1".into()],
+            results: Vec::new(),
+        };
+        assert_eq!(empty.partial(), None);
+    }
+
+    #[test]
+    fn non_root_streams_tokens_to_the_root_and_the_root_renders_them() {
+        #[derive(Clone)]
+        struct StreamingModel {
+            queue: std::collections::VecDeque<(TaskId, InferenceEvent)>,
+        }
+
+        impl Inference for StreamingModel {
+            fn start(&mut self, task_id: &str, _job: Job, _prompt: &str) {
+                for delta in ["Hel", "lo", "!"] {
+                    self.queue.push_back((
+                        task_id.to_owned(),
+                        InferenceEvent::Token {
+                            delta: delta.to_owned(),
+                        },
+                    ));
+                }
+                self.queue.push_back((
+                    task_id.to_owned(),
+                    InferenceEvent::Done(Completed::Text("Hello!".to_owned())),
+                ));
+            }
+
+            fn poll(&mut self) -> Vec<(TaskId, Completed)> {
+                Vec::new()
+            }
+
+            fn poll_events(&mut self) -> Vec<(TaskId, InferenceEvent)> {
+                self.queue.drain(..).collect()
+            }
+
+            fn load(&self) -> f32 {
+                0.0
+            }
+
+            fn is_ready(&self) -> bool {
+                true
+            }
+
+            fn tok_per_s(&self) -> f32 {
+                100.0
+            }
+        }
+
+        let mut worker = Agent::new("w".into(), "worker".into(), "qwen".into());
+        let mut model = StreamingModel {
+            queue: Default::default(),
+        };
+        // Hops exhausted -> this peer answers directly.
+        worker.on_envelope(incoming_task("root", Some("w"), 0), &mut model, 0, 0.0);
+        let mut forwarded = Vec::new();
+        for tick in 0..10 {
+            for action in worker.tick(&mut model, tick as u64 + 1) {
+                if let Action::Publish(env) = action {
+                    if env.kind == Kind::Token {
+                        forwarded.push(env);
+                    }
+                }
+            }
+        }
+        assert!(!forwarded.is_empty(), "worker must forward tokens to root");
+        assert!(
+            forwarded
+                .iter()
+                .all(|t| t.target.as_deref() == Some("root"))
+        );
+
+        let mut root = Agent::new("root".into(), "root".into(), "qwen".into());
+        let mut root_model = ScriptedModel::ready(vec![]);
+        let mut partials = Vec::new();
+        for token in forwarded {
+            for action in root.on_envelope(token, &mut root_model, 10, 0.0) {
+                if let Action::Partial { text, .. } = action {
+                    partials.push(text);
+                }
+            }
+        }
+        assert_eq!(partials, vec!["Hello!".to_owned()]);
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn root_fanout_receives_stream_partials_from_workers() {
+        #[derive(Clone)]
+        struct StreamingModel {
+            queue: std::collections::VecDeque<(TaskId, InferenceEvent)>,
+        }
+
+        impl Inference for StreamingModel {
+            fn start(&mut self, task_id: &str, _job: Job, _prompt: &str) {
+                for delta in ["a", "b"] {
+                    self.queue.push_back((
+                        task_id.to_owned(),
+                        InferenceEvent::Token {
+                            delta: delta.to_owned(),
+                        },
+                    ));
+                }
+                self.queue.push_back((
+                    task_id.to_owned(),
+                    InferenceEvent::Done(Completed::Text("ab".to_owned())),
+                ));
+            }
+
+            fn poll(&mut self) -> Vec<(TaskId, Completed)> {
+                Vec::new()
+            }
+
+            fn poll_events(&mut self) -> Vec<(TaskId, InferenceEvent)> {
+                self.queue.drain(..).collect()
+            }
+
+            fn load(&self) -> f32 {
+                0.0
+            }
+
+            fn is_ready(&self) -> bool {
+                true
+            }
+
+            fn tok_per_s(&self) -> f32 {
+                100.0
+            }
+        }
+
+        let mut root = Agent::new("root".into(), "root".into(), "qwen".into());
+        root.set_plan_first(true);
+        let hello = |id: &str| Envelope {
+            msg_id: format!("{id}-hello"),
+            task_id: "-".into(),
+            root_id: "-".into(),
+            kind: Kind::Hello,
+            origin: id.into(),
+            target: None,
+            hops: 0,
+            max_hops: 0,
+            deadline: u64::MAX,
+            path: vec![],
+            payload: Payload::Hello {
+                nickname: id.into(),
+                model_id: "qwen".into(),
+                model_ready: true,
+                caps: vec![Cap::Answer],
+                load: 0.0,
+                tok_per_s: 1.0,
+                max_ctx: 8192,
+            },
+        };
+        let mut root_model =
+            ScriptedModel::ready(vec![r#"{"action":"split","subtasks":["a","b"]}"#.into()]);
+        root.on_envelope(hello("w1"), &mut root_model, 0, 0.0);
+        root.on_envelope(hello("w2"), &mut root_model, 0, 0.0);
+        root.submit("root task".into(), None, 0);
+        let mut children = Vec::new();
+        for tick in 0..10 {
+            for action in root.tick(&mut root_model, tick as u64 + 1) {
+                if let Action::Publish(env) = action {
+                    if env.kind == Kind::Task {
+                        children.push(env);
+                    }
+                }
+            }
+            if children.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(children.len(), 2, "root published no children");
+
+        let mut partials = Vec::new();
+        for child in &children {
+            let mut worker = Agent::new(
+                child.target.clone().unwrap(),
+                "worker".into(),
+                "qwen".into(),
+            );
+            let mut model = StreamingModel {
+                queue: Default::default(),
+            };
+            worker.on_envelope(child.clone(), &mut model, 0, 0.0);
+            let mut tokens = Vec::new();
+            for tick in 0..10 {
+                for action in worker.tick(&mut model, tick as u64 + 1) {
+                    if let Action::Publish(env) = action {
+                        if env.kind == Kind::Token {
+                            tokens.push(env);
+                        }
+                    }
+                }
+            }
+            assert!(!tokens.is_empty(), "worker must forward tokens");
+            for token in tokens {
+                for action in root.on_envelope(token, &mut root_model, 20, 0.0) {
+                    if let Action::Partial { text, .. } = action {
+                        partials.push(text);
+                    }
+                }
+            }
+        }
+        assert_eq!(partials, vec!["ab".to_owned(), "ab".to_owned()]);
     }
 
     #[test]

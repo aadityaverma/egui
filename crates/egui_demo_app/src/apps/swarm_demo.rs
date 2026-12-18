@@ -6,7 +6,7 @@
 //! testable on the host.
 
 use super::swarm::{
-    agent::{Action, Agent, Completed, Inference, Job},
+    agent::{Action, Agent, Completed, Inference, InferenceEvent, Job},
     fallback::{Chain, TransportFactory, Unimplemented},
     proto::{CloseReason, Envelope, Kind, Payload, TaskId, short},
     transport::{SwarmTransport, TransportHealth, TransportKind, WsHub, default_hub_url},
@@ -31,6 +31,8 @@ struct Line {
     who: String,
     text: String,
     local: bool,
+    task_id: Option<String>,
+    partial: bool,
 }
 
 /// A node in the task tree: what was asked, who took it, how it ended.
@@ -71,6 +73,9 @@ struct LocalModel {
     status: std::rc::Rc<std::cell::RefCell<String>>,
     #[cfg(target_arch = "wasm32")]
     inbox: std::rc::Rc<std::cell::RefCell<Vec<(TaskId, Completed)>>>,
+    /// Token deltas waiting to be drained by the agent's event loop.
+    #[cfg(target_arch = "wasm32")]
+    tokens: std::rc::Rc<std::cell::RefCell<Vec<(TaskId, String)>>>,
     /// Measured tokens/second from the last finished generation, carried out of
     /// the async task. `GenQueue` owns the arithmetic so it is not duplicated.
     rate: std::rc::Rc<std::cell::RefCell<crate::apps::llm::GenQueue>>,
@@ -86,6 +91,8 @@ impl LocalModel {
             ready: std::rc::Rc::new(std::cell::Cell::new(
                 test_mode || cfg!(not(target_arch = "wasm32")),
             )),
+            #[cfg(target_arch = "wasm32")]
+            tokens: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             status: std::rc::Rc::new(std::cell::RefCell::new(
                 if cfg!(target_arch = "wasm32") {
                     "model not loaded"
@@ -186,6 +193,15 @@ impl Inference for LocalModel {
                     format!("[stub] {answer}")
                 }
             };
+            if self.test_mode && job == Job::Answer {
+                // Emit the answer as token deltas so the UI/stream path is
+                // exercised without a model download. Route jobs stay whole.
+                let chars: Vec<char> = text.chars().collect();
+                for chunk in chars.chunks(8) {
+                    let piece: String = chunk.iter().collect();
+                    self.tokens.borrow_mut().push((task_id.to_owned(), piece));
+                }
+            }
             self.inbox
                 .borrow_mut()
                 .push((task_id.to_owned(), Completed::Text(text)));
@@ -197,6 +213,7 @@ impl Inference for LocalModel {
         self.running += 1;
         let task_id = task_id.to_owned();
         let inbox = self.inbox.clone();
+        let tokens = self.tokens.clone();
 
         let messages = serde_json::json!([
             { "role": "system", "content": match job {
@@ -212,7 +229,12 @@ impl Inference for LocalModel {
         wasm_bindgen_futures::spawn_local(async move {
             let collected = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
             let sink = collected.clone();
+            let token_queue = tokens.clone();
+            let token_task = task_id.clone();
             let on_token = Closure::<dyn FnMut(String)>::new(move |token: String| {
+                token_queue
+                    .borrow_mut()
+                    .push((token_task.clone(), token.clone()));
                 sink.borrow_mut().push_str(&token);
             });
 
@@ -256,6 +278,23 @@ impl Inference for LocalModel {
             ),
         };
         self.done.push((task_id.to_owned(), Completed::Text(text)));
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn poll_events(&mut self) -> Vec<(TaskId, InferenceEvent)> {
+        let mut out = Vec::new();
+        let tokens = std::mem::take(&mut *self.tokens.borrow_mut());
+        out.extend(
+            tokens
+                .into_iter()
+                .map(|(task_id, delta)| (task_id, InferenceEvent::Token { delta })),
+        );
+        let done = std::mem::take(&mut *self.inbox.borrow_mut());
+        out.extend(
+            done.into_iter()
+                .map(|(task_id, done)| (task_id, InferenceEvent::Done(done))),
+        );
+        out
     }
 
     fn poll(&mut self) -> Vec<(TaskId, Completed)> {
@@ -557,13 +596,59 @@ impl SwarmDemo {
                     text,
                 } => {
                     Self::note_result(&mut self.tree, &task_id, &by);
+                    let final_line = Line {
+                        who: short(&by),
+                        text: text.clone(),
+                        local: by == agent.peer_id,
+                        task_id: Some(task_id.clone()),
+                        partial: false,
+                    };
                     for session in &mut self.sessions {
                         if session.root_id.as_deref() == Some(root_id.as_str()) {
-                            session.log.push(Line {
-                                who: short(&by),
-                                text: text.clone(),
-                                local: by == agent.peer_id,
-                            });
+                            // Replace the live partial for this exact task when
+                            // there is one; aggregated finals (root task id)
+                            // append beside the child partials.
+                            if let Some(line) = session.log.iter_mut().rev().find(|l| {
+                                l.partial && l.task_id.as_deref() == Some(task_id.as_str())
+                            }) {
+                                line.who = final_line.who.clone();
+                                line.text = final_line.text.clone();
+                                line.local = final_line.local;
+                                line.partial = false;
+                            } else {
+                                session.log.push(final_line.clone());
+                            }
+                        }
+                    }
+                }
+                Action::Partial {
+                    root_id,
+                    task_id,
+                    by,
+                    text,
+                } => {
+                    if let Some(session) = self
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.root_id.as_deref() == Some(root_id.as_str()))
+                    {
+                        let partial = Line {
+                            who: short(&by),
+                            text: text.clone(),
+                            local: by == agent.peer_id,
+                            task_id: Some(task_id.clone()),
+                            partial: true,
+                        };
+                        if let Some(line) =
+                            session.log.iter_mut().rev().find(|l| {
+                                l.partial && l.task_id.as_deref() == Some(task_id.as_str())
+                            })
+                        {
+                            line.who = partial.who;
+                            line.text = partial.text;
+                            line.local = partial.local;
+                        } else {
+                            session.log.push(partial);
                         }
                     }
                 }
@@ -579,6 +664,8 @@ impl SwarmDemo {
                                 who: "swarm".to_owned(),
                                 text: format!("— closed: {reason:?}"),
                                 local: false,
+                                task_id: None,
+                                partial: false,
                             });
                         }
                     }
@@ -854,6 +941,8 @@ impl SwarmDemo {
             "has_agent": self.agent.is_some(),
             "has_chain": self.chain.is_some(),
             "in_flight": self.agent.as_ref().map(|a| a.in_flight().len()).unwrap_or(0),
+            "streams": self.agent.as_ref().map(|a| a.stream_count()).unwrap_or(0),
+            "partials": self.agent.as_ref().map(|a| a.partials_seen()).unwrap_or(0),
             "declines": self
                 .agent
                 .as_ref()
@@ -964,6 +1053,8 @@ impl SwarmDemo {
                     None => text,
                 },
                 local: true,
+                task_id: None,
+                partial: false,
             });
             session.input.clear();
         }

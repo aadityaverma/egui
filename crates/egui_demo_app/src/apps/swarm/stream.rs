@@ -38,6 +38,26 @@ impl StreamAccumulator {
         self.done
     }
 
+    /// Next sequence number; used to attach a final token after the last delta.
+    pub fn seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Append a delta from a live stream. Returns `(cumulative_text, seq)` so
+    /// the caller can echo the same sequence number back over the wire.
+    pub fn append(&mut self, delta: &str) -> (String, u64) {
+        let seq = self.next_seq;
+        let chunk = TokenChunk {
+            task_id: String::new(),
+            attempt: 0,
+            seq,
+            text: delta.to_owned(),
+            is_final: false,
+        };
+        let _ = self.push(chunk);
+        (self.text().to_owned(), seq)
+    }
+
     /// Accept one chunk. Returns the accumulated text when the stream finalizes,
     /// otherwise `None`. Duplicates and early/out-of-order chunks never
     /// corrupt the text; they are buffered until their turn.
