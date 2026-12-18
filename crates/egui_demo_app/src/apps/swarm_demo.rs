@@ -672,19 +672,9 @@ impl SwarmDemo {
                     };
                     for session in &mut self.sessions {
                         if session.root_id.as_deref() == Some(root_id.as_str()) {
-                            // Replace the live partial for this exact task when
-                            // there is one; aggregated finals (root task id)
-                            // append beside the child partials.
-                            if let Some(line) = session.log.iter_mut().rev().find(|l| {
-                                l.partial && l.task_id.as_deref() == Some(task_id.as_str())
-                            }) {
-                                line.who = final_line.who.clone();
-                                line.text = final_line.text.clone();
-                                line.local = final_line.local;
-                                line.partial = false;
-                            } else {
-                                session.log.push(final_line.clone());
-                            }
+                            // Keep the partial lines visible: the final is a
+                            // separate line, not a replacement for the stream.
+                            session.log.push(final_line.clone());
                         }
                     }
                 }
@@ -706,17 +696,9 @@ impl SwarmDemo {
                             task_id: Some(task_id.clone()),
                             partial: true,
                         };
-                        if let Some(line) =
-                            session.log.iter_mut().rev().find(|l| {
-                                l.partial && l.task_id.as_deref() == Some(task_id.as_str())
-                            })
-                        {
-                            line.who = partial.who;
-                            line.text = partial.text;
-                            line.local = partial.local;
-                        } else {
-                            session.log.push(partial);
-                        }
+                        // Append every partial instead of rewriting the last
+                        // one, so the UI keeps the partial lines on screen.
+                        session.log.push(partial);
                     }
                 }
                 Action::Closed { root_id, reason } => {
