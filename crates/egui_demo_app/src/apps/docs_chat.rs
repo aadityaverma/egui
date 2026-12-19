@@ -481,7 +481,7 @@ fn finish_doc_answer(used: &[Passage], text: Result<String, String>) -> DocsAnsw
     let passage_texts: Vec<String> = used.iter().map(|p| p.text.clone()).collect();
     match text {
         Ok(t) => {
-            let t = clean_block(t, 3000);
+            let t = clean_block(&t, 3000);
             let t = t.trim();
             let norm = t.to_lowercase().replace('.', "");
             if t.is_empty() || norm.contains(MODEL_NOT_IN_DOCUMENTS) {
