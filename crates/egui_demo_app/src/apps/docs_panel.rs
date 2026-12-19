@@ -416,7 +416,7 @@ pub fn peer_log_line(e: &PeerLogEntry) -> String {
     let secs = (e.at / 1000.0) as i64;
     let (h, m) = ((secs / 3600).rem_euclid(24), (secs / 60).rem_euclid(60));
     // A peer wrote `q` (and could pick its id): flatten it like file text, bidi overrides included.
-    let from = clean_line(&e.from, 8);
+    let from: String = clean_line(&e.from, usize::MAX).chars().take(8).collect();
     let q = clean_line(&e.q, 80);
     let files = if e.files.is_empty() {
         String::new()
