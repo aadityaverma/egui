@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use super::docs_bridge::{FileStatus, Flags, Source};
-
+use super::docs_chat::{clean_block, clean_line};
 /// Poll period while any file is still being processed.
 const POLL_BUSY_SECS: f64 = 0.5;
 /// Poll period when everything is ready (or failed).
@@ -346,16 +346,20 @@ pub struct PreviewData {
 
 pub fn cell_text(c: &PCell) -> String {
     if let Some(w) = &c.w {
-        return w.clone();
+        return clean_line(w, PREVIEW_CELL_CHARS);
     }
     match &c.v {
         serde_json::Value::Null => String::new(),
-        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::String(s) => clean_line(s, PREVIEW_CELL_CHARS),
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
-        other => other.to_string(),
+        other => clean_line(&other.to_string(), PREVIEW_CELL_CHARS),
     }
 }
+
+/// Longest cell text drawn in the preview grid, and longest block text drawn in the document preview.
+const PREVIEW_CELL_CHARS: usize = 300;
+const PREVIEW_BLOCK_CHARS: usize = 20_000;
 
 /// "(OCR 87%)" tag for a block read by OCR.
 pub fn block_tag(b: &PBlock) -> Option<String> {
@@ -671,7 +675,7 @@ impl DocsPanel {
         let mut open_preview = false;
         ui.horizontal(|ui| {
             ui.label(kind_icon(&f.kind));
-            ui.strong(&f.name);
+            ui.strong(clean_line(&f.name, 80));
             ui.weak(format_size(f.size));
         });
         let warn = ui.visuals().warn_fg_color;
@@ -714,7 +718,7 @@ impl DocsPanel {
                             Some(w) => format!("{w}: {}", i.message),
                             None => i.message.clone(),
                         };
-                        ui.colored_label(c, text);
+                        ui.colored_label(c, clean_line(&text, 300));
                     }
                 });
         }
@@ -781,7 +785,7 @@ fn preview_body(ui: &mut egui::Ui, st: &mut State) {
         let sheets = st.preview.data.as_ref().map(|d| d.sheets.clone()).unwrap_or_default();
         let current = st.preview.data.as_ref().and_then(|d| d.sheet.clone()).or_else(|| st.preview.sheet.clone());
         if !sheets.is_empty() {
-            egui::ComboBox::from_label("Sheet").selected_text(current.clone().unwrap_or_default()).show_ui(ui, |ui| {
+            egui::ComboBox::from_label("Sheet").selected_text(clean_line(&current.clone().unwrap_or_default(), 60)).show_ui(ui, |ui| {
                 for s in &sheets {
                     if ui.selectable_label(current.as_deref() == Some(s), s).clicked() && current.as_deref() != Some(s) {
                         st.preview.sheet = Some(s.clone());
@@ -865,7 +869,7 @@ fn grid_view(ui: &mut egui::Ui, d: &PreviewData, hl: Option<CellRange>, scrolled
                     }
                     match &c.f {
                         Some(f) => {
-                            resp.on_hover_text(format!("{}: ={}", c.a, f.trim_start_matches('=')));
+                            resp.on_hover_text(format!("{}: ={}", c.a, clean_line(f.trim_start_matches('='), 500)));
                         }
                         None if !c.a.is_empty() => {
                             resp.on_hover_text(&c.a);
@@ -901,9 +905,9 @@ fn blocks_view(ui: &mut egui::Ui, d: &PreviewData, p: &PreviewState) {
                 ui.colored_label(c, format!("[{tag}]"));
             }
             let t = if lit {
-                egui::RichText::new(&b.text).background_color(hl_bg).color(egui::Color32::BLACK)
+                egui::RichText::new(clean_block(&b.text, PREVIEW_BLOCK_CHARS)).background_color(hl_bg).color(egui::Color32::BLACK)
             } else {
-                egui::RichText::new(&b.text)
+                egui::RichText::new(clean_block(&b.text, PREVIEW_BLOCK_CHARS))
             };
             let r = ui.label(t);
             if lit {
@@ -1143,5 +1147,15 @@ mod tests {
         assert_eq!(info_line(&f).unwrap(), "12 pages · 80 blocks · 3 OCR pages");
         f.issues = IssueCounts::default();
         assert_eq!(kind_icon("pdf"), "📕");
+    }
+
+    #[test]
+    fn preview_cells_from_a_file_are_cleaned_and_capped() {
+        let c = PCell { v: serde_json::json!(format!("\u{202e}evil\n{}", "q".repeat(10_000))), ..Default::default() };
+        let t = cell_text(&c);
+        assert!(!t.contains('\u{202e}') && !t.contains('\n'));
+        assert!(t.chars().count() <= PREVIEW_CELL_CHARS);
+        let w = PCell { w: Some("\u{200b}1,234\u{0}".into()), ..Default::default() };
+        assert_eq!(cell_text(&w), "1,234 ");
     }
 }
