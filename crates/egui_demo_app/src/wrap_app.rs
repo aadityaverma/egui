@@ -664,9 +664,10 @@ impl WrapApp {
             );
         }
 
-        // Collect dropped files:
+        // Collect dropped files (the LLM chat takes its own drops: documents or attachments):
+        let chat_takes_drops = self.state.selected_anchor == Anchor::LlmChat;
         ctx.input(|i| {
-            if !i.raw.dropped_files.is_empty() {
+            if !chat_takes_drops && !i.raw.dropped_files.is_empty() {
                 self.dropped_files.clone_from(&i.raw.dropped_files);
             }
         });
