@@ -478,8 +478,8 @@ fn default_relay_addr() -> String {
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(host) = web_sys::window().and_then(|w| w.location().hostname().ok()) {
-            if !host.is_empty() {
-                return format!("/dns4/{host}/tcp/8443/wss");
+            if !host.is_empty() && host != "localhost" && host != "127.0.0.1" && !host.ends_with(".localhost") {
+                return super::swarm::fallback::signal_spec::public_relay_addr(&host);
             }
         }
     }
@@ -1248,6 +1248,13 @@ impl SwarmDemo {
                 core.requester_only = false;
             }
         } else {
+            #[cfg(target_arch = "wasm32")]
+            if let Some(host) = web_sys::window().and_then(|w| w.location().hostname().ok()) {
+                // A saved pre-tunnel default (`<host>:8443`) is unreachable for public visitors.
+                if let Some(new) = super::swarm::fallback::signal_spec::upgrade_stored_relay(&self.relay_addr, &host) {
+                    self.relay_addr = new;
+                }
+            }
             let rungs = Rungs {
                 hub_url: self.hub_url.clone(),
                 relay_addr: self.relay_addr.clone(),

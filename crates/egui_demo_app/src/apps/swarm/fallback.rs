@@ -176,8 +176,27 @@ pub mod signal_spec {
         if local {
             "/ip4/127.0.0.1/tcp/9090/ws".to_owned()
         } else {
-            format!("/dns4/{host}/tcp/8443/wss")
+            public_relay_addr(host)
         }
+    }
+
+    /// The relay for a page served from `host` (not local). On the tailnet the VPS
+    /// serves the relay itself on :8443 (`tailscale serve`); on a public host it is
+    /// `relay.<host>` on 443 through a Cloudflare Tunnel (`www.` dropped).
+    pub fn public_relay_addr(host: &str) -> String {
+        if host.ends_with(".ts.net") {
+            return format!("/dns4/{host}/tcp/8443/wss");
+        }
+        let apex = host.strip_prefix("www.").unwrap_or(host);
+        format!("/dns4/relay.{apex}/tcp/443/wss")
+    }
+
+    /// A relay address saved before the public relay existed was the old
+    /// default (`<host>:8443`), which public visitors can't reach. Replace that
+    /// one value with today's default; anything the user typed stays.
+    pub fn upgrade_stored_relay(stored: &str, host: &str) -> Option<String> {
+        let old = format!("/dns4/{host}/tcp/8443/wss");
+        (stored == old && !host.ends_with(".ts.net")).then(|| public_relay_addr(host))
     }
 }
 
@@ -393,7 +412,7 @@ mod tests {
 
     #[test]
     fn signal_spec_resolution() {
-        use super::signal_spec::{SignalMode, parse_backends, relay_addr, resolve};
+        use super::signal_spec::{SignalMode, parse_backends, relay_addr, resolve, upgrade_stored_relay};
         let all = vec!["nostr", "torrent", "mqtt", "relay"];
         assert_eq!(parse_backends("auto"), all);
         assert_eq!(parse_backends(""), all);
@@ -411,10 +430,15 @@ mod tests {
             SignalMode::Legacy("ws://127.0.0.1:8788/signal".to_owned())
         );
         assert_eq!(resolve("wss://m.ts.net/signal", Some("")), SignalMode::Legacy("wss://m.ts.net/signal".to_owned()));
-        assert_eq!(relay_addr("pocagi.example", None), "/dns4/pocagi.example/tcp/8443/wss");
+        assert_eq!(relay_addr("pocagi.example", None), "/dns4/relay.pocagi.example/tcp/443/wss");
+        assert_eq!(relay_addr("www.pocagi.com", None), "/dns4/relay.pocagi.com/tcp/443/wss");
+        assert_eq!(relay_addr("vps.tail0.ts.net", None), "/dns4/vps.tail0.ts.net/tcp/8443/wss");
+        assert_eq!(upgrade_stored_relay("/dns4/pocagi.com/tcp/8443/wss", "pocagi.com").as_deref(), Some("/dns4/relay.pocagi.com/tcp/443/wss"));
+        assert_eq!(upgrade_stored_relay("/ip4/1.2.3.4/tcp/1/ws", "pocagi.com"), None, "a typed address stays");
+        assert_eq!(upgrade_stored_relay("/dns4/v.ts.net/tcp/8443/wss", "v.ts.net"), None);
         assert_eq!(relay_addr("p1.pocagi.com.localhost", None), "/ip4/127.0.0.1/tcp/9090/ws");
         assert_eq!(relay_addr("x", Some("/ip4/1.2.3.4/tcp/1/ws")), "/ip4/1.2.3.4/tcp/1/ws");
-        assert_eq!(relay_addr("x", Some("nonsense")), "/dns4/x/tcp/8443/wss");
+        assert_eq!(relay_addr("x", Some("nonsense")), "/dns4/relay.x/tcp/443/wss");
     }
 
     #[test]
