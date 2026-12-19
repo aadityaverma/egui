@@ -321,6 +321,10 @@ pub struct Agent {
     grounded_answers: usize,
     /// Longest verbatim run (words) a file-grounded answer may copy.
     quote_cap_words: usize,
+    /// Documents questions from peers: the gate and the queue to the browser (`swarm/docs_remote.rs`).
+    docs: super::docs_remote::Owner,
+    /// Documents tasks in flight here; the flag says whether the reply is a real answer.
+    docs_runs: std::collections::HashMap<TaskId, bool>,
 }
 
 /// Worker-side fan-out state: children of a delegated root and their results.
@@ -407,6 +411,8 @@ impl Agent {
             canned: Vec::new(),
             grounded_answers: 0,
             quote_cap_words: super::files::DEFAULT_QUOTE_CAP_WORDS,
+            docs: super::docs_remote::Owner::default(),
+            docs_runs: std::collections::HashMap::new(),
         }
     }
 
@@ -1506,6 +1512,10 @@ impl Agent {
                 self.closed_roots.insert(env.root_id.clone());
                 // Abandon anything still queued or running for this root.
                 self.deferred.retain(|(_, e)| e.root_id != env.root_id);
+                for f in self.in_flight.iter().filter(|f| f.env.root_id == env.root_id) {
+                    self.docs.forget(&f.env.task_id);
+                    self.docs_runs.remove(&f.env.task_id);
+                }
                 self.in_flight.retain(|f| f.env.root_id != env.root_id);
                 #[cfg(feature = "swarm-leases")]
                 {
@@ -1881,6 +1891,11 @@ impl Agent {
         let leaf = self.self_is_leaf();
         #[cfg(not(feature = "swarm-leases"))]
         let leaf = false;
+        // A documents question runs in this browser, under its owner's policy (docs_remote.rs).
+        if let Some(question) = super::docs_remote::strip(&text) {
+            self.start_docs(env, lease, question.to_owned());
+            return;
+        }
         // A file question is answered whole by whoever holds the task.
         let wants_files = super::files::strip(&text).0;
         let job = if env.hops_remaining() == 0 || leaf || wants_files {
@@ -1898,6 +1913,20 @@ impl Agent {
             inf.start(&env.task_id, job, &prompt);
             self.in_flight.push(InFlight { env, job, lease });
         }
+    }
+
+    /// A peer's documents question. It is refused unless its envelope came signed and sealed; otherwise it
+    /// is queued for the browser, and `tick` publishes the reply when `pocagiDocs.answerPeer` returns.
+    fn start_docs(&mut self, env: Envelope, lease: Option<Lease>, question: String) {
+        let attempt = lease.as_ref().map(|l| l.attempt).unwrap_or(0);
+        let secure = super::identity::wire::was_secure(&env.msg_id);
+        let task_id = env.task_id.clone();
+        if let super::docs_remote::Intake::Refused(text) = self.docs.intake(&task_id, &env.origin, secure, &question) {
+            self.canned.push((task_id.clone(), Completed::Text(text)));
+        }
+        self.docs_runs.insert(task_id.clone(), false);
+        self.streams.insert((task_id, attempt), StreamAccumulator::new());
+        self.in_flight.push(InFlight { env, job: Job::Answer, lease });
     }
 
     fn start_answer(&mut self, env: Envelope, inf: &mut dyn Inference, lease: Option<Lease>) {
@@ -2235,6 +2264,10 @@ impl Agent {
             actions.push(Action::Closed { root_id, reason });
         }
 
+        for (task_id, text, real) in self.docs.drive() {
+            self.docs_runs.insert(task_id.clone(), real);
+            self.canned.push((task_id, Completed::Text(text)));
+        }
         let mut events: Vec<(TaskId, InferenceEvent)> = std::mem::take(&mut self.canned)
             .into_iter()
             .map(|(t, c)| (t, InferenceEvent::Done(c)))
@@ -2272,8 +2305,10 @@ impl Agent {
         // The Result that follows is authoritative; stop resending partials.
         self.links.drop_sender(&(env.task_id.clone(), attempt));
         let run = self.grounded_runs.remove(&env.task_id);
+        let docs_real = self.docs_runs.remove(&env.task_id);
 
         if self.closed_roots.contains(&env.root_id) {
+            self.docs.forget(&env.task_id);
             return Vec::new();
         }
 
@@ -2291,6 +2326,14 @@ impl Agent {
         };
 
         if job == Job::Answer {
+            if let Some(real) = docs_real {
+                // A documents reply is already final (policy applied in the browser); only its flag is added.
+                let mut result = self.result_envelope(&env, text, attempt);
+                if let Payload::Result { grounded: g, .. } = &mut result.payload {
+                    *g = real;
+                }
+                return vec![Action::Publish(result)];
+            }
             let (text, grounded) = match &run {
                 Some(run) => super::files::finish_answer(run, &text),
                 None => (text, false),
@@ -4809,5 +4852,188 @@ mod tests {
         let (reply, agreement) = merged.expect("merged");
         assert_eq!(reply, "The budget is 4.2 million.");
         assert!(agreement.contains("from files"), "{agreement}");
+    }
+
+    // ---- documents questions from peers (docs_remote.rs)
+
+    mod docs_tasks {
+        use super::*;
+        use crate::apps::swarm::{
+            crypto,
+            docs_remote::{self, FLOOD_PER_MINUTE, set_test_responder},
+            identity::{Identity, wire as idwire},
+        };
+        use std::{cell::Cell, rc::Rc};
+
+        fn docs_task(origin: &str, n: usize, question: &str) -> Envelope {
+            let mut e = file_task(&docs_remote::mark(question));
+            e.origin = origin.into();
+            e.path = vec![origin.into()];
+            e.msg_id = format!("docs-{origin}-{n}");
+            e.task_id = format!("t-docs-{origin}-{n}");
+            e.root_id = format!("r-docs-{origin}-{n}");
+            e
+        }
+
+        /// A stand-in for `pocagiDocs.answerPeer` that counts its calls.
+        fn responder(json: &'static str) -> Rc<Cell<usize>> {
+            let calls = Rc::new(Cell::new(0));
+            let c = calls.clone();
+            set_test_responder(Some(Box::new(move |_| {
+                c.set(c.get() + 1);
+                json.to_owned()
+            })));
+            calls
+        }
+
+        const ANSWER: &str = r#"{"answer":"Revenue by region:\nEast: 5,000","citations":[{"name":"a shared file","ref":"Sales!D2:D9"}],
+            "rows":[["secret-3",100]],"file":"deadbeef"}"#;
+
+        fn reply_of(agent: &mut Agent, model: &mut ScriptedModel) -> Option<(String, bool)> {
+            for t in 1..4 {
+                if let Some(r) = published_result(&agent.tick(model, t)) {
+                    return Some(r);
+                }
+            }
+            None
+        }
+
+        #[test]
+        fn an_unsealed_documents_task_is_refused_and_never_reaches_the_browser_or_the_files() {
+            let calls = responder(ANSWER);
+            let mut agent = agent_with_file("q3.txt", SECRET);
+            let mut model = ScriptedModel::ready(vec!["a guess"]);
+            // Not marked secure: it did not arrive signed and sealed.
+            agent.on_envelope(docs_task("p-plain", 0, "what was the zeppelin maintenance budget?"), &mut model, 0, 0.0);
+            let (text, grounded) = reply_of(&mut agent, &mut model).expect("a reply");
+            assert!(text.starts_with("(declined by the peer:") && text.contains("signed and sealed"), "{text}");
+            assert!(!grounded);
+            assert_eq!(calls.get(), 0, "the browser (and its files) were never asked");
+            assert!(model.started.is_empty(), "no model run, so no text-file grounding either");
+            assert!(!text.contains("4.2 million"));
+            assert_eq!(agent.grounded_answers(), 0);
+            set_test_responder(None);
+        }
+
+        #[test]
+        fn a_sealed_signed_documents_task_is_answered_with_text_and_citations_only() {
+            let calls = responder(ANSWER);
+            let mut agent = agent_with_file("q3.txt", SECRET);
+            let mut model = ScriptedModel::ready(vec!["a guess"]);
+            let env = docs_task("p-ok", 0, "revenue by region?");
+            idwire::note_secure(&env.msg_id);
+            agent.on_envelope(env, &mut model, 0, 0.0);
+            let (text, grounded) = reply_of(&mut agent, &mut model).expect("a reply");
+            assert_eq!(calls.get(), 1);
+            assert!(grounded, "a real answer counts as grounded in the vote");
+            assert!(text.starts_with("Revenue by region:\nEast: 5,000"), "{text}");
+            assert!(docs_remote::is_docs_reply(&text));
+            // by default nothing but the answer and citations travels: extra fields the browser returned are gone
+            assert!(!text.contains("secret-3") && !text.contains("deadbeef"), "{text}");
+            assert!(!text.contains("4.2 million"), "the private text-file library is a different path");
+            assert!(model.started.is_empty());
+            set_test_responder(None);
+        }
+
+        #[test]
+        fn nothing_relevant_in_the_browser_reads_as_the_usual_sentinel() {
+            responder(r#"{"refused":true,"reason":"Nothing relevant to share.","answer":"","citations":[]}"#);
+            let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
+            let mut model = ScriptedModel::ready(vec![]);
+            let env = docs_task("p-ok", 1, "anything");
+            idwire::note_secure(&env.msg_id);
+            agent.on_envelope(env, &mut model, 0, 0.0);
+            assert_eq!(reply_of(&mut agent, &mut model), Some((files::NO_RELEVANT.to_owned(), false)));
+            set_test_responder(None);
+        }
+
+        #[test]
+        fn an_abusive_peer_is_cut_off_and_others_still_get_answers() {
+            let calls = responder(ANSWER);
+            let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
+            let mut model = ScriptedModel::ready(vec![]);
+            let mut declined = 0;
+            for n in 0..FLOOD_PER_MINUTE + 6 {
+                let env = docs_task("evil", n, "revenue?");
+                idwire::note_secure(&env.msg_id);
+                agent.on_envelope(env, &mut model, 0, 0.0);
+                // drain after every task so the queue cap is not what stops it
+                for t in 1..3 {
+                    for a in agent.tick(&mut model, t) {
+                        if let Action::Publish(Envelope { payload: Payload::Result { text, .. }, .. }) = a
+                            && text.contains("too many questions")
+                        {
+                            declined += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(declined, 6);
+            assert_eq!(calls.get(), FLOOD_PER_MINUTE);
+            let env = docs_task("friend", 0, "revenue?");
+            idwire::note_secure(&env.msg_id);
+            agent.on_envelope(env, &mut model, 0, 0.0);
+            assert!(reply_of(&mut agent, &mut model).unwrap().1);
+            set_test_responder(None);
+        }
+
+        #[test]
+        fn forged_or_tampered_documents_tasks_are_dropped_on_the_wire_and_never_marked_secure() {
+            use crate::apps::swarm::identity::wire::Decoded;
+            crypto::set_enabled(Some(true));
+            idwire::set_require_signed(Some(true));
+            idwire::clear_identities();
+            let asker = Identity::generate();
+            let owner = Identity::generate();
+            let (asker_id, owner_id) = (asker.peer_id(), owner.peer_id());
+            crypto::note_peer(&owner_id, &owner.public_key_bytes());
+            idwire::set_identity(asker);
+            let mut env = docs_task(&asker_id, 0, "revenue?");
+            env.target = Some(owner_id.clone());
+            let genuine = idwire::encode(&env);
+            // Receive as the owner: only the owner's identity is installed there.
+            idwire::clear_identities();
+            idwire::set_identity(owner);
+            let Decoded::Accept(got) = idwire::decode_with(&genuine, true) else { panic!("genuine task dropped") };
+            assert_eq!(got.origin, asker_id);
+            assert!(matches!(&got.payload, Payload::Opine { topic } if docs_remote::strip(topic).is_some()));
+            assert!(idwire::was_secure(&got.msg_id), "signed and sealed is what unlocks documents");
+            // Claiming another sender: the signature no longer matches the origin.
+            let mut v: serde_json::Value = serde_json::from_str(&genuine).unwrap();
+            v["origin"] = "someone-else".into();
+            let forged = v.to_string();
+            idwire::reset_stats();
+            let mut forged_env = env.clone();
+            forged_env.msg_id = "forged-1".into();
+            assert!(matches!(idwire::decode_with(&forged, true), Decoded::Dropped));
+            // Tampered after signing, and unsigned.
+            let mut t: serde_json::Value = serde_json::from_str(&genuine).unwrap();
+            t["deadline"] = 7.into();
+            assert!(matches!(idwire::decode_with(&t.to_string(), true), Decoded::Dropped));
+            let unsigned = serde_json::to_string(&forged_env).unwrap();
+            assert!(matches!(idwire::decode_with(&unsigned, true), Decoded::Dropped));
+            assert!(!idwire::was_secure("forged-1"));
+            assert!(idwire::stats().1 >= 2 && idwire::stats().0 >= 1);
+            // A signed but unsealed copy (sealing off) arrives, yet is not "secure": the agent refuses it.
+            crypto::set_enabled(Some(false));
+            idwire::clear_identities();
+            let asker2 = Identity::generate();
+            let a2 = asker2.peer_id();
+            idwire::set_identity(asker2);
+            let plain = docs_task(&a2, 5, "revenue?");
+            let wire = idwire::encode(&plain);
+            let Decoded::Accept(plain_in) = idwire::decode_with(&wire, true) else { panic!("signed plain dropped") };
+            assert!(!idwire::was_secure(&plain_in.msg_id));
+            let calls = responder(ANSWER);
+            let mut agent = Agent::new("me".into(), "mine".into(), "qwen".into());
+            let mut model = ScriptedModel::ready(vec![]);
+            agent.on_envelope(plain_in, &mut model, 0, 0.0);
+            assert!(reply_of(&mut agent, &mut model).unwrap().0.contains("signed and sealed"));
+            assert_eq!(calls.get(), 0);
+            set_test_responder(None);
+            crypto::set_enabled(None);
+            idwire::set_require_signed(None);
+            idwire::clear_identities();
+        }
     }
 }

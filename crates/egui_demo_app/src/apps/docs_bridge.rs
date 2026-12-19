@@ -36,6 +36,11 @@ pub mod js {
         pub fn resolve(json: &str) -> Result<js_sys::Promise, JsValue>;
         #[wasm_bindgen(js_namespace = pocagiDocs, catch)]
         pub fn run(json: &str) -> Result<js_sys::Promise, JsValue>;
+        /// A peer's question `{q, from}`, answered here under the owner's policy.
+        #[wasm_bindgen(js_namespace = pocagiDocs, catch, js_name = answerPeer)]
+        pub fn answer_peer(json: &str) -> Result<js_sys::Promise, JsValue>;
+        #[wasm_bindgen(js_namespace = pocagiDocs, catch, js_name = peerLog)]
+        pub fn peer_log() -> Result<js_sys::Promise, JsValue>;
     }
 
     /// Await a bridge promise that resolves to a string (JSON or an id).
@@ -56,6 +61,15 @@ pub struct Flags {
     pub share_answers: bool,
     #[serde(default, rename = "shareName")]
     pub share_name: bool,
+    /// Peers may get raw rows (at most 20). Default: aggregates only.
+    #[serde(default, rename = "allowRows")]
+    pub allow_rows: bool,
+    /// Peers may ask what-if questions.
+    #[serde(default, rename = "allowWhatIf")]
+    pub allow_what_if: bool,
+    /// Column allowlist for peers; empty means no column limit.
+    #[serde(default)]
+    pub columns: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -86,6 +100,9 @@ pub struct WorkbookInfo {
     pub formulas: u32,
     #[serde(default, rename = "matchRate")]
     pub match_rate: Option<f64>,
+    /// Distinct column names across the tables, for the peer allowlist picker.
+    #[serde(default)]
+    pub columns: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -227,6 +244,47 @@ pub struct Resolution {
     pub decided: bool,
     #[serde(default)]
     pub ask: Option<String>,
+}
+
+/// A citation in a peer's answer. It points at someone else's file: never an id, never openable here.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct PeerCitation {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub r#ref: Option<String>,
+    #[serde(default)]
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub section: Option<String>,
+}
+
+/// `answerPeer()`'s result. Unknown fields (a rows array, say) are dropped on parse, on purpose.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct PeerAnswer {
+    #[serde(default)]
+    pub answer: String,
+    #[serde(default)]
+    pub citations: Vec<PeerCitation>,
+    #[serde(default)]
+    pub refused: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// One row of `peerLog()`: a request a peer made to this browser.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct PeerLogEntry {
+    #[serde(default)]
+    pub at: f64,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub outcome: String,
 }
 
 #[cfg(test)]
