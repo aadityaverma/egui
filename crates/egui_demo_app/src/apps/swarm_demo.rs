@@ -1651,7 +1651,12 @@ impl SwarmDemo {
         let wire_text = if self.ask_files { super::swarm::files::mark(&text) } else { text.clone() };
         let actions = agent.submit(wire_text, target.clone(), now);
         if Self::swarm_test_mode() {
-            super::swarm::agent::set_root_quorum(agent, 1);
+            // Test mode closes a root on one answer; `quorum=N` (e2e) keeps a real vote.
+            let quorum = query_param(&Self::swarm_search(), "quorum")
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|q| *q >= 1)
+                .unwrap_or(1);
+            super::swarm::agent::set_root_quorum(agent, quorum);
         }
 
         let mut root_id = agent.last_root_id().map(str::to_owned);
