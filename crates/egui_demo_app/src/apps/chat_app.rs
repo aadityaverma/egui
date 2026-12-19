@@ -235,6 +235,9 @@ pub struct ChatApp {
     ask_swarm: bool,
     /// With `ask_swarm`: ask for answers grounded in peers' private files.
     ask_swarm_files: bool,
+    /// With `ask_swarm`: ask peers about their documents and spreadsheets. They answer under their own
+    /// per-file policy (totals and citations; the files never leave). Needs the signed + sealed swarm.
+    ask_swarm_docs: bool,
     #[serde(skip)]
     swarm: ChatSwarm,
     /// Polls and checklists shared with peers; persists with the conversation.
@@ -326,6 +329,7 @@ impl Default for ChatApp {
             profile_changed: false,
             ask_swarm: false,
             ask_swarm_files: false,
+            ask_swarm_docs: false,
             swarm: ChatSwarm::default(),
             shared: SharedBoard::default(),
             swarm_fallback: None,
@@ -885,6 +889,18 @@ impl ChatApp {
                          never leave their browsers; you get an answer, not the file.",
                     );
             }
+            if self.ask_swarm {
+                let ready = crate::apps::swarm::identity::wire::secure_ready();
+                ui.add_enabled_ui(ready, |ui| {
+                    ui.checkbox(&mut self.ask_swarm_docs, "📄 use peers' documents")
+                        .on_hover_text(
+                            "Ask peers about the spreadsheets and documents they chose to share. Each peer \
+                             answers on its own device under its own rules (totals, not rows); the files \
+                             never leave. Questions and answers are signed and sealed.",
+                        )
+                        .on_disabled_hover_text("Needs the signed and sealed swarm, which this build does not have.");
+                });
+            }
             if !self.swarm_status.is_empty() {
                 ui.weak(self.swarm_status.as_str());
             }
@@ -1174,7 +1190,13 @@ impl ChatApp {
             // Swarm answers are plain text, whatever the local UI mode.
             turn.reply.ui = false;
         }
-        let text = if self.ask_swarm_files { crate::apps::swarm::files::mark(&text) } else { text };
+        let text = if self.ask_swarm_docs && crate::apps::swarm::identity::wire::secure_ready() {
+            crate::apps::swarm::docs_remote::mark(&text)
+        } else if self.ask_swarm_files {
+            crate::apps::swarm::files::mark(&text)
+        } else {
+            text
+        };
         match self.swarm.begin(text) {
             Ok(()) => {
                 self.swarm_fallback = Some((local, ui_mode));

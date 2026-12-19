@@ -223,7 +223,12 @@ impl ChatSwarmState {
             self.fail(NOTHING_RELEVANT_WHY.to_owned());
             return;
         }
-        self.text = text;
+        // A peer's documents answer: its citations are the peer's, shown as plain text.
+        self.text = if super::swarm::docs_remote::is_docs_reply(&text) {
+            super::swarm::docs_remote::render_reply(&text)
+        } else {
+            text
+        };
         if by.is_some() {
             self.by = by;
         }

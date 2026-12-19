@@ -9,6 +9,7 @@
 pub mod agent;
 pub mod context;
 pub mod crypto;
+pub mod docs_remote;
 pub mod files;
 pub mod fallback;
 pub mod identity;

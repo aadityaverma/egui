@@ -57,7 +57,7 @@ pub fn for_display(text: &str) -> &str {
     let t = text.trim_start();
     match t.strip_prefix(FILES_MARKER.trim_end()) {
         Some(rest) => rest.trim_start(),
-        None => text,
+        None => super::docs_remote::for_display(text),
     }
 }
 

@@ -408,6 +408,38 @@ pub mod wire {
         crypto::seal(id, env.clone(), &recipients)
     }
 
+    thread_local! {
+        // msg_ids of envelopes that arrived signed (verified) AND sealed (opened). Bounded.
+        static SECURE: RefCell<(std::collections::HashSet<String>, std::collections::VecDeque<String>)> =
+            RefCell::new(Default::default());
+    }
+    const SECURE_CAP: usize = 4096;
+
+    /// Remember that `msg_id` was delivered signed and sealed.
+    pub(crate) fn note_secure(msg_id: &str) {
+        SECURE.with(|s| {
+            let (set, order) = &mut *s.borrow_mut();
+            if set.insert(msg_id.to_owned()) {
+                order.push_back(msg_id.to_owned());
+                while order.len() > SECURE_CAP {
+                    if let Some(old) = order.pop_front() {
+                        set.remove(&old);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Did `msg_id` arrive with a verified signature and an opened seal? Documents tasks require it.
+    pub fn was_secure(msg_id: &str) -> bool {
+        SECURE.with(|s| s.borrow().0.contains(msg_id))
+    }
+
+    /// Can this tab send signed AND sealed envelopes right now? Asking peers about their documents needs it.
+    pub fn secure_ready() -> bool {
+        super::super::crypto::enabled() && require_signed() && LOCAL.with(|l| !l.borrow().is_empty())
+    }
+
     #[allow(clippy::large_enum_variant)]
     pub enum Decoded {
         Accept(Envelope),
@@ -447,6 +479,7 @@ pub mod wire {
                 match opened {
                     Some(Ok(p)) => {
                         env.payload = p;
+                        note_secure(&env.msg_id);
                         crypto::bump(|s| s.opened += 1);
                     }
                     Some(Err(_)) => {

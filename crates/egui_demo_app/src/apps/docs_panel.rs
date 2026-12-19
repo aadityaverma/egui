@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use super::docs_bridge::{FileStatus, Flags, Source};
+use super::docs_bridge::{FileStatus, Flags, PeerLogEntry, Source};
 
 /// Poll period while any file is still being processed.
 const POLL_BUSY_SECS: f64 = 0.5;
@@ -402,7 +402,51 @@ pub enum Call {
     Remove(String),
     SetFlags(String, Flags),
     Preview { seq: u64, json: String },
+    /// The requests peers made to this browser (`peerLog()`).
+    PeerLog,
 }
+
+/// One line of the "Requests answered" list. The question is peer-supplied text: shown flat and clipped.
+pub fn peer_log_line(e: &PeerLogEntry) -> String {
+    let secs = (e.at / 1000.0) as i64;
+    let (h, m) = ((secs / 3600).rem_euclid(24), (secs / 60).rem_euclid(60));
+    let from: String = e.from.chars().take(8).collect();
+    let q: String = e.q.chars().filter(|c| !c.is_control()).take(80).collect();
+    let files = if e.files.is_empty() { String::new() } else { format!(" · {}", e.files.join(", ")) };
+    format!("{h:02}:{m:02} UTC · peer {from} · \"{q}\" · {}{files}", e.outcome)
+}
+
+/// Toggle `name` in the allowlist. Returns whether anything changed.
+pub fn toggle_column(columns: &mut Vec<String>, name: &str, on: bool) -> bool {
+    let has = columns.iter().any(|c| c == name);
+    match (on, has) {
+        (true, false) => columns.push(name.to_owned()),
+        (false, true) => columns.retain(|c| c != name),
+        _ => return false,
+    }
+    true
+}
+
+/// The column picker for a workbook: nothing ticked means peers may use every column.
+fn column_picker(ui: &mut egui::Ui, id: &str, all: &[String], columns: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    let title = if columns.is_empty() { "Columns peers may use: all".to_owned() } else { format!("Columns peers may use: {} of {}", columns.len(), all.len()) };
+    egui::CollapsingHeader::new(title).id_salt(("docs_columns", id)).show(ui, |ui| {
+        ui.weak("Tick the columns peers may see, filter or group by. None ticked allows all (min, max and median need a ticked column).");
+        for name in all {
+            let mut on = columns.iter().any(|c| c == name);
+            if ui.checkbox(&mut on, name).changed() {
+                changed |= toggle_column(columns, name, on);
+            }
+        }
+    });
+    changed
+}
+
+/// How often the "Requests answered" list refreshes while some file answers peers.
+const PEER_LOG_SECS: f64 = 5.0;
+/// Newest peer requests shown in the panel.
+const PEER_LOG_SHOWN: usize = 50;
 
 #[derive(Default)]
 struct State {
@@ -413,6 +457,8 @@ struct State {
     list_requested: bool,
     error: Option<String>,
     preview: PreviewState,
+    peer_log: Vec<PeerLogEntry>,
+    log_due_at: f64,
 }
 
 impl State {
@@ -425,6 +471,9 @@ impl State {
             c
         } else if now >= self.list_due_at {
             Call::List
+        } else if now >= self.log_due_at && self.files.iter().any(|f| f.flags.share_answers) {
+            self.log_due_at = now + PEER_LOG_SECS;
+            Call::PeerLog
         } else {
             return None;
         };
@@ -482,12 +531,22 @@ impl State {
                     }
                 }
             }
+            (Call::PeerLog, Ok(json)) => {
+                if let Ok(mut log) = serde_json::from_str::<Vec<PeerLogEntry>>(&json) {
+                    log.truncate(PEER_LOG_SHOWN);
+                    self.peer_log = log;
+                }
+            }
+            (Call::PeerLog, Err(_)) => {}
             (_, Err(e)) => self.error = Some(e),
             (_, Ok(_)) => {
                 self.error = None;
                 // The file set or its flags changed: refresh soon.
                 self.list_due_at = 0.0;
             }
+        }
+        if matches!(call, Call::PeerLog) {
+            return;
         }
         if matches!(call, Call::List) || self.list_due_at != 0.0 {
             self.list_due_at = now + poll_interval(&self.files);
@@ -664,7 +723,27 @@ impl DocsPanel {
                 ui.separator();
             }
         });
+        self.peer_requests(ui);
         self.preview_window(&ctx);
+    }
+
+    /// "Requests answered": what peers asked this browser, newest first.
+    fn peer_requests(&self, ui: &mut egui::Ui) {
+        let st = self.state.borrow();
+        if st.peer_log.is_empty() && !st.files.iter().any(|f| f.flags.share_answers) {
+            return;
+        }
+        ui.separator();
+        egui::CollapsingHeader::new(format!("Requests answered ({})", st.peer_log.len()))
+            .id_salt("docs_peer_requests")
+            .show(ui, |ui| {
+                if st.peer_log.is_empty() {
+                    ui.weak("No peer has asked about your files yet.");
+                }
+                for e in &st.peer_log {
+                    ui.label(peer_log_line(e)).on_hover_text(&e.q);
+                }
+            });
     }
 
     fn row(&mut self, ui: &mut egui::Ui, f: &FileStatus) {
@@ -724,7 +803,14 @@ impl DocsPanel {
         changed |= ui.checkbox(&mut flags.enabled, "Use in chat").changed();
         changed |= ui.checkbox(&mut flags.share_answers, "Answer peers from this file").changed();
         ui.indent(("docs_share_note", &f.id), |ui| {
-            ui.weak("Peers get totals and summaries, never raw rows or the file.");
+            ui.weak("Peers get totals and summaries, never the file. Groups of fewer than 3 rows are left out.");
+            if flags.share_answers {
+                changed |= ui.checkbox(&mut flags.allow_rows, "Allow rows (up to 20)").changed();
+                changed |= ui.checkbox(&mut flags.allow_what_if, "Allow what-if from peers").changed();
+                if let Some(wb) = f.workbook.as_ref().filter(|w| !w.columns.is_empty()) {
+                    changed |= column_picker(ui, &f.id, &wb.columns, &mut flags.columns);
+                }
+            }
         });
         changed |= ui.checkbox(&mut flags.share_name, "Share file name").changed();
         if changed {
@@ -927,6 +1013,7 @@ async fn execute(call: &Call) -> Result<String, String> {
             js::text(js::set_flags(id, &json)).await
         }
         Call::Preview { json, .. } => js::text(js::preview(json)).await,
+        Call::PeerLog => js::text(js::peer_log()).await,
     }
 }
 
@@ -1028,6 +1115,57 @@ mod tests {
         assert!(matches!(st.next_call(1.6), Some(Call::List)));
         st.finish(&Call::List, Err("boom".into()), 2.0);
         assert_eq!(st.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn the_peer_log_polls_only_while_a_file_answers_peers_and_never_starves_the_list() {
+        let mut st = State::default();
+        st.files = vec![file("a", "ready")];
+        st.list_due_at = 100.0;
+        assert!(st.next_call(1.0).is_none(), "nothing shared: no log polling");
+        st.files[0].flags.share_answers = true;
+        let c = st.next_call(1.0).unwrap();
+        assert!(matches!(c, Call::PeerLog));
+        let json = r#"[{"at":3600000,"from":"abcdefghij","q":"total?","files":["Sales.xlsx"],"outcome":"answered: aggregate"}]"#;
+        st.finish(&c, Ok(json.into()), 1.0);
+        assert_eq!(st.peer_log.len(), 1);
+        assert_eq!(st.list_due_at, 100.0, "a log refresh leaves the list schedule alone");
+        assert!(st.next_call(2.0).is_none(), "every 5 s");
+        assert!(matches!(st.next_call(6.5), Some(Call::PeerLog)));
+        st.finish(&Call::PeerLog, Err("x".into()), 6.5);
+        assert!(st.error.is_none(), "a failed log poll is not an error banner");
+        assert!(matches!(st.next_call(100.0), Some(Call::List)));
+    }
+
+    #[test]
+    fn peer_log_lines_flatten_the_peers_text() {
+        let e = PeerLogEntry { at: 3_660_000.0, from: "abcdefghijkl".into(), q: "a\nb".repeat(60), files: vec!["S.xlsx".into()], outcome: "refused: rows not allowed".into() };
+        let l = peer_log_line(&e);
+        assert!(l.starts_with("01:01 UTC · peer abcdefgh · \"a"));
+        assert!(!l.contains('\n') && l.ends_with("refused: rows not allowed · S.xlsx"));
+    }
+
+    #[test]
+    fn column_toggles() {
+        let mut c = vec![];
+        assert!(toggle_column(&mut c, "Region", true));
+        assert!(!toggle_column(&mut c, "Region", true));
+        assert!(toggle_column(&mut c, "Revenue", true));
+        assert!(toggle_column(&mut c, "Region", false));
+        assert_eq!(c, vec!["Revenue".to_owned()]);
+    }
+
+    #[test]
+    fn flags_carry_the_peer_policy_in_the_js_shape() {
+        let f: Flags = serde_json::from_str(r#"{"enabled":true,"shareAnswers":true,"allowRows":true,"columns":["Region"]}"#).unwrap();
+        assert!(f.allow_rows && !f.allow_what_if && f.columns == vec!["Region".to_owned()]);
+        let j = serde_json::to_value(&f).unwrap();
+        assert_eq!(j["allowRows"], true);
+        assert_eq!(j["allowWhatIf"], false);
+        assert_eq!(j["columns"][0], "Region");
+        // an older worker's flags (no policy keys) read as off
+        let old: Flags = serde_json::from_str(r#"{"enabled":true,"shareAnswers":true,"shareName":false}"#).unwrap();
+        assert!(!old.allow_rows && old.columns.is_empty());
     }
 
     #[test]
@@ -1136,7 +1274,7 @@ mod tests {
         assert_eq!(stage_text(&f), "reading scanned pages (OCR): OCR page 3 of 12");
         f.stage = "ready".into();
         assert_eq!(stage_text(&f), "ready");
-        f.workbook = Some(WorkbookInfo { sheets: 2, tables: 3, formulas: 9, match_rate: Some(0.98) });
+        f.workbook = Some(WorkbookInfo { sheets: 2, tables: 3, formulas: 9, match_rate: Some(0.98), columns: vec![] });
         assert_eq!(info_line(&f).unwrap(), "2 sheets · 3 tables · 9 formulas · 98.0% formulas match Excel");
         f.workbook = None;
         f.document = Some(DocumentInfo { pages: Some(12), blocks: 80, ocr_pages: Some(3) });
