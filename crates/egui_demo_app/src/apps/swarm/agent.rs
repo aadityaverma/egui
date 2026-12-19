@@ -1918,6 +1918,12 @@ impl Agent {
     /// A peer's documents question. It is refused unless its envelope came signed and sealed; otherwise it
     /// is queued for the browser, and `tick` publishes the reply when `pocagiDocs.answerPeer` returns.
     fn start_docs(&mut self, env: Envelope, lease: Option<Lease>, question: String) {
+        // Work in flight is keyed by task id, which the sender chose. A second envelope reusing a running
+        // task's id (another peer's, or a replay) must not queue, refuse or finish anything under that id: any
+        // of those would land on the first asker's task. Drop it silently (security review M2).
+        if self.in_flight.iter().any(|f| f.env.task_id == env.task_id) || self.docs_runs.contains_key(&env.task_id) {
+            return;
+        }
         let attempt = lease.as_ref().map(|l| l.attempt).unwrap_or(0);
         let secure = super::identity::wire::was_secure(&env.msg_id);
         let task_id = env.task_id.clone();
@@ -4896,6 +4902,25 @@ mod tests {
                 }
             }
             None
+        }
+
+        #[test]
+        fn a_second_documents_task_reusing_a_running_task_id_is_dropped() {
+            let calls = responder(ANSWER);
+            let mut agent = agent_with_file("q3.txt", SECRET);
+            let mut model = ScriptedModel::ready(vec!["a guess"]);
+            let first = docs_task("p-first", 0, "revenue by region?");
+            let mut second = docs_task("p-other", 0, "revenue by region, again?");
+            second.task_id = first.task_id.clone();
+            idwire::note_secure(&first.msg_id);
+            idwire::note_secure(&second.msg_id);
+            agent.on_envelope(first, &mut model, 0, 0.0);
+            agent.on_envelope(second, &mut model, 0, 0.0);
+            assert_eq!(agent.in_flight.len(), 1, "only the first is in flight");
+            let (text, _) = reply_of(&mut agent, &mut model).expect("a reply");
+            assert!(text.starts_with("Revenue by region:"), "{text}");
+            assert_eq!(calls.get(), 1, "the browser ran one question, not two under one id");
+            set_test_responder(None);
         }
 
         #[test]
