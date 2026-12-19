@@ -191,7 +191,9 @@ impl Reply {
     /// as minified JSON for a UI reply, the text otherwise.
     fn history_content(&self) -> String {
         if let Some(plain) = &self.plain {
-            plain.clone()
+            // Only document answers set `plain`: they quote file text, so they go
+            // back into the history fenced as data (security review M-08).
+            docs_chat::history_form(plain)
         } else if self.ui {
             let nodes: Vec<_> = self.nodes.iter().map(|n| n.node.clone()).collect();
             request::assistant_ui_content(&nodes)
@@ -2464,7 +2466,8 @@ mod tests {
         let reply = &app.transcript.last().unwrap().reply;
         assert!(reply.done && reply.error.is_none());
         assert_eq!(reply.citations[0].page, Some(2));
-        assert_eq!(app.history_messages().last().unwrap().content, "Refunds take 30 days.");
+        let h = app.history_messages().last().unwrap().content.clone();
+        assert!(h.contains("<<<DOCUMENT\nRefunds take 30 days.\nDOCUMENT>>>"), "fenced as data: {h}");
     }
 
     #[test]

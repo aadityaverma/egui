@@ -57,7 +57,8 @@ pub fn for_display(text: &str) -> &str {
 }
 
 fn clean(s: &str, max: usize) -> String {
-    let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    // Same rules as file-derived text (lane M): no controls, no bidi/zero-width characters.
+    let flat = crate::apps::docs_chat::clean_line(s, usize::MAX);
     let t = flat.trim();
     match t.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", &t[..i]),
@@ -117,12 +118,12 @@ pub fn is_docs_reply(text: &str) -> bool {
 pub fn render_reply(text: &str) -> String {
     let marker = CITES_MARKER.trim_start();
     let Some(at) = text.rfind(marker) else {
-        return text.to_owned();
+        return crate::apps::docs_chat::clean_block(text, MAX_REPLY_CHARS);
     };
     let answer = text[..at].trim_end();
     let json = text[at + marker.len()..].trim();
     let cites: Vec<PeerCitation> = serde_json::from_str(json).unwrap_or_default();
-    let mut out = clip(answer, MAX_REPLY_CHARS);
+    let mut out = crate::apps::docs_chat::clean_block(answer, MAX_REPLY_CHARS);
     if cites.is_empty() {
         return out;
     }
@@ -355,6 +356,8 @@ mod tests {
         assert!(!shown.contains("[[swarm"));
         // replies without a footer are untouched
         assert_eq!(render_reply("just text"), "just text");
+        let shown = render_reply("a\u{202e}b\u{200b}c[[swarm:cites]] [{\"name\":\"x\u{202e}y\"}]");
+        assert!(!shown.contains('\u{202e}') && !shown.contains('\u{200b}'), "{shown}");
     }
 
     #[test]

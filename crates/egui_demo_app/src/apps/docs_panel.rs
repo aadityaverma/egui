@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use super::docs_bridge::{FileStatus, Flags, PeerLogEntry, Source};
+use super::docs_chat::{clean_block, clean_line};
 
 /// Poll period while any file is still being processed.
 const POLL_BUSY_SECS: f64 = 0.5;
@@ -346,16 +347,20 @@ pub struct PreviewData {
 
 pub fn cell_text(c: &PCell) -> String {
     if let Some(w) = &c.w {
-        return w.clone();
+        return clean_line(w, PREVIEW_CELL_CHARS);
     }
     match &c.v {
         serde_json::Value::Null => String::new(),
-        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::String(s) => clean_line(s, PREVIEW_CELL_CHARS),
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
-        other => other.to_string(),
+        other => clean_line(&other.to_string(), PREVIEW_CELL_CHARS),
     }
 }
+
+/// Longest cell text drawn in the preview grid, and longest block text drawn in the document preview.
+const PREVIEW_CELL_CHARS: usize = 300;
+const PREVIEW_BLOCK_CHARS: usize = 20_000;
 
 /// "(OCR 87%)" tag for a block read by OCR.
 pub fn block_tag(b: &PBlock) -> Option<String> {
@@ -410,10 +415,15 @@ pub enum Call {
 pub fn peer_log_line(e: &PeerLogEntry) -> String {
     let secs = (e.at / 1000.0) as i64;
     let (h, m) = ((secs / 3600).rem_euclid(24), (secs / 60).rem_euclid(60));
-    let from: String = e.from.chars().take(8).collect();
-    let q: String = e.q.chars().filter(|c| !c.is_control()).take(80).collect();
-    let files = if e.files.is_empty() { String::new() } else { format!(" · {}", e.files.join(", ")) };
-    format!("{h:02}:{m:02} UTC · peer {from} · \"{q}\" · {}{files}", e.outcome)
+    // A peer wrote `q` (and could pick its id): flatten it like file text, bidi overrides included.
+    let from = clean_line(&e.from, 8);
+    let q = clean_line(&e.q, 80);
+    let files = if e.files.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", clean_line(&e.files.join(", "), 120))
+    };
+    format!("{h:02}:{m:02} UTC · peer {from} · \"{q}\" · {}{files}", clean_line(&e.outcome, 120))
 }
 
 /// Toggle `name` in the allowlist. Returns whether anything changed.
@@ -435,7 +445,7 @@ fn column_picker(ui: &mut egui::Ui, id: &str, all: &[String], columns: &mut Vec<
         ui.weak("Tick the columns peers may see, filter or group by. None ticked allows all (min, max and median need a ticked column).");
         for name in all {
             let mut on = columns.iter().any(|c| c == name);
-            if ui.checkbox(&mut on, name).changed() {
+            if ui.checkbox(&mut on, clean_line(name, 60)).changed() {
                 changed |= toggle_column(columns, name, on);
             }
         }
@@ -741,7 +751,7 @@ impl DocsPanel {
                     ui.weak("No peer has asked about your files yet.");
                 }
                 for e in &st.peer_log {
-                    ui.label(peer_log_line(e)).on_hover_text(&e.q);
+                    ui.label(peer_log_line(e)).on_hover_text(clean_block(&e.q, 2000));
                 }
             });
     }
@@ -750,7 +760,7 @@ impl DocsPanel {
         let mut open_preview = false;
         ui.horizontal(|ui| {
             ui.label(kind_icon(&f.kind));
-            ui.strong(&f.name);
+            ui.strong(clean_line(&f.name, 80));
             ui.weak(format_size(f.size));
         });
         let warn = ui.visuals().warn_fg_color;
@@ -793,7 +803,7 @@ impl DocsPanel {
                             Some(w) => format!("{w}: {}", i.message),
                             None => i.message.clone(),
                         };
-                        ui.colored_label(c, text);
+                        ui.colored_label(c, clean_line(&text, 300));
                     }
                 });
         }
@@ -867,7 +877,7 @@ fn preview_body(ui: &mut egui::Ui, st: &mut State) {
         let sheets = st.preview.data.as_ref().map(|d| d.sheets.clone()).unwrap_or_default();
         let current = st.preview.data.as_ref().and_then(|d| d.sheet.clone()).or_else(|| st.preview.sheet.clone());
         if !sheets.is_empty() {
-            egui::ComboBox::from_label("Sheet").selected_text(current.clone().unwrap_or_default()).show_ui(ui, |ui| {
+            egui::ComboBox::from_label("Sheet").selected_text(clean_line(&current.clone().unwrap_or_default(), 60)).show_ui(ui, |ui| {
                 for s in &sheets {
                     if ui.selectable_label(current.as_deref() == Some(s), s).clicked() && current.as_deref() != Some(s) {
                         st.preview.sheet = Some(s.clone());
@@ -951,7 +961,7 @@ fn grid_view(ui: &mut egui::Ui, d: &PreviewData, hl: Option<CellRange>, scrolled
                     }
                     match &c.f {
                         Some(f) => {
-                            resp.on_hover_text(format!("{}: ={}", c.a, f.trim_start_matches('=')));
+                            resp.on_hover_text(format!("{}: ={}", c.a, clean_line(f.trim_start_matches('='), 500)));
                         }
                         None if !c.a.is_empty() => {
                             resp.on_hover_text(&c.a);
@@ -987,9 +997,9 @@ fn blocks_view(ui: &mut egui::Ui, d: &PreviewData, p: &PreviewState) {
                 ui.colored_label(c, format!("[{tag}]"));
             }
             let t = if lit {
-                egui::RichText::new(&b.text).background_color(hl_bg).color(egui::Color32::BLACK)
+                egui::RichText::new(clean_block(&b.text, PREVIEW_BLOCK_CHARS)).background_color(hl_bg).color(egui::Color32::BLACK)
             } else {
-                egui::RichText::new(&b.text)
+                egui::RichText::new(clean_block(&b.text, PREVIEW_BLOCK_CHARS))
             };
             let r = ui.label(t);
             if lit {
@@ -1138,6 +1148,14 @@ mod tests {
     }
 
     #[test]
+    fn peer_log_lines_drop_bidi_overrides_from_the_peers_text() {
+        let e = PeerLogEntry { at: 0.0, from: "p\u{202e}eer".into(), q: "total\u{202e}gnp.exe".into(), files: vec![], outcome: "answered".into() };
+        let line = peer_log_line(&e);
+        assert!(!line.contains('\u{202e}'), "{line}");
+        assert!(line.contains("totalgnp.exe"));
+    }
+
+    #[test]
     fn peer_log_lines_flatten_the_peers_text() {
         let e = PeerLogEntry { at: 3_660_000.0, from: "abcdefghijkl".into(), q: "a\nb".repeat(60), files: vec!["S.xlsx".into()], outcome: "refused: rows not allowed".into() };
         let l = peer_log_line(&e);
@@ -1281,5 +1299,15 @@ mod tests {
         assert_eq!(info_line(&f).unwrap(), "12 pages · 80 blocks · 3 OCR pages");
         f.issues = IssueCounts::default();
         assert_eq!(kind_icon("pdf"), "📕");
+    }
+
+    #[test]
+    fn preview_cells_from_a_file_are_cleaned_and_capped() {
+        let c = PCell { v: serde_json::json!(format!("\u{202e}evil\n{}", "q".repeat(10_000))), ..Default::default() };
+        let t = cell_text(&c);
+        assert!(!t.contains('\u{202e}') && !t.contains('\n'));
+        assert!(t.chars().count() <= PREVIEW_CELL_CHARS);
+        let w = PCell { w: Some("\u{200b}1,234\u{0}".into()), ..Default::default() };
+        assert_eq!(cell_text(&w), "1,234 ");
     }
 }
