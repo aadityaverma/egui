@@ -215,6 +215,52 @@
                 </p>`;
         }
     </script>
+
+    <!-- New-version notice. A tab left open across a deploy keeps running the old app
+         (that is how drag-and-drop "stopped working" on 2026-12-21). index.html is
+         no-store and carries the build stamp, so re-fetching it says whether a newer
+         build is live; if so, offer a reload. Nothing here runs on an unstamped page. -->
+    <div id="pocagi_update" role="status"
+         style="position:fixed;right:16px;bottom:16px;z-index:10;display:none;gap:10px;align-items:center;
+                padding:10px 12px;border-radius:8px;font:14px system-ui,sans-serif;
+                background:#1f2937;color:#f9fafb;box-shadow:0 4px 16px rgba(0,0,0,.3)">
+        <span>A new version of pocagi is available.</span>
+        <button id="pocagi_update_reload" type="button"
+                style="font:inherit;padding:4px 10px;border:0;border-radius:6px;background:#3b82f6;color:#fff;cursor:pointer">Reload</button>
+        <button id="pocagi_update_close" type="button" aria-label="Dismiss"
+                style="font:inherit;padding:2px 6px;border:0;background:none;color:#9ca3af;cursor:pointer">×</button>
+    </div>
+    <script>
+        (function () {
+            const BUILD = "__BUILD__";
+            if (!/^\d{14}$/.test(BUILD)) return; // not a build.sh build (local cargo/trunk)
+            const box = document.getElementById("pocagi_update");
+            const EVERY_MS = 5 * 60 * 1000;
+            let live = null; // newest build seen on the server
+            let dismissed = null; // the build the user closed the notice for
+            let last = 0;
+            const show = (on) => { box.style.display = on ? "flex" : "none"; };
+            async function check() {
+                const now = Date.now();
+                if (now - last < 30 * 1000) return; // focus + interval bursts
+                last = now;
+                try {
+                    const r = await fetch(`./?build_check=${now}`, { cache: "no-store" });
+                    if (!r.ok) return;
+                    const m = (await r.text()).match(/egui_demo_app\.js\?v=(\d{14})/);
+                    if (m) live = m[1];
+                    show(live !== null && live > BUILD && live !== dismissed);
+                } catch (_) {
+                    // offline or blocked: try again later
+                }
+            }
+            document.getElementById("pocagi_update_reload").onclick = () => location.reload();
+            document.getElementById("pocagi_update_close").onclick = () => { dismissed = live; show(false); };
+            setInterval(check, EVERY_MS);
+            document.addEventListener("visibilitychange", () => { if (!document.hidden) check(); });
+            window.__pocagiBuildCheck = () => { last = 0; return check(); }; // tests
+        })();
+    </script>
 </body>
 
 </html>
