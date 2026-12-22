@@ -183,6 +183,13 @@ fn num_text(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+/// A value as shown in the candidate lists: at most four decimals.
+fn shown_text(v: f64) -> String {
+    let s = format!("{v:.4}");
+    let t = s.trim_end_matches('0').trim_end_matches('.');
+    if t.is_empty() || t == "-" || t == "-0" { "0".to_owned() } else { t.to_owned() }
+}
+
 fn value_text(v: &Value) -> String {
     match v {
         Value::Number(n) => n.as_f64().map(num_text).unwrap_or_else(|| n.to_string()),
@@ -308,10 +315,6 @@ impl AppExportPanel {
         let seq = self.seq;
         *self = Self { open: true, file: file.to_owned(), file_name: name.to_owned(), title: "Calculator".to_owned(), suggesting: true, events, seq, ..Self::default() };
         dispatch(Op::Suggest(json!({ "file": file }).to_string()), TAG_SUGGEST, self.events.clone(), ctx);
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.open
     }
 
     fn selected(rows: &[Row]) -> impl Iterator<Item = &Row> {
@@ -625,8 +628,9 @@ impl AppExportPanel {
             }
         }
         let mut open = true;
-        egui::Window::new("Make an app from this sheet").open(&mut open).default_width(580.0).collapsible(false).show(ctx, |ui| {
-            egui::ScrollArea::vertical().id_salt("app_export_scroll").max_height(560.0).show(ui, |ui| self.contents(ui, ctx, now));
+        let tall = (ctx.content_rect().height() - 90.0).clamp(300.0, 760.0);
+        egui::Window::new("Make an app from this sheet").open(&mut open).default_width(580.0).default_height(tall).collapsible(false).show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt("app_export_scroll").max_height(tall - 40.0).auto_shrink([false, true]).show(ui, |ui| self.contents(ui, ctx, now));
         });
         if !open {
             self.open = false;
@@ -656,7 +660,7 @@ impl AppExportPanel {
         }
         for (i, r) in self.inputs.iter_mut().enumerate() {
             ui.push_id(("in", i), |ui| {
-                changed |= ui.checkbox(&mut r.selected, format!("{} ({} = {})", if r.label.is_empty() { "unlabelled" } else { &r.label }, r.cell, num_text(r.value))).changed();
+                changed |= ui.checkbox(&mut r.selected, format!("{} ({} = {})", if r.label.is_empty() { "unlabelled" } else { &r.label }, r.cell, shown_text(r.value))).changed();
                 if r.selected {
                     ui.horizontal(|ui| {
                         ui.add_space(22.0);
@@ -689,7 +693,7 @@ impl AppExportPanel {
         ui.label(egui::RichText::new("2. What should it show? (outputs)").strong());
         for (i, r) in self.outputs.iter_mut().enumerate() {
             ui.push_id(("out", i), |ui| {
-                changed |= ui.checkbox(&mut r.selected, format!("{} ({} = {})", if r.label.is_empty() { "unlabelled" } else { &r.label }, r.cell, num_text(r.value))).changed();
+                changed |= ui.checkbox(&mut r.selected, format!("{} ({} = {})", if r.label.is_empty() { "unlabelled" } else { &r.label }, r.cell, shown_text(r.value))).changed();
                 if r.selected {
                     ui.horizontal(|ui| {
                         ui.add_space(22.0);
@@ -923,6 +927,16 @@ mod tests {
         p.preview = Some(r);
         p.previewed = Some(p.request(true).to_string());
         p
+    }
+
+    #[test]
+    fn candidate_values_are_shown_short() {
+        assert_eq!(shown_text(52199.745736835), "52199.7457");
+        assert_eq!(shown_text(60.0), "60");
+        assert_eq!(shown_text(0.0925), "0.0925");
+        assert_eq!(shown_text(0.00001), "0");
+        assert_eq!(shown_text(-0.00001), "0");
+        assert_eq!(shown_text(2_500_000.0), "2500000");
     }
 
     #[test]
