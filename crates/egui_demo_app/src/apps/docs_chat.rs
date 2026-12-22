@@ -107,17 +107,20 @@ pub struct DocsAnswer {
     pub plain: String,
     pub citations: Vec<Source>,
     pub outcome: Outcome,
+    /// The query a data / cell / what-if answer was computed from: what the share flow re-runs through the
+    /// redaction gate (never the rows shown here). `None` for document answers, clarifications and errors.
+    pub query: Option<Value>,
 }
 
 impl DocsAnswer {
     fn text(outcome: Outcome, text: impl Into<String>) -> Self {
         let text = text.into();
-        Self { nodes: vec![Node::text(text.clone())], plain: text, citations: vec![], outcome }
+        Self { nodes: vec![Node::text(text.clone())], plain: text, citations: vec![], outcome, query: None }
     }
     fn failed(msg: impl Into<String>) -> Self {
         let msg = clean_block(&msg.into(), 400);
         let msg = msg.into();
-        Self { nodes: vec![], plain: String::new(), citations: vec![], outcome: Outcome::Failed(msg) }
+        Self { nodes: vec![], plain: String::new(), citations: vec![], outcome: Outcome::Failed(msg), query: None }
     }
 }
 
@@ -493,6 +496,7 @@ fn finish_doc_answer(used: &[Passage], text: Result<String, String>) -> DocsAnsw
                 plain: capped,
                 citations,
                 outcome: Outcome::Answered,
+                query: None,
             }
         }
         // No answer could be written: show where the best passage is instead.
@@ -502,7 +506,7 @@ fn finish_doc_answer(used: &[Passage], text: Result<String, String>) -> DocsAnsw
                 "I couldn't write an answer, but this looked relevant:\n\n> {}",
                 cap_quotes(first.trim(), &passage_texts, DEFAULT_QUOTE_CAP_WORDS)
             );
-            DocsAnswer { nodes: vec![Node::text(text.clone())], plain: text, citations, outcome: Outcome::Answered }
+            DocsAnswer { nodes: vec![Node::text(text.clone())], plain: text, citations, outcome: Outcome::Answered, query: None }
         }
     }
 }
@@ -589,6 +593,7 @@ fn data_answer(q: &str, r: &QueryResult, query: &Value, narrative: Option<String
         plain,
         citations: dedupe_sources(r.sources.clone(), MAX_CITATIONS + 2),
         outcome: Outcome::Answered,
+        query: Some(query.clone()),
     }
 }
 

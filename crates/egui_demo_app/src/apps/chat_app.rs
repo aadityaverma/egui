@@ -7,6 +7,7 @@ use crate::apps::chat_swarm::ChatSwarm;
 use crate::apps::docs_bridge::Source;
 use crate::apps::docs_chat::{self, DocsIo, DocsRun, Events, Limits, Outcome, Step};
 use crate::apps::docs_panel::DocsPanel;
+use crate::apps::share_ui::SharePanel;
 use crate::apps::shared_widgets::{self, SharedBoard, Spec};
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
@@ -173,6 +174,8 @@ pub struct Reply {
     pub citations: Vec<Source>,
     /// A documents answer as plain text, for the conversation history.
     pub plain: Option<String>,
+    /// The query a data answer came from: what the "Share" action sends through the redaction gate.
+    pub share_query: Option<serde_json::Value>,
 }
 
 impl Reply {
@@ -190,6 +193,7 @@ impl Reply {
             status: String::new(),
             citations: Vec::new(),
             plain: None,
+            share_query: None,
         }
     }
 
@@ -334,6 +338,9 @@ pub struct ChatApp {
     docs_events: Events,
     #[serde(skip, default = "default_docs_io")]
     docs_io: Rc<dyn DocsIo>,
+    /// The "Share this analysis" dialog (see `share_ui`).
+    #[serde(skip)]
+    share: SharePanel,
     #[cfg(test)]
     #[serde(skip)]
     docs_test_ready: Option<Vec<String>>,
@@ -383,6 +390,7 @@ impl Default for ChatApp {
             docs_seq: 0,
             docs_events: Events::default(),
             docs_io: default_docs_io(),
+            share: SharePanel::default(),
             #[cfg(test)]
             docs_test_ready: None,
         }
@@ -481,6 +489,8 @@ impl ChatApp {
         self.pump_events();
         self.pump_swarm(ui.ctx());
         self.pump_docs(ui.ctx());
+        self.poll_share_hook(ui.ctx());
+        self.share.ui(ui.ctx());
         self.settle_interrupted();
         // Documents first; what is left (.txt, .md ...) are text attachments.
         let consumed = self.docs_panel.take_drops(ui.ctx());
@@ -854,6 +864,7 @@ impl ChatApp {
         let me = self.swarm.me().to_owned();
         let mut shares = Vec::new();
         let mut cited: Option<Source> = None;
+        let mut share: Option<(String, serde_json::Value)> = None;
         for (i, turn) in self.transcript.iter_mut().enumerate() {
             // Every widget, plot and graph id is unique per turn.
             ui.push_id(("turn", i), |ui| {
@@ -864,6 +875,15 @@ impl ChatApp {
                 }
                 if let Some(s) = citation_chips(ui, &turn.reply.citations) {
                     cited = Some(s);
+                }
+                if turn.reply.done
+                    && let Some(query) = &turn.reply.share_query
+                    && ui
+                        .small_button("Share…")
+                        .on_hover_text("Preview and share this answer as an encrypted link, a peer link or a file")
+                        .clicked()
+                {
+                    share = Some((turn.user_content(), query.clone()));
                 }
                 if turn.reply.done && turn.reply.error.is_none() {
                     share_buttons(ui, &turn.reply.nodes, &me, i, &self.shared, &mut shares);
@@ -877,8 +897,28 @@ impl ChatApp {
         if let Some(source) = cited {
             self.docs_panel.open_source(&source);
         }
+        if let Some((question, query)) = share {
+            self.share.start(ui.ctx(), &question, query);
+        }
         pressed
     }
+
+    /// Test hook: `window.__shareCmd = "open"` acts as clicking "Share…" on the newest shareable answer.
+    #[cfg(target_arch = "wasm32")]
+    fn poll_share_hook(&mut self, ctx: &egui::Context) {
+        let g = js_sys::global();
+        if js_sys::Reflect::get(&g, &"__shareCmd".into()).ok().and_then(|v| v.as_string()).as_deref() != Some("open") {
+            return;
+        }
+        let _ = js_sys::Reflect::set(&g, &"__shareCmd".into(), &wasm_bindgen::JsValue::NULL);
+        if let Some(t) = self.transcript.iter().rev().find(|t| t.reply.done && t.reply.share_query.is_some()) {
+            let (q, query) = (t.user_content(), t.reply.share_query.clone().unwrap_or_default());
+            self.share.start(ctx, &q, query);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_share_hook(&mut self, _ctx: &egui::Context) {}
 
     /// Polls and checklists shared with the swarm, live for every peer.
     fn shared_board_ui(&mut self, ui: &mut egui::Ui) {
@@ -1162,6 +1202,7 @@ impl ChatApp {
                             r.baseline = r.nodes.clone();
                             r.citations = answer.citations;
                             r.plain = Some(answer.plain);
+                            r.share_query = answer.query;
                         }
                     }
                     r.done = true;
