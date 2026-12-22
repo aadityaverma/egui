@@ -77,6 +77,7 @@ pub trait Wallet {
 
 /// In-memory wallet: the host and test implementation of the mock rail.
 #[derive(Debug)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // the browser host uses the JS wallet
 pub struct MockWallet {
     pub balance_mc: u64,
     /// Total ever credited by `Earn`.
@@ -86,6 +87,7 @@ pub struct MockWallet {
     holds: HashMap<String, u64>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl MockWallet {
     pub fn new(balance_mc: u64) -> Self {
         Self { balance_mc, earned_mc: 0, spent_mc: 0, holds: HashMap::new() }

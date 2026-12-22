@@ -6,7 +6,9 @@
 //! replace the JS side and leave this file and the wire types alone. On the host
 //! (native runs, unit tests) it is an in-memory [`MockWallet`].
 
-use super::swarm::paid::{MockWallet, Wallet, WalletCall, WalletResult};
+#[cfg(not(target_arch = "wasm32"))]
+use super::swarm::paid::MockWallet;
+use super::swarm::paid::{Wallet, WalletCall, WalletResult};
 
 /// Millicredits a fresh mock wallet starts with (1000 credits).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
