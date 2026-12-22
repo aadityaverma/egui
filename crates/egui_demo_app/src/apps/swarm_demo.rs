@@ -1594,6 +1594,7 @@ impl SwarmDemo {
                 "served_priority": v.served_priority,
                 "served_free": v.served_free,
                 "open_channels": v.open_channels,
+                "links": v.links,
             });
         }
         let _ = core;

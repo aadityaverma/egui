@@ -344,4 +344,6 @@ pub struct PaidView {
     pub served_priority: u32,
     pub served_free: u32,
     pub open_channels: usize,
+    /// One line per open channel, for the browser snapshot.
+    pub links: Vec<String>,
 }

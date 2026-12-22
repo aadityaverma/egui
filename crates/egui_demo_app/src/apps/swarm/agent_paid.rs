@@ -141,6 +141,15 @@ impl Agent {
             served_priority: self.paid.served_priority,
             served_free: self.paid.served_free,
             open_channels: self.paid.links.len(),
+            links: self
+                .paid
+                .links
+                .iter()
+                .map(|(ch, l)| {
+                    let (sent, rcpt) = self.paid.channels.get(ch).map_or((0, 0), |c| (c.tokens_sent, c.last_receipt.as_ref().map_or(0, |r| r.cumulative_tokens)));
+                    format!("{:?} held={} chars={} sent={} receipted={} halt={:?} finished={} stopped={}", l.role, l.held.len(), l.emitted_chars, sent, rcpt, l.halt, l.finished, l.stopped)
+                })
+                .collect(),
         }
     }
 
