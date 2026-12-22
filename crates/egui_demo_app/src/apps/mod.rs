@@ -42,6 +42,9 @@ pub mod shared_widgets;
 pub mod model_picker;
 pub use chat_app::ChatApp;
 
+pub mod landing;
+pub use landing::LandingApp;
+
 pub mod cv_app;
 pub use cv_app::CvApp;
 
