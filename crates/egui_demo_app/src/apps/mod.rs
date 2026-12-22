@@ -39,6 +39,8 @@ pub mod billing_bridge;
 pub mod docs_chat;
 /// The Documents side panel (file list, previews, citation opening).
 pub mod docs_panel;
+/// "Make an app from this sheet": the sheet-to-app builder dialog (lane A4).
+pub mod app_export_ui;
 /// Share an analysis: the chat's Share dialog and the `#share=` viewer.
 pub mod share_ui;
 mod chat_swarm;
