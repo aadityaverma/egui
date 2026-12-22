@@ -17,6 +17,9 @@ pub struct Device {
     pub max_storage_buffers_per_shader_stage: Option<f64>,
     pub recommended_engine: String,
     pub recommended_model: String,
+    /// `navigator.deviceMemory` in GB (Chrome caps it at 8), when the browser reports it.
+    #[serde(rename = "deviceMemoryGB")]
+    pub device_memory_gb: Option<f64>,
 }
 
 /// One model the picker can offer.
@@ -47,11 +50,79 @@ impl CatalogModel {
     }
 }
 
+/// One preset as the bridge's `tiers()` chose it: a model, or `id: None` with
+/// the `reason` it can't be offered on this device.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TierInfo {
+    pub id: Option<String>,
+    pub engine: String,
+    pub label: String,
+    #[serde(rename = "sizeMB")]
+    pub size_mb: f64,
+    /// One line on what the tier is good for.
+    pub why: String,
+    /// Why it is unavailable (only when `id` is `None`).
+    pub reason: String,
+}
+
+impl TierInfo {
+    pub fn available(&self) -> bool {
+        self.id.is_some()
+    }
+
+    pub fn selection(&self) -> Option<Selection> {
+        self.id.as_ref().map(|id| Selection {
+            id: id.clone(),
+            engine: self.engine.clone(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tier {
+    Instant,
+    Balanced,
+    Smart,
+}
+
+impl Tier {
+    pub const ALL: [Tier; 3] = [Tier::Instant, Tier::Balanced, Tier::Smart];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Tier::Instant => "Instant",
+            Tier::Balanced => "Balanced",
+            Tier::Smart => "Smart",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Tiers {
+    pub instant: TierInfo,
+    pub balanced: TierInfo,
+    pub smart: TierInfo,
+}
+
+impl Tiers {
+    pub fn get(&self, tier: Tier) -> &TierInfo {
+        match tier {
+            Tier::Instant => &self.instant,
+            Tier::Balanced => &self.balanced,
+            Tier::Smart => &self.smart,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Catalog {
     pub device: Device,
     pub models: Vec<CatalogModel>,
+    /// Absent from older bridges: the picker then shows no presets.
+    pub tiers: Tiers,
 }
 
 impl Catalog {
@@ -98,6 +169,54 @@ pub fn default_selection(catalog: &Catalog, persisted: Option<&Selection>) -> Op
         .iter()
         .find(|m| m.compatible)
         .map(Selection::of)
+}
+
+/// The tier whose model is `id`, if any.
+pub fn tier_of(catalog: &Catalog, id: &str) -> Option<Tier> {
+    Tier::ALL
+        .into_iter()
+        .find(|t| catalog.tiers.get(*t).id.as_deref() == Some(id))
+}
+
+/// How big a tier the loaded model is: the biggest available tier no larger than
+/// it (a model chosen from "All models" ranks by its size). `None` when it is
+/// smaller than every tier or unknown.
+fn loaded_rank(catalog: &Catalog, loaded_id: &str) -> Option<Tier> {
+    if let Some(t) = tier_of(catalog, loaded_id) {
+        return Some(t);
+    }
+    let size = catalog.find(loaded_id)?.size_mb;
+    Tier::ALL
+        .into_iter()
+        .filter(|t| {
+            let info = catalog.tiers.get(*t);
+            info.available() && info.size_mb <= size
+        })
+        .next_back()
+}
+
+/// The chat-header upgrade offer: the next bigger tier that runs on this device
+/// (a WebGPU one), when a smaller one is loaded. `None` once the biggest
+/// available tier runs, or when the loaded model is not comparable.
+pub fn upgrade_target(catalog: &Catalog, loaded_id: &str) -> Option<(Tier, TierInfo)> {
+    let rank = loaded_rank(catalog, loaded_id)?;
+    Tier::ALL
+        .into_iter()
+        .filter(|t| *t > rank)
+        .map(|t| (t, catalog.tiers.get(t)))
+        .find(|(_, info)| info.available() && info.engine == "webllm")
+        .map(|(t, info)| (t, info.clone()))
+}
+
+/// "Upgrade to Balanced (fits your GPU)".
+pub fn upgrade_chip_text(tier: Tier) -> String {
+    format!("Upgrade to {} (fits your GPU)", tier.name())
+}
+
+/// `{"currentMB":..,"nextMB":..}` for the bridge's coexist-or-swap decision.
+pub fn switch_hints(catalog: &Catalog, current_id: &str, next_id: &str) -> String {
+    let mb = |id: &str| catalog.find(id).map_or(0.0, |m| m.size_mb);
+    serde_json::json!({ "currentMB": mb(current_id), "nextMB": mb(next_id) }).to_string()
 }
 
 /// Window state; not persisted except through the chat app's serde skip.
@@ -242,6 +361,91 @@ pub fn picker_body(
     selection: &mut Option<Selection>,
     ui_mode: bool,
 ) -> bool {
+    let mut changed = tier_selector(ui, catalog, selection, ui_mode);
+    ui.add_space(4.0);
+    let in_tier = selection
+        .as_ref()
+        .is_some_and(|s| tier_of(catalog, &s.id).is_some());
+    egui::CollapsingHeader::new("All models")
+        .id_salt("model_picker_all")
+        .default_open(!in_tier || catalog.tiers == Tiers::default())
+        .show(ui, |ui| {
+            if all_models(ui, catalog, state, selection, ui_mode) {
+                changed = true;
+            }
+        });
+    changed
+}
+
+/// The three presets, each with its size and a one-line "why"; an unavailable
+/// one is disabled and says why. Returns true when the selection changed.
+pub fn tier_selector(
+    ui: &mut egui::Ui,
+    catalog: &Catalog,
+    selection: &mut Option<Selection>,
+    ui_mode: bool,
+) -> bool {
+    if catalog.tiers == Tiers::default() {
+        return false;
+    }
+    let mut changed = false;
+    ui.strong("Pick a preset");
+    for tier in Tier::ALL {
+        let info = catalog.tiers.get(tier);
+        let blocked = tier_disabled_reason(catalog, tier, ui_mode);
+        let is_selected = selection
+            .as_ref()
+            .is_some_and(|s| info.id.as_deref() == Some(s.id.as_str()));
+        ui.horizontal(|ui| {
+            let label = format!("{} · {}", tier.name(), format_size(info.size_mb));
+            let text = if info.available() {
+                label
+            } else {
+                tier.name().to_owned()
+            };
+            let resp = ui.add_enabled(
+                blocked.is_none(),
+                egui::Button::selectable(is_selected, text),
+            );
+            let resp = match &blocked {
+                Some(why) => resp.on_disabled_hover_text(why),
+                None => resp,
+            };
+            if resp.clicked() && !is_selected {
+                if let Some(sel) = info.selection() {
+                    *selection = Some(sel);
+                    changed = true;
+                }
+            }
+            match &blocked {
+                Some(why) => ui.weak(why),
+                None => ui.weak(&info.why),
+            };
+        });
+    }
+    changed
+}
+
+/// Why a preset can't be chosen right now, if it can't.
+pub fn tier_disabled_reason(catalog: &Catalog, tier: Tier, ui_mode: bool) -> Option<String> {
+    let info = catalog.tiers.get(tier);
+    let Some(id) = &info.id else {
+        return Some(if info.reason.is_empty() {
+            "not available on this device".to_owned()
+        } else {
+            info.reason.clone()
+        });
+    };
+    catalog.find(id).and_then(|m| disabled_reason(m, ui_mode))
+}
+
+fn all_models(
+    ui: &mut egui::Ui,
+    catalog: &Catalog,
+    state: &mut PickerState,
+    selection: &mut Option<Selection>,
+    ui_mode: bool,
+) -> bool {
     let mut changed = false;
     ui.add(
         egui::TextEdit::singleline(&mut state.search)
@@ -364,6 +568,129 @@ mod tests {
         let l = limited();
         assert_eq!(l.models.iter().filter(|m| m.compatible).count(), 5);
         assert_eq!(l.device.recommended_engine, "transformers");
+    }
+
+    /// The real fixture plus the `tiers` block the bridge now adds (big GPU).
+    fn with_tiers(tiers: &str) -> Catalog {
+        let mut v: serde_json::Value = serde_json::from_str(CAPABLE).unwrap();
+        v["tiers"] = serde_json::from_str(tiers).unwrap();
+        Catalog::from_json(&v.to_string()).unwrap()
+    }
+
+    const BIG: &str = r#"{
+      "instant": {"id":"SmolLM2-360M-Instruct-q4f16_1-MLC","engine":"webllm","label":"x","sizeMB":376,"why":"Loads in seconds"},
+      "balanced": {"id":"Qwen2.5-1.5B-Instruct-q4f16_1-MLC","engine":"webllm","label":"y","sizeMB":1630,"why":"Better answers"},
+      "smart": {"id":"Llama-3.2-3B-Instruct-q4f16_1-MLC","engine":"webllm","label":"z","sizeMB":2264,"why":"Best quality"}}"#;
+    const SMALL: &str = r#"{
+      "instant": {"id":"SmolLM2-360M-Instruct-q4f16_1-MLC","engine":"webllm","label":"x","sizeMB":376,"why":"Loads in seconds"},
+      "balanced": {"id":"Qwen2.5-1.5B-Instruct-q4f16_1-MLC","engine":"webllm","label":"y","sizeMB":1630,"why":"Better answers"},
+      "smart": {"id":null,"reason":"needs about 2264 MB of GPU memory; this device has about 2000 MB to spare"}}"#;
+    const CPU_ONLY: &str = r#"{
+      "instant": {"id":"HuggingFaceTB/SmolLM2-360M-Instruct","engine":"transformers","label":"x","sizeMB":272,"why":"Loads in seconds"},
+      "balanced": {"id":null,"reason":"no WebGPU in this browser"},
+      "smart": {"id":null,"reason":"no WebGPU in this browser"}}"#;
+
+    #[test]
+    fn tiers_parse_and_an_old_bridge_without_them_still_loads() {
+        let c = with_tiers(BIG);
+        assert_eq!(c.tiers.get(Tier::Balanced).size_mb, 1630.0);
+        assert!(c.tiers.get(Tier::Smart).available());
+        let s = with_tiers(SMALL);
+        assert!(!s.tiers.smart.available());
+        assert!(s.tiers.smart.reason.contains("2000 MB"));
+        assert_eq!(capable().tiers, Tiers::default());
+    }
+
+    #[test]
+    fn the_upgrade_chip_offers_the_next_tier_that_fits() {
+        let c = with_tiers(BIG);
+        let (t, info) = upgrade_target(&c, "SmolLM2-360M-Instruct-q4f16_1-MLC").unwrap();
+        assert_eq!(t, Tier::Balanced);
+        assert_eq!(info.id.as_deref(), Some("Qwen2.5-1.5B-Instruct-q4f16_1-MLC"));
+        assert_eq!(upgrade_chip_text(t), "Upgrade to Balanced (fits your GPU)");
+        let (t, _) = upgrade_target(&c, "Qwen2.5-1.5B-Instruct-q4f16_1-MLC").unwrap();
+        assert_eq!(t, Tier::Smart);
+        assert!(upgrade_target(&c, "Llama-3.2-3B-Instruct-q4f16_1-MLC").is_none());
+    }
+
+    #[test]
+    fn no_chip_when_the_bigger_tier_does_not_fit_or_there_is_no_gpu() {
+        let s = with_tiers(SMALL);
+        assert!(upgrade_target(&s, "SmolLM2-360M-Instruct-q4f16_1-MLC").is_some());
+        assert!(upgrade_target(&s, "Qwen2.5-1.5B-Instruct-q4f16_1-MLC").is_none());
+        let mut cpu = limited();
+        cpu.tiers = with_tiers(CPU_ONLY).tiers;
+        assert!(upgrade_target(&cpu, "HuggingFaceTB/SmolLM2-360M-Instruct").is_none());
+        assert!(upgrade_target(&capable(), "SmolLM2-360M-Instruct-q4f16_1-MLC").is_none());
+    }
+
+    #[test]
+    fn a_model_picked_from_all_models_ranks_by_size() {
+        let c = with_tiers(BIG);
+        // Llama-3.2-1B (879 MB) is between Instant and Balanced.
+        let (t, _) = upgrade_target(&c, "Llama-3.2-1B-Instruct-q4f16_1-MLC").unwrap();
+        assert_eq!(t, Tier::Balanced);
+        assert_eq!(tier_of(&c, "Llama-3.2-3B-Instruct-q4f16_1-MLC"), Some(Tier::Smart));
+        assert_eq!(tier_of(&c, "Llama-3.2-1B-Instruct-q4f16_1-MLC"), None);
+        assert!(upgrade_target(&c, "not-in-catalogue").is_none());
+    }
+
+    #[test]
+    fn unavailable_tiers_are_disabled_with_their_reason() {
+        let s = with_tiers(SMALL);
+        assert_eq!(tier_disabled_reason(&s, Tier::Balanced, false), None);
+        let why = tier_disabled_reason(&s, Tier::Smart, false).unwrap();
+        assert!(why.contains("GPU memory"));
+        let cpu = with_tiers(CPU_ONLY);
+        assert_eq!(
+            tier_disabled_reason(&cpu, Tier::Smart, true).unwrap(),
+            "no WebGPU in this browser"
+        );
+    }
+
+    #[test]
+    fn choosing_a_tier_selects_its_model_and_engine() {
+        let c = with_tiers(BIG);
+        let mut sel = None;
+        let ctx = egui::Context::default();
+        let mut changed = false;
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            changed = tier_selector(ui, &c, &mut sel, false);
+        });
+        assert!(!changed && sel.is_none(), "rendering alone selects nothing");
+        assert_eq!(
+            c.tiers.balanced.selection(),
+            Some(Selection {
+                id: "Qwen2.5-1.5B-Instruct-q4f16_1-MLC".into(),
+                engine: "webllm".into()
+            })
+        );
+        assert_eq!(TierInfo::default().selection(), None);
+    }
+
+    #[test]
+    fn the_picker_body_renders_with_and_without_tiers() {
+        let ctx = egui::Context::default();
+        for c in [with_tiers(BIG), with_tiers(SMALL), capable()] {
+            let mut state = PickerState::default();
+            let mut sel = None;
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                picker_body(ui, &c, &mut state, &mut sel, true);
+            });
+        }
+    }
+
+    #[test]
+    fn switch_hints_carry_both_sizes() {
+        let c = capable();
+        let v: serde_json::Value = serde_json::from_str(&switch_hints(
+            &c,
+            "SmolLM2-360M-Instruct-q4f16_1-MLC",
+            "Llama-3.2-1B-Instruct-q4f16_1-MLC",
+        ))
+        .unwrap();
+        assert_eq!(v["currentMB"], 376.0);
+        assert_eq!(v["nextMB"], 879.0);
     }
 
     #[test]
