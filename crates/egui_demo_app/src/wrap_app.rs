@@ -652,7 +652,7 @@ impl WrapApp {
                 }
             }
         }
-        ui.menu_button("Demos ▾", |ui| {
+        ui.menu_button("Demos", |ui| {
             for (name, anchor) in &demos {
                 if ui
                     .selectable_label(selected_anchor == *anchor, *name)
