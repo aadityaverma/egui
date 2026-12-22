@@ -37,6 +37,8 @@ pub mod docs_bridge;
 pub mod docs_chat;
 /// The Documents side panel (file list, previews, citation opening).
 pub mod docs_panel;
+/// Share an analysis: the chat's Share dialog and the `#share=` viewer.
+pub mod share_ui;
 mod chat_swarm;
 pub mod shared_widgets;
 pub mod model_picker;

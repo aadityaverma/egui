@@ -203,6 +203,15 @@ fn anchor_from_url() -> Option<Anchor> {
         .and_then(Anchor::from_str_case_insensitive)
 }
 
+/// `#share=<kind>.<id>.<key>`: a shared analysis (spec A2 section 5). Checked BEFORE `anchor_from_url`, which does not
+/// know it. The fragment is removed from the address bar by `pocagiShare.open` as soon as the viewer asks it to open
+/// the link, so the key never stays in the history and this returns `None` on the frames after.
+#[cfg(target_arch = "wasm32")]
+fn share_from_url() -> Option<crate::apps::share_ui::ShareRef> {
+    let hash = web_sys::window()?.location().hash().ok()?;
+    crate::apps::share_ui::ShareRef::from_hash(&hash)
+}
+
 impl From<Anchor> for egui::WidgetText {
     fn from(value: Anchor) -> Self {
         Self::from(value.to_string())
@@ -271,9 +280,21 @@ pub struct WrapApp {
     custom3d: Option<crate::apps::Custom3d>,
 
     dropped_files: Vec<egui::DroppedFile>,
+
+    /// The read-only page of an opened `#share=` link; it takes the central panel while it is there.
+    share_viewer: Option<crate::apps::share_ui::ShareViewer>,
 }
 
 impl WrapApp {
+    /// Open a share link the address bar holds (a new page load or a pasted link) in the viewer, on the docs view.
+    #[cfg(target_arch = "wasm32")]
+    fn open_share_from_url(&mut self, ctx: &egui::Context) {
+        if let Some(link) = share_from_url() {
+            self.state.selected_anchor = Anchor::LlmChat;
+            self.share_viewer = Some(crate::apps::share_ui::ShareViewer::open(ctx, link));
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // This gives us image support:
         egui_extras::install_image_loaders(&cc.egui_ctx);
@@ -290,6 +311,8 @@ impl WrapApp {
             custom3d: crate::apps::Custom3d::new(cc),
 
             dropped_files: Default::default(),
+
+            share_viewer: None,
         };
 
         #[cfg(feature = "persistence")]
@@ -313,6 +336,9 @@ impl WrapApp {
                 slf.state.selected_anchor = Anchor::Cv;
             }
         }
+
+        #[cfg(target_arch = "wasm32")]
+        slf.open_share_from_url(&cc.egui_ctx);
 
         slf
     }
@@ -417,6 +443,8 @@ impl eframe::App for WrapApp {
         // Read the anchor straight from location: eframe's cached web info can
         // lag a hash/query change, and the demo URL is the simplest way to pin
         // an anchor (used by the smoke test: ?anchor=swarm).
+        #[cfg(target_arch = "wasm32")]
+        self.open_share_from_url(ctx);
         #[cfg(target_arch = "wasm32")]
         if let Some(anchor) = anchor_from_url() {
             self.state.selected_anchor = anchor;
@@ -602,6 +630,12 @@ impl WrapApp {
     }
 
     fn show_selected_app(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Some(viewer) = &mut self.share_viewer {
+            if viewer.ui(ui) == crate::apps::share_ui::ViewerAction::Close {
+                self.share_viewer = None;
+            }
+            return;
+        }
         let selected_anchor = self.state.selected_anchor;
         for (_name, anchor, app) in self.apps_iter_mut() {
             if anchor == selected_anchor || ui.memory(|mem| mem.everything_is_visible()) {
