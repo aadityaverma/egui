@@ -67,6 +67,19 @@ thread_local! {
     static KNOWN: RefCell<(HashMap<PeerId, ([u8; 32], u64)>, u64)> = RefCell::new((HashMap::new(), 0));
     static STATS: Cell<CryptoStats> = const { Cell::new(CryptoStats { sealed: 0, opened: 0, dropped_undecryptable: 0, dropped_plaintext: 0, seal_no_recipient: 0 }) };
     static FORCE: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Team-room secret mixed into every key wrap (None: public swarm, unchanged wire format).
+    static ROOM_SECRET: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+}
+
+/// Mix a team-room secret into the wrap keys. Someone who knows the room name and
+/// can sign envelopes still cannot open (or forge a wrap for) a message without it.
+/// `None` restores the secretless scheme, byte-for-byte what older peers use.
+pub fn set_room_secret(secret: Option<[u8; 32]>) {
+    ROOM_SECRET.with(|c| c.set(secret));
+}
+
+pub fn room_secret() -> Option<[u8; 32]> {
+    ROOM_SECRET.with(Cell::get)
 }
 
 pub fn stats() -> CryptoStats {
@@ -173,6 +186,10 @@ fn wrap_key(my_scalar: &[u8; 32], their_ed_pk: &[u8; 32], salt: &[u8], sender: &
     info.extend_from_slice(sender.as_bytes());
     info.push(0);
     info.extend_from_slice(recipient.as_bytes());
+    if let Some(room) = room_secret() {
+        info.extend_from_slice(b"\0room\0");
+        info.extend_from_slice(&room);
+    }
     let mut out = [0u8; 32];
     Hkdf::<Sha256>::new(Some(salt), &shared).expand(&info, &mut out).ok()?;
     Some(*Key::from_slice(&out))
@@ -286,6 +303,28 @@ mod tests {
     }
 
     #[test]
+    fn a_room_secret_is_part_of_the_wrap_key() {
+        let (a, b) = (Identity::generate(), Identity::generate());
+        let pk = a.public_key_bytes();
+        // Without a secret: unchanged behaviour.
+        set_room_secret(None);
+        let plain = seal(&a, env(&a, None, opine()), &[rec(&b)]);
+        assert_eq!(open(&[&b], &pk, &plain), Ok(opine()));
+        // With one: same secret opens, none or a different one does not.
+        set_room_secret(Some([7u8; 32]));
+        let sealed = seal(&a, env(&a, None, opine()), &[rec(&b)]);
+        assert_eq!(open(&[&b], &pk, &sealed), Ok(opine()));
+        set_room_secret(Some([8u8; 32]));
+        assert_eq!(open(&[&b], &pk, &sealed), Err(OpenError::Auth));
+        set_room_secret(None);
+        assert_eq!(open(&[&b], &pk, &sealed), Err(OpenError::Auth));
+        // A secretless message does not open for a room member either (and vice versa).
+        set_room_secret(Some([7u8; 32]));
+        assert_eq!(open(&[&b], &pk, &plain), Err(OpenError::Auth));
+        set_room_secret(None);
+    }
+
+    #[test]
     fn targeted_round_trip() {
         let (a, b) = (Identity::generate(), Identity::generate());
         let sealed = seal(&a, env(&a, Some(&b), opine()), &[rec(&b)]);
@@ -367,7 +406,7 @@ mod tests {
             caps: vec![],
             load: 0.0,
             tok_per_s: 0.0,
-            max_ctx: 0, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
+            max_ctx: 0, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
         }));
         assert!(!is_sealable(&Payload::Assign { attempt: 0, lease_ms: 1, voucher: None  }));
     }
@@ -391,7 +430,7 @@ mod tests {
             caps: vec![],
             load: 0.0,
             tok_per_s: 0.0,
-            max_ctx: 0, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
+            max_ctx: 0, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
         };
         wire::set_identity(Identity::from_bytes(&a.to_bytes()));
         let text = wire::encode(&env(&a, None, hello));

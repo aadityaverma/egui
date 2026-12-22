@@ -438,6 +438,10 @@ impl ChatApp {
                     (self.plan, self.device_memory_gb) = request::parse_plan(&loaded);
                     self.last_context = None;
                     self.loaded = parse_loaded(&loaded).or_else(|| self.model.clone());
+                    if let (Some(l), Some(c)) = (&self.loaded, &self.catalog) {
+                        // Team rooms show this device's tier next to its name.
+                        crate::apps::team_rooms::set_tier(model_picker::tier_of(c, &l.id).map_or("", |t| t.name()));
+                    }
                     self.status = match &self.loaded {
                         Some(l) => format!(
                             "Running {} on {}",
@@ -449,6 +453,7 @@ impl ChatApp {
                 }
                 LlmEvent::Catalog(json) => match Catalog::from_json(&json) {
                     Ok(catalog) => {
+                        crate::apps::team_rooms::set_catalog_gpu(catalog.device.webgpu);
                         self.model = model_picker::default_selection(&catalog, self.model.as_ref());
                         self.catalog = Some(catalog);
                     }
@@ -610,6 +615,10 @@ impl ChatApp {
             self.upgrade_chip(ui);
         });
         ui.label(&self.status);
+        if self.picker.borrowing {
+            ui.weak("Chat runs on a room peer's GPU (end-to-end encrypted). Documents stay on this device.");
+        }
+        model_picker::fallback_banner(ui, self.picker.notice.as_deref());
         if let Some(note) = self.fallback_note() {
             ui.weak(note);
         }
@@ -1264,7 +1273,7 @@ impl ChatApp {
         // The swarm needs no local model (a fallback without one reports an error),
         // and neither do document questions: code answers the ones it can decide,
         // and the rest fall back to the code summary or the best passage.
-        (self.ready || self.ask_swarm || self.docs_without_model()) && !self.generating
+        (self.ready || self.ask_swarm || self.picker.borrowing || self.docs_without_model()) && !self.generating
     }
 
     /// "Ask my documents" is on and a file is ready, so a typed question can go
@@ -1351,7 +1360,9 @@ impl ChatApp {
             return true;
         }
         let request_json = request::messages_json(&messages);
-        if self.ask_swarm {
+        if self.picker.borrowing && !self.ask_swarm {
+            self.start_borrowed(ctx, request_json, ui_mode);
+        } else if self.ask_swarm {
             self.start_swarm(ctx, content, request_json, ui_mode);
         } else {
             self.start_generation(ctx.clone(), request_json, ui_mode);
@@ -1383,6 +1394,22 @@ impl ChatApp {
         }
     }
 
+    /// Run the turn on a team-room peer's GPU: the full request and the decoding options travel
+    /// sealed to the room, so constrained generative UI still works on a browser without WebGPU.
+    fn start_borrowed(&mut self, ctx: &egui::Context, request_json: String, ui_mode: bool) {
+        self.generating = true;
+        let options = ui_mode.then(|| request::options_json(self.constrain, request::normalise_profile(&self.profile)));
+        let text = crate::apps::swarm::borrow::mark(&request_json, options.as_deref());
+        match self.swarm.begin(text) {
+            Ok(()) => {
+                self.swarm_fallback = Some((request_json, ui_mode));
+                self.swarm_status = "borrowing a peer's GPU…".to_owned();
+                ctx.request_repaint();
+            }
+            Err(why) => self.fall_back_to_local(ctx, &request_json, ui_mode, &why),
+        }
+    }
+
     /// The swarm cannot answer this turn: run it on the local model.
     fn fall_back_to_local(&mut self, ctx: &egui::Context, local: &str, ui_mode: bool, why: &str) {
         self.swarm_status = why.to_owned();
@@ -1405,7 +1432,8 @@ impl ChatApp {
     /// Fold swarm progress into the turn in flight (once per frame).
     fn pump_swarm(&mut self, ctx: &egui::Context) {
         crate::apps::swarm_files::ensure_loaded(ctx);
-        if self.ask_swarm {
+        self.pump_borrow();
+        if self.ask_swarm || self.picker.borrowing {
             // Shared widgets only update while the session is open.
             self.swarm.ensure_connected();
         }
@@ -1448,6 +1476,34 @@ impl ChatApp {
             self.swarm_fallback = None;
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    /// Team room: refresh what the picker may offer ("Borrow a peer's GPU") and take the person's
+    /// choice. If the lender leaves while borrowing, fall back to this browser's model with a notice.
+    fn pump_borrow(&mut self) {
+        let members = crate::apps::swarm_demo::room_members();
+        self.apply_borrow(&members);
+    }
+
+    fn apply_borrow(&mut self, members: &[crate::apps::team_rooms::Member]) {
+        use crate::apps::team_rooms::{self as rooms, Borrowing};
+        if rooms::active_team().is_none() {
+            self.picker.borrow = None;
+            self.picker.borrowing = false;
+            return;
+        }
+        let gpu_ok = rooms::gpu_ok();
+        self.picker.borrow = Some(rooms::borrow_offer(gpu_ok, members));
+        if let Some(on) = self.picker.borrow_choice.take() {
+            self.picker.borrowing = on;
+        }
+        if self.picker.borrowing {
+            if let Borrowing::LenderLeft(notice) = rooms::borrow_check(gpu_ok, members) {
+                self.picker.borrowing = false;
+                self.swarm_status = notice.clone();
+                self.picker.notice = Some(notice);
+            }
         }
     }
 
@@ -2449,6 +2505,51 @@ mod tests {
             .push_back(LlmEvent::Catalog(json.to_owned()));
         app.pump_events();
         app
+    }
+
+    fn lender() -> crate::apps::team_rooms::Member {
+        crate::apps::team_rooms::Member {
+            peer_id: "abcd1".into(), short_id: "abcd".into(), nickname: "kim".into(), me: false, webgpu: Some(true),
+            lending: Some(true), model_id: "m".into(), model_ready: true, tier: String::new(), tok_per_s_x10: 100,
+        }
+    }
+
+    #[test]
+    fn borrowing_a_peers_gpu_is_chosen_in_the_picker_and_falls_back_when_the_lender_leaves() {
+        use crate::apps::team_rooms::{self as rooms, BorrowOffer, RoomSpec};
+        let mut app = with_catalog(LIMITED);
+        // Outside a team room nothing is offered.
+        rooms::set_active(None);
+        app.apply_borrow(&[lender()]);
+        assert_eq!(app.picker.borrow, None);
+
+        rooms::set_active(Some(RoomSpec { name: "team-x".into(), secret: Some("aaaaaaaa11".into()) }));
+        rooms::set_gpu_override(Some(false));
+        app.apply_borrow(&[lender()]);
+        assert!(matches!(app.picker.borrow, Some(BorrowOffer::Available { .. })));
+        assert!(!app.picker.borrowing, "offered, not chosen");
+        assert!(!app.can_send(), "no model and not borrowing");
+
+        app.picker.borrow_choice = Some(true);
+        app.apply_borrow(&[lender()]);
+        assert!(app.picker.borrowing);
+        assert!(app.can_send(), "borrowing needs no local model");
+
+        // The lender leaves: back to the local model, with a notice.
+        app.apply_borrow(&[]);
+        assert!(!app.picker.borrowing);
+        assert!(app.picker.notice.as_deref().is_some_and(|n| n.contains("left the room")));
+        assert!(!app.can_send());
+
+        // Choosing again clears the notice; a browser that has a GPU is never offered a borrow.
+        app.apply_borrow(&[lender()]);
+        app.picker.borrow_choice = Some(true);
+        app.picker.notice = None;
+        rooms::set_gpu_override(Some(true));
+        app.apply_borrow(&[lender()]);
+        assert_eq!(app.picker.borrow, Some(BorrowOffer::NotNeeded));
+        rooms::set_gpu_override(None);
+        rooms::set_active(None);
     }
 
     #[test]

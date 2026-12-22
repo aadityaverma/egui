@@ -218,9 +218,17 @@ impl Inference for LocalModel {
                     }
                 }
                 Job::Answer => {
-                    // Echo the child instruction, not the assembled context.
-                    let answer = prompt.rsplit("[child]\n").next().unwrap_or(prompt).trim();
-                    format!("[stub] {answer}")
+                    // A borrowed chat turn echoes its user message; otherwise echo the
+                    // child instruction, not the assembled context.
+                    match super::swarm::borrow::strip(prompt) {
+                        Some((m, _)) => {
+                            format!("[stub] {}", super::swarm::borrow::last_user_text(&m).unwrap_or_default())
+                        }
+                        None => {
+                            let answer = prompt.rsplit("[child]\n").next().unwrap_or(prompt).trim();
+                            format!("[stub] {answer}")
+                        }
+                    }
                 }
             };
             if job == Job::Answer && self.hold_ms > 0 && prompt.contains("failover me") {
@@ -284,7 +292,11 @@ impl Inference for LocalModel {
             }},
             { "role": "user", "content": prompt },
         ]);
-        let request = messages.to_string();
+        // A borrowed chat turn brings its own messages and decoding options (constrained UI).
+        let (request, options) = match super::swarm::borrow::strip(prompt) {
+            Some((m, o)) => (m, o),
+            None => (messages.to_string(), None),
+        };
 
         let rate = self.rate.clone();
 
@@ -300,8 +312,12 @@ impl Inference for LocalModel {
                 sink.borrow_mut().push_str(&token);
             });
 
+            let started = match &options {
+                Some(o) => super::browser_llm::generate_with(&request, on_token.as_ref().unchecked_ref(), o),
+                None => super::browser_llm::generate(&request, on_token.as_ref().unchecked_ref()),
+            };
             let outcome =
-                match super::browser_llm::generate(&request, on_token.as_ref().unchecked_ref()) {
+                match started {
                     Ok(promise) => match JsFuture::from(promise).await {
                         Ok(stats) => {
                             // The bridge resolves with { elapsedMs, tokens };
@@ -527,6 +543,9 @@ pub struct SwarmDemo {
     last_cmd: String,
     /// Ask with the "use peers' files" flag (see `swarm/files.rs`).
     ask_files: bool,
+    /// Team-room panel state and the member list it shows (refreshed every frame).
+    #[serde(skip)]
+    room_panel: super::team_rooms::PanelState,
 }
 
 impl Default for SwarmDemo {
@@ -554,6 +573,7 @@ impl Default for SwarmDemo {
             debug_last_time: 0.0,
             last_cmd: String::new(),
             ask_files: false,
+            room_panel: Default::default(),
         }
     }
 }
@@ -709,6 +729,8 @@ pub(crate) struct Core {
     demo_joined: bool,
     /// The model is the never-ready stand-in: this peer only asks.
     requester_only: bool,
+    /// Team-room members as of the last pump (empty outside a team room).
+    members: Vec<super::team_rooms::Member>,
     /// Paid lane (mock credits): price this peer sells Priority at, millicredits
     /// per 1000 tokens (0 = the default), and the most it pays when it buys.
     #[cfg(feature = "swarm-paid")]
@@ -762,6 +784,11 @@ pub(crate) fn swarm_session() -> Rc<RefCell<Core>> {
     core
 }
 
+/// The team room's members as of the last pump (empty outside a team room). For the chat's model picker.
+pub(crate) fn room_members() -> Vec<super::team_rooms::Member> {
+    swarm_session().borrow().members.clone()
+}
+
 /// This tab's one signed peer id (installed in the wire codec on first use).
 pub(crate) fn session_peer_id() -> String {
     PEER.with(|p| {
@@ -769,6 +796,8 @@ pub(crate) fn session_peer_id() -> String {
             .get_or_insert_with(|| {
                 let id = load_identity();
                 let peer = id.peer_id();
+                // A team room's secret must be in the sealing layer before the first envelope.
+                super::team_rooms::install();
                 #[cfg(feature = "swarm-paid")]
                 IDENTITY_SEED.with(|s| s.set(Some(id.to_bytes())));
                 super::swarm::identity::wire::set_identity(id);
@@ -1167,6 +1196,19 @@ impl Core {
     pub(crate) fn pump(&mut self, now: u64) {
         self.last_now_ms = now;
         self.last_tick_ms = now;
+        // Team room: gossip this device's capability and refresh the member list.
+        let caps = super::team_rooms::local_caps();
+        let ready = self.model.as_ref().is_some_and(|m| m.is_ready());
+        match self.agent.as_mut() {
+            Some(agent) => {
+                agent.set_room_caps(caps.clone());
+                self.members = match &caps {
+                    Some(_) => super::team_rooms::members(agent, caps.as_ref(), ready, now),
+                    None => Vec::new(),
+                };
+            }
+            None => self.members.clear(),
+        }
         let want_inbound = !self.consumers.is_empty();
         let mut inbound = Vec::new();
         let actions = {
@@ -1354,7 +1396,10 @@ impl SwarmDemo {
                 signal_url: self.signal_url.clone(),
                 peer_id: peer_id.clone(),
             };
-            core.start(agent, model, Box::new(rungs), self.start_kind, false);
+            // A team room signals only over transport C, in its own derived room: the hub and the
+            // libp2p relay rungs are room-less broadcast media that would show members to outsiders.
+            let kind = if super::team_rooms::active_team().is_some() { TransportKind::WebRtcMesh } else { self.start_kind };
+            core.start(agent, model, Box::new(rungs), kind, false);
         }
         core.demo_joined = true;
     }
@@ -1365,6 +1410,17 @@ impl SwarmDemo {
         self.drain_events();
         // Keep gossip and generation flowing without user input.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
+    /// The room panel's choice: create, join or leave (each reloads the page into the new room).
+    fn room_action(act: super::team_rooms::PanelAction) {
+        use super::team_rooms::{self as rooms, PanelAction};
+        match act {
+            PanelAction::None => {}
+            PanelAction::Create => rooms::join_and_reload(&rooms::generate()),
+            PanelAction::Join(spec) => rooms::join_and_reload(&spec),
+            PanelAction::Leave => rooms::leave_and_reload(),
+        }
     }
 
     /// Move log lines produced by the (possibly timer-driven) core into the
@@ -1398,7 +1454,7 @@ impl SwarmDemo {
             _ => String::new(),
         };
         // The wire text may carry the private-files marker; a person must not see it.
-        let label = super::swarm::files::for_display(&label);
+        let label = super::swarm::borrow::for_display(super::swarm::files::for_display(&label));
         tree.push(TaskNode {
             root_id: env.root_id.clone(),
             task_id: env.task_id.clone(),
@@ -1562,6 +1618,36 @@ impl SwarmDemo {
         query_param(&Self::swarm_search(), "test").as_deref() == Some("1")
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn room_json(&self) -> serde_json::Value {
+        let Some(spec) = super::team_rooms::active() else {
+            return serde_json::Value::Null;
+        };
+        serde_json::json!({
+            "name": spec.name,
+            "team": spec.is_team(),
+            "invite": spec.is_team().then(|| spec.invite(&super::team_rooms::page_base())),
+            "transport_room": spec.transport_room(),
+            "lending": super::team_rooms::lending(),
+            "webgpu": super::team_rooms::gpu_ok(),
+            "members": self.core.borrow().members.iter().map(|m| serde_json::json!({
+                "id": m.peer_id, "short": m.short_id, "nickname": m.nickname, "me": m.me,
+                "webgpu": m.webgpu, "lending": m.lending, "model_ready": m.model_ready, "tier": m.tier,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// What the model picker would offer a browser like this one.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn borrow_json(&self) -> serde_json::Value {
+        use super::team_rooms::{BorrowOffer, borrow_offer};
+        match borrow_offer(super::team_rooms::gpu_ok(), &self.core.borrow().members) {
+            BorrowOffer::NotNeeded => serde_json::json!({ "offer": "not_needed" }),
+            BorrowOffer::NoLender => serde_json::json!({ "offer": "no_lender" }),
+            BorrowOffer::Available { peer_id, label } => serde_json::json!({ "offer": "available", "peer": peer_id, "label": label }),
+        }
+    }
+
     /// Per-peer roles for the test snapshot (`[{id, role}]`, strongest first).
     #[cfg(target_arch = "wasm32")]
     fn roles_json(agent: Option<&super::swarm::agent::Agent>) -> serde_json::Value {
@@ -1695,6 +1781,8 @@ impl SwarmDemo {
             "opened": super::swarm::crypto::stats().opened,
             "sealed_required": cfg!(feature = "swarm-sealed"),
             "roles": Self::roles_json(core.agent.as_ref()),
+            "room": self.room_json(),
+            "borrow": self.borrow_json(),
             "signed_required": cfg!(feature = "swarm-signed"),
             "search": search,
             "peers": peers,
@@ -1721,6 +1809,13 @@ impl SwarmDemo {
         if !is_test && !has_action {
             return;
         }
+        if is_test {
+            // Room test hooks: a GPU or none (`nogpu=1`), and lending on (`lend=1`).
+            super::team_rooms::set_gpu_override(Some(query_param(&search, "nogpu").as_deref() != Some("1")));
+            if query_param(&search, "lend").as_deref() == Some("1") {
+                super::team_rooms::set_lending(true);
+            }
+        }
         if let Some(hub) = query_param(&search, "hub") {
             self.hub_url = hub;
         }
@@ -1733,6 +1828,17 @@ impl SwarmDemo {
             if let Some(action) = query_param(&search, "action") {
                 match action.as_str() {
                     "connect" => self.connect(),
+                    "create_room" => {
+                        // Test hook: make a team room (named by `room=` when given) without
+                        // reloading, so the page can still connect into it afterwards.
+                        if super::team_rooms::active_team().is_none() {
+                            let mut spec = super::team_rooms::generate();
+                            if let Some(name) = query_param(&search, "room").filter(|n| super::team_rooms::valid_name(n)) {
+                                spec.name = name;
+                            }
+                            super::team_rooms::adopt(&spec);
+                        }
+                    }
                     "submit" => {
                         if let Some(text) = query_param(&search, "text") {
                             if !text.trim().is_empty() {
@@ -1831,6 +1937,9 @@ impl SwarmDemo {
             .resizable(true)
             .default_size(240.0)
             .show(ui, |ui| {
+                let act = super::team_rooms::panel(ui, &mut self.room_panel, &self.core.borrow().members.clone());
+                Self::room_action(act);
+                ui.separator();
                 self.peer_panel(ui);
                 ui.separator();
                 super::swarm_files::show(ui, &[]);

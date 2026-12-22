@@ -319,6 +319,9 @@ pub struct Agent {
     merges: std::collections::HashMap<TaskId, super::merge::Merged>,
     /// Context chars this peer can accept; advertised in Hello/bids.
     max_ctx: u32,
+    /// Team-room capability advertised in Hello. `None` outside a team room (public
+    /// swarm: this peer answers anyone, as before). Inside one, `lending` gates bids.
+    room_caps: Option<super::proto::RoomCaps>,
     /// Live per-(task, attempt) token streams. Final results remove them.
     streams: std::collections::HashMap<(TaskId, u32), StreamAccumulator>,
     /// Token ack/resend/attempt-scoping state for `streams` (see `stream.rs`).
@@ -421,6 +424,7 @@ impl Agent {
             last_root_id: None,
             merges: std::collections::HashMap::new(),
             max_ctx: 8192,
+            room_caps: None,
             streams: std::collections::HashMap::new(),
             links: StreamLinks::default(),
             partials_seen: 0,
@@ -605,8 +609,19 @@ impl Agent {
                 models: vec![],
                 price_per_1k,
                 accepted_rails: vec!["mock".into()],
+                room_caps: self.room_caps.clone(),
             },
         }
+    }
+
+    /// Set (or clear) the team-room capability gossiped in Hello.
+    pub fn set_room_caps(&mut self, caps: Option<super::proto::RoomCaps>) {
+        self.room_caps = caps;
+    }
+
+    /// Does this peer answer other peers' tasks? Always, outside a team room.
+    pub fn is_lending(&self) -> bool {
+        self.room_caps.as_ref().is_none_or(|c| c.lending)
     }
 
     // ---- roles by device strength (see `leases::strength`) -------------------
@@ -975,7 +990,8 @@ impl Agent {
         if now_ms >= *deadline {
             return Vec::new();
         }
-        let accept = inf.is_ready() && inf.load() < super::leases::MAX_LOAD;
+        // In a team room a peer only answers others while "lend my GPU" is on.
+        let accept = inf.is_ready() && inf.load() < super::leases::MAX_LOAD && self.is_lending();
         #[cfg(feature = "swarm-paid")]
         let (accept, reason, bid_lane, bid_price, bid_rail) = {
             let t = self.paid_bid_terms(&env);
@@ -1925,6 +1941,9 @@ impl Agent {
                 if self.closed_roots.contains(&env.root_id) {
                     return Vec::new();
                 }
+                if env.origin != self.peer_id && !self.is_lending() {
+                    return Vec::new();
+                }
                 let me = LocalState {
                     peer_id: &self.peer_id,
                     caps: &self.caps,
@@ -2036,7 +2055,8 @@ impl Agent {
         }
         // A file question is answered whole by whoever holds the task.
         let wants_files = super::files::strip(&text).0;
-        let job = if env.hops_remaining() == 0 || leaf || wants_files {
+        let borrowed = super::borrow::is_borrowed(&text);
+        let job = if env.hops_remaining() == 0 || leaf || wants_files || borrowed {
             Job::Answer
         } else {
             Job::Route
@@ -3223,7 +3243,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: 1.0,
-                max_ctx: 8192, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
+                max_ctx: 8192, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
             },
         };
 
@@ -3687,7 +3707,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: 1.0,
-                max_ctx: 8192, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
+                max_ctx: 8192, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
             },
         };
         let mut root_model =
@@ -3784,7 +3804,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: 1.0,
-                max_ctx: 8192, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
+                max_ctx: 8192, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
             },
         };
         agent.on_envelope(hello, &mut model, 0, 0.0);
@@ -3849,7 +3869,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: 1.0,
-                max_ctx: 8192, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
+                max_ctx: 8192, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
             },
         };
         agent.on_envelope(hello, &mut model, 0, 0.0);
@@ -3928,7 +3948,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: 1.0,
-                max_ctx, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
+                max_ctx, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
             },
         };
         let mut model =
@@ -4510,6 +4530,59 @@ mod tests {
             )),
             "renewed lease must not heartbeat again early"
         );
+    }
+
+    #[cfg(feature = "swarm-leases")]
+    #[test]
+    fn a_team_room_peer_bids_only_while_lending() {
+        use super::super::proto::RoomCaps;
+        let offer = |id: &str| Envelope {
+            msg_id: id.into(),
+            task_id: format!("t-{id}"),
+            root_id: format!("t-{id}"),
+            kind: Kind::Offer,
+            origin: "root".into(),
+            target: None,
+            hops: 0,
+            max_hops: 2,
+            deadline: 60_000,
+            path: vec!["root".into()],
+            payload: Payload::Offer {
+                text: "hi".into(),
+                caps: vec![Cap::Answer],
+                max_ctx: 8192,
+                deadline: 60_000,
+                attempt: 1,
+                lane: super::super::proto::Lane::Free,
+                max_price_per_1k: None,
+                max_tokens: None,
+                rail: None,
+            },
+        };
+        let accepts = |agent: &mut Agent, id: &str| {
+            let mut model = ScriptedModel::ready(vec!["x"]);
+            agent.on_envelope(offer(id), &mut model, 1_000, 0.0).iter().any(|a| {
+                matches!(a, Action::Publish(e) if matches!(&e.payload, Payload::Bid { accept: true, .. }))
+            })
+        };
+        let mut a = Agent::new("p1".into(), "p1".into(), "m".into());
+        assert!(a.is_lending(), "outside a team room a peer answers anyone, as before");
+        assert!(accepts(&mut a, "o1"));
+        a.set_room_caps(Some(RoomCaps { webgpu: true, lending: false, tier: String::new() }));
+        assert!(!a.is_lending());
+        assert!(!accepts(&mut a, "o2"), "lending off: decline");
+        a.set_room_caps(Some(RoomCaps { webgpu: true, lending: true, tier: "Instant".into() }));
+        assert!(accepts(&mut a, "o3"), "lending on: bid");
+        // The advertisement rides in Hello and is read back from the peer table.
+        let mut model = ScriptedModel::ready(vec![]);
+        let hello = a.hello(&model);
+        let mut table = PeerTable::default();
+        table.observe(&hello, 0);
+        assert_eq!(table.room_caps("p1").map(|c| (c.webgpu, c.lending, c.tier.as_str())), Some((true, true, "Instant")));
+        a.set_room_caps(None);
+        table.observe(&a.hello(&model), 1);
+        assert_eq!(table.room_caps("p1"), None);
+        let _ = &mut model;
     }
 
     #[cfg(feature = "swarm-leases")]
@@ -5110,7 +5183,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: tps,
-                max_ctx: ctx, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
+                max_ctx: ctx, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
             },
         }
     }

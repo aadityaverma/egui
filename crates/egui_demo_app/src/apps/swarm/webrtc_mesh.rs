@@ -186,6 +186,10 @@ impl WebRtcMesh {
             list.push(&JsValue::from_str(b));
         }
         set("backends", &list);
+        // A team room signals in a room only its members can name (see team_rooms.rs).
+        if let Some(room) = crate::apps::team_rooms::active_team() {
+            set("roomId", &JsValue::from_str(&room.transport_room()));
+        }
 
         // Identity hooks. The signing key never leaves Rust; JS only ever sees
         // proofs (a signed envelope carrying a binding string).

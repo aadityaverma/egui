@@ -5,6 +5,7 @@
 //! only filters, groups and renders it, so all of it except [`picker_window`] is
 //! plain Rust and testable on the host.
 
+use super::team_rooms::BorrowOffer;
 use serde::{Deserialize, Serialize};
 
 /// What the device can do, as probed by the worker.
@@ -226,6 +227,14 @@ pub struct PickerState {
     pub search: String,
     pub compatible_only: bool,
     pub small_only: bool,
+    /// What a team room offers a browser without WebGPU (`None`: not in a team room).
+    pub borrow: Option<BorrowOffer>,
+    /// Chat turns currently run on a peer's GPU.
+    pub borrowing: bool,
+    /// Set by the picker when the person chose (or dropped) borrowing; the chat takes it.
+    pub borrow_choice: Option<bool>,
+    /// Shown in the picker and the chat header after a fallback (e.g. the lender left).
+    pub notice: Option<String>,
 }
 
 impl Default for PickerState {
@@ -235,6 +244,10 @@ impl Default for PickerState {
             search: String::new(),
             compatible_only: true,
             small_only: false,
+            borrow: None,
+            borrowing: false,
+            borrow_choice: None,
+            notice: None,
         }
     }
 }
@@ -361,7 +374,11 @@ pub fn picker_body(
     selection: &mut Option<Selection>,
     ui_mode: bool,
 ) -> bool {
+    fallback_banner(ui, state.notice.as_deref());
     let mut changed = tier_selector(ui, catalog, selection, ui_mode);
+    if borrow_section(ui, state) {
+        changed = true;
+    }
     ui.add_space(4.0);
     let in_tier = selection
         .as_ref()
@@ -374,6 +391,43 @@ pub fn picker_body(
                 changed = true;
             }
         });
+    changed
+}
+
+/// A one-line notice after a fallback (the borrowed GPU left, ...); nothing when there is none.
+pub fn fallback_banner(ui: &mut egui::Ui, notice: Option<&str>) {
+    if let Some(n) = notice {
+        ui.colored_label(ui.visuals().warn_fg_color, n);
+    }
+}
+
+/// "Borrow a peer's GPU": shown above the CPU models when this browser has no usable WebGPU and
+/// a team-room peer is lending one. Chat turns then run on that peer (constrained generative UI
+/// keeps working); document questions still run here. Returns true when the choice changed.
+pub fn borrow_section(ui: &mut egui::Ui, state: &mut PickerState) -> bool {
+    let mut changed = false;
+    match state.borrow.clone() {
+        None | Some(BorrowOffer::NotNeeded) => {}
+        Some(BorrowOffer::NoLender) => {
+            ui.weak("No room member is lending a GPU right now; the CPU models below still work.");
+        }
+        Some(BorrowOffer::Available { label, .. }) => {
+            ui.strong("Borrow a peer's GPU (end-to-end encrypted)");
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Button::selectable(state.borrowing, format!("Borrow {label}'s GPU")))
+                    .on_hover_text("Chat turns are sealed to that peer and answered by its model. Your documents stay on this device.")
+                    .clicked()
+                {
+                    state.borrowing = !state.borrowing;
+                    state.borrow_choice = Some(state.borrowing);
+                    state.notice = None;
+                    changed = true;
+                }
+                ui.weak("keeps generative UI reliable without WebGPU");
+            });
+        }
+    }
     changed
 }
 
@@ -678,6 +732,48 @@ mod tests {
                 picker_body(ui, &c, &mut state, &mut sel, true);
             });
         }
+    }
+
+    /// `(text, top y)` of every text shape the body painted.
+    fn painted(c: &Catalog, state: &mut PickerState) -> Vec<(String, f32)> {
+        let ctx = egui::Context::default();
+        let mut sel = None;
+        let out = ctx.run_ui(Default::default(), |ui| {
+            picker_body(ui, c, state, &mut sel, true);
+        });
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos.y)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn borrowing_is_offered_above_the_cpu_models_only_when_a_peer_lends() {
+        let c = with_tiers(SMALL);
+        let find = |v: &[(String, f32)], needle: &str| v.iter().find(|(t, _)| t.contains(needle)).map(|(_, y)| *y);
+
+        let mut st = PickerState::default();
+        assert_eq!(find(&painted(&c, &mut st), "Borrow a peer's GPU"), None, "not in a team room");
+
+        st.borrow = Some(BorrowOffer::NotNeeded);
+        assert_eq!(find(&painted(&c, &mut st), "Borrow a peer's GPU"), None, "this browser has a GPU");
+
+        st.borrow = Some(BorrowOffer::NoLender);
+        let v = painted(&c, &mut st);
+        assert_eq!(find(&v, "Borrow a peer's GPU"), None);
+        assert!(find(&v, "No room member is lending").is_some());
+
+        st.borrow = Some(BorrowOffer::Available { peer_id: "abcd1".into(), label: "kim#abcd".into() });
+        let v = painted(&c, &mut st);
+        let heading = find(&v, "Borrow a peer's GPU (end-to-end encrypted)").expect("offered");
+        assert!(find(&v, "Borrow kim#abcd's GPU").is_some());
+        assert!(heading < find(&v, "All models").expect("the full list is still there"), "above the CPU models");
+
+        st.notice = Some("The peer lending its GPU left the room.".into());
+        assert!(find(&painted(&c, &mut st), "left the room").is_some(), "the fallback banner shows");
     }
 
     #[test]

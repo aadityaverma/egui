@@ -7,6 +7,7 @@
 //! - `proto` -- the protocol itself: pure, no I/O, no clock, host-testable.
 
 pub mod agent;
+pub mod borrow;
 // Paid Priority lane (mock credits): vouchers, receipts, buckets. Pure, no I/O.
 #[cfg(feature = "swarm-paid")]
 pub mod billing;

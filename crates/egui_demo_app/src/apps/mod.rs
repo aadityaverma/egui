@@ -54,6 +54,7 @@ pub use cv_app::CvApp;
 
 pub mod pocagi_sessions;
 pub mod swarm;
+pub mod team_rooms;
 mod swarm_demo;
 mod swarm_files;
 pub mod ui_nodes;

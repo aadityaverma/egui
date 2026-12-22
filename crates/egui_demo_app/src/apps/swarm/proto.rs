@@ -127,6 +127,10 @@ pub enum Payload {
         /// Payment rails this peer accepts; absent means mock only.
         #[serde(default = "mock_rails", skip_serializing_if = "is_mock_only")]
         accepted_rails: Vec<String>,
+        /// Device capability advertised inside a team room (see `apps/team_rooms.rs`).
+        /// Absent in the public swarm and for older peers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_caps: Option<RoomCaps>,
     },
     /// Free-form "what do you think about X".
     Opine {
@@ -291,6 +295,20 @@ pub enum Lane {
     #[default]
     Free,
     Priority,
+}
+
+/// What a team-room member tells the room about its device.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomCaps {
+    /// This browser has a usable WebGPU adapter.
+    #[serde(default)]
+    pub webgpu: bool,
+    /// The member offers its GPU to answer room members' chat turns.
+    #[serde(default)]
+    pub lending: bool,
+    /// Model tier label ("Instant", "Balanced", "Smart") when known; empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tier: String,
 }
 
 fn is_free(l: &Lane) -> bool {
@@ -485,6 +503,8 @@ pub fn short(peer_id: &str) -> String {
 #[derive(Default)]
 pub struct PeerTable {
     peers: HashMap<PeerId, PeerInfo>,
+    /// Team-room capabilities from `Hello` (kept beside `PeerInfo` so that stays unchanged).
+    room_caps: HashMap<PeerId, RoomCaps>,
 }
 
 impl PeerTable {
@@ -501,10 +521,19 @@ impl PeerTable {
             models,
             price_per_1k,
             accepted_rails,
+            room_caps,
         } = &env.payload
         else {
             return;
         };
+        match room_caps {
+            Some(c) => {
+                self.room_caps.insert(env.origin.clone(), c.clone());
+            }
+            None => {
+                self.room_caps.remove(&env.origin);
+            }
+        }
 
         self.peers.insert(
             env.origin.clone(),
@@ -531,6 +560,13 @@ impl PeerTable {
     pub fn expire(&mut self, now_ms: u64) {
         self.peers
             .retain(|_, p| now_ms.saturating_sub(p.last_seen_ms) <= PEER_FORGET_MS);
+        let peers = &self.peers;
+        self.room_caps.retain(|id, _| peers.contains_key(id));
+    }
+
+    /// Team-room capabilities this peer last advertised, if any.
+    pub fn room_caps(&self, peer_id: &str) -> Option<&RoomCaps> {
+        self.room_caps.get(peer_id)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -879,6 +915,29 @@ pub fn derive_subtask(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn room_caps_serialise_and_old_peers_interoperate() {
+        // A Hello from an older peer has no room_caps: it parses, and is not a team member.
+        let old = r#"{"t":"hello","nickname":"n","model_id":"m","model_ready":true,"caps":[],"load":0.0,"tok_per_s":1.0}"#;
+        let p: super::Payload = serde_json::from_str(old).unwrap();
+        assert!(matches!(&p, super::Payload::Hello { room_caps: None, .. }));
+        // Without caps nothing new is written, so an older peer sees the exact old shape.
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("room_caps"));
+        // With caps they round-trip, and a peer that ignores unknown fields still parses the rest.
+        let caps = super::RoomCaps { webgpu: true, lending: true, tier: "Balanced".into() };
+        let mut with = p.clone();
+        if let super::Payload::Hello { room_caps, .. } = &mut with {
+            *room_caps = Some(caps.clone());
+        }
+        let json = serde_json::to_string(&with).unwrap();
+        assert!(json.contains("\"room_caps\""));
+        assert_eq!(serde_json::from_str::<super::Payload>(&json).unwrap(), with);
+        // Partial caps from a future peer default the missing bits to off.
+        let partial: super::RoomCaps = serde_json::from_str(r#"{"webgpu":true}"#).unwrap();
+        assert_eq!(partial, super::RoomCaps { webgpu: true, lending: false, tier: String::new() });
+    }
+
     use super::*;
 
     fn task(target: Option<&str>, path: &[&str], deadline: u64) -> Envelope {
@@ -1132,7 +1191,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.1,
                 tok_per_s: 12.0,
-                max_ctx: 8192, lane: Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
+                max_ctx: 8192, lane: Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
             },
         };
         table.observe(&hello, 0);
@@ -1177,7 +1236,7 @@ mod tests {
                         caps: vec![Cap::Answer],
                         load: 0.0,
                         tok_per_s: 1.0,
-                        max_ctx: 8192, lane: Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
+                        max_ctx: 8192, lane: Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
                     },
                 },
                 0,
@@ -1222,7 +1281,7 @@ mod tests {
                         caps: vec![],
                         load: 0.0,
                         tok_per_s: 0.0,
-                        max_ctx: 8192, lane: Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
+                        max_ctx: 8192, lane: Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
                     },
                 },
                 0,
@@ -1290,7 +1349,7 @@ mod paid_wire_tests {
             lane: Lane::Free,
             models: vec![],
             price_per_1k: None,
-            accepted_rails: vec!["mock".into()],
+            accepted_rails: vec!["mock".into()], room_caps: None,
         }
     }
 
@@ -1306,7 +1365,7 @@ mod paid_wire_tests {
             lane: Lane::Priority,
             models: vec!["qwen".into(), "llama".into()],
             price_per_1k: Some(40),
-            accepted_rails: vec!["mock".into(), "upi".into()],
+            accepted_rails: vec!["mock".into(), "upi".into()], room_caps: None,
         }
     }
 
