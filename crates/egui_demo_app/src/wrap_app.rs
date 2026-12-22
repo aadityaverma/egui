@@ -85,6 +85,10 @@ impl DemoApp for ColorTestApp {
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub enum Anchor {
+    /// pocagi.com's first screen: drop a spreadsheet, try a sample.
+    #[default]
+    Home,
+
     Demo,
 
     EasyMarkEditor,
@@ -102,8 +106,7 @@ pub enum Anchor {
 
     P2pChat,
 
-    /// pocagi.com lands here: the LLM chat is the product, the rest are demos.
-    #[default]
+    /// The LLM chat with its Documents panel (the Home tab hands files to it).
     LlmChat,
 
     /// Cross-browser swarm: several chat sessions plus the peers and task tree.
@@ -119,9 +122,10 @@ pub enum Anchor {
 }
 
 impl Anchor {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
     fn all() -> Vec<Self> {
         vec![
+            Self::Home,
             Self::Demo,
             Self::EasyMarkEditor,
             #[cfg(feature = "http")]
@@ -138,7 +142,12 @@ impl Anchor {
         ]
     }
 
-    #[cfg(target_arch = "wasm32")]
+    /// Tabs always visible in the top bar; every other tab sits under "Demos".
+    fn is_primary(self) -> bool {
+        matches!(self, Self::Home | Self::LlmChat | Self::Swarm)
+    }
+
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
     fn from_str_case_insensitive(anchor: &str) -> Option<Self> {
         let anchor = anchor.to_lowercase();
         Self::all().into_iter().find(|x| x.to_string() == anchor)
@@ -229,6 +238,10 @@ pub struct State {
 
     pub clock: FractalClockApp,
 
+    /// The landing screen holds no state worth saving.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    home: crate::apps::LandingApp,
+
     chat: crate::apps::ChatApp,
 
     /// Generative-UI sessions, drawn over the Demos tab.
@@ -288,6 +301,9 @@ impl WrapApp {
 
         // adityav.dev opens on the CV. An explicit `#anchor` in the URL still wins:
         // `ui()` applies the hash on every frame, after this.
+        // The landing is the first screen: a saved tab does not override it.
+        slf.state.selected_anchor = Anchor::Home;
+
         #[cfg(target_arch = "wasm32")]
         {
             let location = &cc.integration_info.web_info.location;
@@ -305,6 +321,11 @@ impl WrapApp {
         &mut self,
     ) -> impl Iterator<Item = (&'static str, Anchor, &mut dyn DemoApp)> {
         let mut vec = vec![
+            (
+                "🏠 Home",
+                Anchor::Home,
+                &mut self.state.home as &mut dyn DemoApp,
+            ),
             (
                 "✨ Pocagi Demos",
                 Anchor::Demo,
@@ -483,6 +504,19 @@ impl eframe::App for WrapApp {
             self.show_selected_app(ui, frame);
         });
 
+        if self.state.home.take_open_chat() {
+            self.state.selected_anchor = Anchor::LlmChat;
+            if frame.is_web() {
+                ui.open_url(egui::OpenUrl::same_tab(format!("#{}", Anchor::LlmChat)));
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        js_set(
+            "__anchor",
+            wasm_bindgen::JsValue::from_str(&self.state.selected_anchor.to_string()),
+        );
+
         self.state.backend_panel.end_of_frame(ui.ctx());
 
         self.ui_file_drag_and_drop(ui.ctx());
@@ -602,7 +636,12 @@ impl WrapApp {
         ui.separator();
 
         let mut selected_anchor = self.state.selected_anchor;
+        let mut demos: Vec<(&'static str, Anchor)> = Vec::new();
         for (name, anchor, _app) in self.apps_iter_mut() {
+            if !anchor.is_primary() {
+                demos.push((name, anchor));
+                continue;
+            }
             if ui
                 .selectable_label(selected_anchor == anchor, name)
                 .clicked()
@@ -613,6 +652,20 @@ impl WrapApp {
                 }
             }
         }
+        ui.menu_button("Demos", |ui| {
+            for (name, anchor) in &demos {
+                if ui
+                    .selectable_label(selected_anchor == *anchor, *name)
+                    .clicked()
+                {
+                    selected_anchor = *anchor;
+                    if frame.is_web() {
+                        ui.open_url(egui::OpenUrl::same_tab(format!("#{anchor}")));
+                    }
+                    ui.close();
+                }
+            }
+        });
         self.state.selected_anchor = selected_anchor;
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -627,6 +680,7 @@ impl WrapApp {
             }
 
             egui::warn_if_debug_build(ui);
+            crate::apps::landing::meter_chip(ui);
         });
     }
 
@@ -665,7 +719,7 @@ impl WrapApp {
         }
 
         // Collect dropped files (the LLM chat takes its own drops: documents or attachments):
-        let chat_takes_drops = self.state.selected_anchor == Anchor::LlmChat;
+        let chat_takes_drops = matches!(self.state.selected_anchor, Anchor::LlmChat | Anchor::Home);
         ctx.input(|i| {
             if !chat_takes_drops && !i.raw.dropped_files.is_empty() {
                 self.dropped_files.clone_from(&i.raw.dropped_files);
@@ -720,4 +774,47 @@ fn clock_button(ui: &mut egui::Ui, seconds_since_midnight: f64) -> egui::Respons
     );
 
     ui.button(egui::RichText::new(time).monospace())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_is_the_default_and_parses() {
+        assert_eq!(Anchor::default(), Anchor::Home);
+        assert_eq!(Anchor::from_str_case_insensitive("home"), Some(Anchor::Home));
+        assert_eq!(Anchor::from_str_case_insensitive("HOME"), Some(Anchor::Home));
+        assert_eq!(Anchor::Home.to_string(), "home");
+    }
+
+    #[test]
+    fn every_existing_deep_link_still_parses() {
+        for (name, anchor) in [
+            ("llmchat", Anchor::LlmChat),
+            ("LlmChat", Anchor::LlmChat),
+            ("swarm", Anchor::Swarm),
+            ("cv", Anchor::Cv),
+            ("demo", Anchor::Demo),
+            ("flows", Anchor::Flows),
+            ("p2pchat", Anchor::P2pChat),
+            ("clock", Anchor::Clock),
+            ("rendering", Anchor::Rendering),
+            ("easymarkeditor", Anchor::EasyMarkEditor),
+        ] {
+            assert_eq!(Anchor::from_str_case_insensitive(name), Some(anchor), "{name}");
+        }
+        assert_eq!(Anchor::from_str_case_insensitive("nope"), None);
+    }
+
+    #[test]
+    fn only_home_chat_and_swarm_are_always_visible() {
+        for a in Anchor::all() {
+            assert_eq!(
+                a.is_primary(),
+                matches!(a, Anchor::Home | Anchor::LlmChat | Anchor::Swarm),
+                "{a}"
+            );
+        }
+    }
 }
