@@ -22,6 +22,13 @@ enum LlmEvent {
     Ready(String),
     /// The picker's catalogue JSON from `webllm.listModels()`.
     Catalog(String),
+    /// A model switch in progress: the staged text ("Downloading weights (42%)").
+    SwitchProgress {
+        text: String,
+        fraction: f32,
+    },
+    /// The switch failed; the previous model is still (or again) loaded.
+    SwitchFailed(String),
     Token(String),
     /// Carries `webllm.lastContextInfo()` for the request that just finished.
     Finished(String),
@@ -81,6 +88,16 @@ fn default_status() -> String {
 }
 
 /// `webllm.loadedModel()` JSON (`{engine, model}`) as a [`Selection`].
+/// The message of a rejected JS promise (an `Error`, or whatever was thrown).
+#[cfg(target_arch = "wasm32")]
+fn js_error_text(error: &wasm_bindgen::JsValue) -> String {
+    use wasm_bindgen::JsCast;
+    match error.dyn_ref::<js_sys::Error>() {
+        Some(e) => String::from(e.message()),
+        None => error.as_string().unwrap_or_else(|| format!("{error:?}")),
+    }
+}
+
 fn parse_loaded(json: &str) -> Option<Selection> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     Some(Selection {
@@ -293,6 +310,12 @@ pub struct ChatApp {
     catalog_requested: bool,
     #[serde(skip)]
     picker: PickerState,
+    /// The model being switched to while the current one stays usable.
+    #[serde(skip)]
+    switching: Option<Selection>,
+    /// The header's "Upgrade to ..." chip was dismissed for this session.
+    #[serde(skip)]
+    upgrade_dismissed: bool,
 
     /// The Documents side panel is open.
     docs_open: bool,
@@ -350,6 +373,8 @@ impl Default for ChatApp {
             catalog: None,
             catalog_requested: false,
             picker: PickerState::default(),
+            switching: None,
+            upgrade_dismissed: false,
             docs_open: true,
             ask_docs: false,
             docs_auto_done: false,
@@ -384,7 +409,23 @@ impl ChatApp {
                     self.status = text;
                     self.load_progress = fraction;
                 }
+                LlmEvent::SwitchProgress { text, fraction } => {
+                    self.status = text;
+                    self.load_progress = fraction;
+                }
+                LlmEvent::SwitchFailed(error) => {
+                    self.switching = None;
+                    self.load_progress = 0.0;
+                    self.status = format!(
+                        "Could not switch to {}: {error}",
+                        self.model
+                            .as_ref()
+                            .map_or_else(|| "the new model".to_owned(), |m| self.label_for(&m.id))
+                    );
+                }
+                // `Ready` also ends a switch: the bridge's promise resolves with the new model.
                 LlmEvent::Ready(loaded) => {
+                    self.switching = None;
                     self.ready = true;
                     (self.plan, self.device_memory_gb) = request::parse_plan(&loaded);
                     self.last_context = None;
@@ -531,7 +572,10 @@ impl ChatApp {
             match self.picker_button_text() {
                 Some(text) => {
                     if ui
-                        .add_enabled(!self.generating, egui::Button::new(format!("🧠 {text}")))
+                        .add_enabled(
+                        !self.generating && self.switching.is_none(),
+                        egui::Button::new(format!("🧠 {text}")),
+                    )
                         .on_hover_text("Choose which model to run")
                         .clicked()
                     {
@@ -544,18 +588,22 @@ impl ChatApp {
             }
             if let Some(text) = self.load_button_text() {
                 if ui
-                    .add_enabled(!self.generating, egui::Button::new(text))
+                    .add_enabled(
+                        !self.generating && self.switching.is_none(),
+                        egui::Button::new(text),
+                    )
                     .clicked()
                 {
-                    self.initialize_model(ui.ctx().clone());
+                    self.load_or_switch(ui.ctx().clone());
                 }
             }
+            self.upgrade_chip(ui);
         });
         ui.label(&self.status);
         if let Some(note) = self.fallback_note() {
             ui.weak(note);
         }
-        if !self.ready && self.load_progress > 0.0 {
+        if (!self.ready || self.switching.is_some()) && self.load_progress > 0.0 {
             ui.add(egui::ProgressBar::new(self.load_progress).show_percentage());
         }
 
@@ -571,6 +619,67 @@ impl ChatApp {
                 self.load_progress = 0.0;
             }
         }
+    }
+
+    /// The chat-header offer to move up a tier; one click starts the switch.
+    fn upgrade_chip(&mut self, ui: &mut egui::Ui) {
+        let Some((tier, info)) = self.upgrade_offer() else {
+            return;
+        };
+        let Some(next) = info.selection() else {
+            return;
+        };
+        let text = model_picker::upgrade_chip_text(tier);
+        if ui
+            .button(format!("⬆ {text}"))
+            .on_hover_text(format!(
+                "{} ({}). The current model keeps working while it downloads.",
+                self.label_for(&next.id),
+                model_picker::format_size(info.size_mb)
+            ))
+            .clicked()
+        {
+            self.model = Some(next);
+            self.load_progress = 0.0;
+            self.load_or_switch(ui.ctx().clone());
+        }
+        if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+            self.upgrade_dismissed = true;
+        }
+    }
+
+    /// The upgrade to show, if any: a smaller tier runs, a bigger one fits, nothing
+    /// is loading or generating, and the user has not dismissed it.
+    fn upgrade_offer(&self) -> Option<(model_picker::Tier, model_picker::TierInfo)> {
+        if self.upgrade_dismissed || !self.ready || self.switching.is_some() || self.generating {
+            return None;
+        }
+        let loaded = self.loaded.as_ref()?;
+        model_picker::upgrade_target(self.catalog.as_ref()?, &loaded.id)
+    }
+
+    /// The first load goes through `initialize_model`; once a model is running, a
+    /// change goes through the bridge's switch so the running one keeps answering.
+    fn load_or_switch(&mut self, ctx: egui::Context) {
+        if self.ready && self.loaded.is_some() && self.model.is_some() {
+            self.switch_model(ctx);
+        } else {
+            self.initialize_model(ctx);
+        }
+    }
+
+    /// Bookkeeping before a switch; unlike `begin_load` the current model stays
+    /// `ready`. Returns the config and the size hints for the bridge.
+    fn begin_switch(&mut self) -> (String, String) {
+        self.switching = self.model.clone();
+        self.loaded_for = self.model.clone();
+        self.load_progress = 0.0;
+        self.status = "Downloading weights (0%)".to_owned();
+        let hints = match (&self.catalog, &self.loaded, &self.model) {
+            (Some(c), Some(l), Some(m)) => model_picker::switch_hints(c, &l.id, &m.id),
+            _ => "{}".to_owned(),
+        };
+        (self.model_config().to_json(), hints)
     }
 
     /// The catalogue label for an id, or the id itself.
@@ -1331,6 +1440,50 @@ impl ChatApp {
 
             ctx.request_repaint();
         });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn switch_model(&mut self, ctx: egui::Context) {
+        use wasm_bindgen::{JsCast, closure::Closure};
+        use wasm_bindgen_futures::JsFuture;
+
+        let (config, hints) = self.begin_switch();
+        let events = self.ensure_events();
+
+        wasm_bindgen_futures::spawn_local(async move {
+            let callback_events = events.clone();
+            let callback_ctx = ctx.clone();
+            let progress = Closure::<dyn FnMut(String, f64)>::new(move |text, fraction| {
+                callback_events
+                    .borrow_mut()
+                    .push_back(LlmEvent::SwitchProgress {
+                        text,
+                        fraction: fraction as f32,
+                    });
+                callback_ctx.request_repaint();
+            });
+
+            let promise = crate::apps::browser_llm::switch_model(
+                &config,
+                progress.as_ref().unchecked_ref(),
+                &hints,
+            );
+            let outcome = match promise {
+                Ok(p) => JsFuture::from(p).await,
+                Err(error) => Err(error),
+            };
+            let event = match outcome {
+                Ok(_) => LlmEvent::Ready(crate::apps::browser_llm::loaded_model()),
+                Err(error) => LlmEvent::SwitchFailed(js_error_text(&error)),
+            };
+            events.borrow_mut().push_back(event);
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn switch_model(&mut self, _ctx: egui::Context) {
+        let _ = self.begin_switch();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2249,6 +2402,90 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&app.model_config().to_json()).unwrap();
         assert_eq!(v["modelId"], "SmolLM2-360M-Instruct-q4f16_1-MLC");
         assert_eq!(v["engine"], "webllm");
+    }
+
+    fn catalog_with_tiers() -> String {
+        let mut v: serde_json::Value = serde_json::from_str(CAPABLE).unwrap();
+        v["tiers"] = serde_json::json!({
+            "instant": {"id":"SmolLM2-360M-Instruct-q4f16_1-MLC","engine":"webllm","label":"a","sizeMB":376,"why":"fast"},
+            "balanced": {"id":"Llama-3.2-1B-Instruct-q4f16_1-MLC","engine":"webllm","label":"b","sizeMB":1129,"why":"better"},
+            "smart": {"id":null,"reason":"too big"}
+        });
+        v.to_string()
+    }
+
+    fn running(app: &mut ChatApp, id: &str) {
+        let events = app.ensure_events();
+        events.borrow_mut().push_back(LlmEvent::Ready(format!(
+            r#"{{"engine":"webllm","model":"{id}"}}"#
+        )));
+        app.pump_events();
+    }
+
+    #[test]
+    fn the_upgrade_chip_shows_once_a_smaller_tier_runs_and_can_be_dismissed() {
+        let mut app = with_catalog(&catalog_with_tiers());
+        assert!(app.upgrade_offer().is_none(), "nothing loaded yet");
+        running(&mut app, "SmolLM2-360M-Instruct-q4f16_1-MLC");
+        let (tier, info) = app.upgrade_offer().unwrap();
+        assert_eq!(model_picker::upgrade_chip_text(tier), "Upgrade to Balanced (fits your GPU)");
+        assert_eq!(info.id.as_deref(), Some("Llama-3.2-1B-Instruct-q4f16_1-MLC"));
+        app.upgrade_dismissed = true;
+        assert!(app.upgrade_offer().is_none());
+    }
+
+    #[test]
+    fn no_chip_at_the_top_available_tier() {
+        let mut app = with_catalog(&catalog_with_tiers());
+        running(&mut app, "Llama-3.2-1B-Instruct-q4f16_1-MLC");
+        assert!(app.upgrade_offer().is_none(), "Smart does not fit, Balanced already runs");
+    }
+
+    #[test]
+    fn a_switch_keeps_the_current_model_ready_and_reports_progress() {
+        let mut app = with_catalog(&catalog_with_tiers());
+        running(&mut app, "SmolLM2-360M-Instruct-q4f16_1-MLC");
+        app.model = app.catalog.as_ref().unwrap().tiers.balanced.selection();
+        app.load_or_switch(egui::Context::default());
+        assert!(app.ready, "the old model stays usable");
+        assert!(app.can_send());
+        assert!(app.switching.is_some());
+        assert!(app.upgrade_offer().is_none(), "no second offer mid-switch");
+        let (_, hints) = app.begin_switch();
+        assert!(hints.contains("\"currentMB\":376") && hints.contains("\"nextMB\":879"));
+
+        let events = app.ensure_events();
+        events.borrow_mut().push_back(LlmEvent::SwitchProgress {
+            text: "Downloading weights (42%)".into(),
+            fraction: 0.42,
+        });
+        app.pump_events();
+        assert_eq!(app.status, "Downloading weights (42%)");
+        assert!(app.ready && app.switching.is_some());
+
+        events.borrow_mut().push_back(LlmEvent::Ready(
+            r#"{"engine":"webllm","model":"Llama-3.2-1B-Instruct-q4f16_1-MLC"}"#.into(),
+        ));
+        app.pump_events();
+        assert!(app.switching.is_none());
+        assert_eq!(app.loaded.as_ref().unwrap().id, "Llama-3.2-1B-Instruct-q4f16_1-MLC");
+    }
+
+    #[test]
+    fn a_failed_switch_keeps_the_old_model_and_says_why() {
+        let mut app = with_catalog(&catalog_with_tiers());
+        running(&mut app, "SmolLM2-360M-Instruct-q4f16_1-MLC");
+        app.model = app.catalog.as_ref().unwrap().tiers.balanced.selection();
+        app.load_or_switch(egui::Context::default());
+        app.ensure_events()
+            .borrow_mut()
+            .push_back(LlmEvent::SwitchFailed("GPUOutOfMemory".into()));
+        app.pump_events();
+        assert!(app.switching.is_none() && app.ready);
+        assert_eq!(app.loaded.as_ref().unwrap().id, "SmolLM2-360M-Instruct-q4f16_1-MLC");
+        assert!(app.status.contains("GPUOutOfMemory") && app.status.contains("Could not switch"));
+        // The user can retry from the same button.
+        assert!(app.load_button_text().unwrap().starts_with("Switch to"));
     }
 
     #[test]

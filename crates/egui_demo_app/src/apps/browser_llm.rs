@@ -12,6 +12,16 @@ extern "C" {
         on_progress: &Function,
     ) -> Result<js_sys::Promise, JsValue>;
 
+    /// Load another model in a staging worker while the current one keeps
+    /// answering; `hints_json` is `{"currentMB":..,"nextMB":..}`. Rejects (and
+    /// keeps the old model) on failure.
+    #[wasm_bindgen(js_namespace = webllm, catch, js_name = switchModel)]
+    pub fn switch_model(
+        config_json: &str,
+        on_progress: &Function,
+        hints_json: &str,
+    ) -> Result<js_sys::Promise, JsValue>;
+
     #[wasm_bindgen(js_namespace = webllm, catch)]
     pub fn generate(messages_json: &str, on_token: &Function) -> Result<js_sys::Promise, JsValue>;
 
