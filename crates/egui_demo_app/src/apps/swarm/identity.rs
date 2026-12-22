@@ -90,6 +90,13 @@ impl Identity {
         peer_id_from_public_key(&self.public_key_bytes())
     }
 
+    /// Raw Ed25519 signature (hex) over `msg`. Callers own domain separation
+    /// (the envelope `DOMAIN` is NOT added): used by `billing.rs` for vouchers
+    /// and receipts, each with its own domain prefix.
+    pub(super) fn sign_hex(&self, msg: &[u8]) -> String {
+        hex_encode(&self.key.sign(msg).to_bytes())
+    }
+
     /// Curve25519 scalar bytes (unclamped; X25519 clamps) for `swarm/crypto.rs`.
     pub(super) fn dh_scalar_bytes(&self) -> [u8; 32] {
         self.key.to_scalar_bytes()
@@ -105,6 +112,20 @@ impl std::fmt::Debug for Identity {
 /// First 8 bytes of SHA-256(pubkey), lowercase hex.
 pub fn peer_id_from_public_key(pk: &[u8; 32]) -> PeerId {
     hex_encode(&Sha256::digest(pk)[..8])
+}
+
+/// Strict Ed25519 verify of hex `sig` over `msg` with hex `pk`. No domain is added.
+pub(super) fn verify_hex(pk: &str, sig: &str, msg: &[u8]) -> bool {
+    let Some(pk) = hex_decode(pk).and_then(|v| <[u8; 32]>::try_from(v).ok()) else {
+        return false;
+    };
+    let Some(sig) = hex_decode(sig).and_then(|v| <[u8; 64]>::try_from(v).ok()) else {
+        return false;
+    };
+    let Ok(vk) = VerifyingKey::from_bytes(&pk) else {
+        return false;
+    };
+    vk.verify_strict(msg, &Signature::from_bytes(&sig)).is_ok()
 }
 
 /// An envelope plus its optional signature material (hex).

@@ -97,6 +97,8 @@ pub fn task_text(payload: &Payload) -> Option<String> {
         | Payload::Reject { .. }
         | Payload::Sealed { .. }
         | Payload::WidgetOp { .. }
+        | Payload::Receipt { .. }
+        | Payload::PayStop { .. }
         | Payload::Token { .. } => None,
     }
 }
@@ -576,7 +578,7 @@ impl Agent {
                 caps: self.caps.clone(),
                 load: inf.load(),
                 tok_per_s: inf.tok_per_s(),
-                max_ctx: self.max_ctx,
+                max_ctx: self.max_ctx, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
             },
         }
     }
@@ -803,7 +805,7 @@ impl Agent {
                     caps: self.caps.clone(),
                     max_ctx: 0,
                     deadline,
-                    attempt,
+                    attempt, lane: crate::apps::swarm::proto::Lane::Free, max_price_per_1k: None, max_tokens: None, rail: None,
                 },
             }));
         }
@@ -911,6 +913,7 @@ impl Agent {
             load: inf.load(),
             tok_per_s: inf.tok_per_s(),
             max_ctx: self.max_ctx,
+            ..Default::default()
         }
     }
 
@@ -954,7 +957,7 @@ impl Agent {
                 } else {
                     Some(RejectReason::Busy)
                 },
-                attempt: *attempt,
+                attempt: *attempt, lane: crate::apps::swarm::proto::Lane::Free, price_per_1k: None, rail: None,
             },
         };
         self.my_offers.insert(env.task_id.clone(), env);
@@ -1035,6 +1038,7 @@ impl Agent {
                     load: *load,
                     tok_per_s: *tok_per_s,
                     max_ctx: *max_ctx,
+                    ..Default::default()
                 });
             }
         }
@@ -1087,7 +1091,7 @@ impl Agent {
             path: vec![self.peer_id.clone(), target.clone()],
             payload: Payload::Assign {
                 attempt: pending_attempt,
-                lease_ms: self.lease_ms,
+                lease_ms: self.lease_ms, voucher: None,
             },
         })]
     }
@@ -1096,7 +1100,7 @@ impl Agent {
     /// grant the local lease through the policy, and start generation.
     #[cfg(feature = "swarm-leases")]
     fn on_assign(&mut self, env: Envelope, inf: &mut dyn Inference, now_ms: u64) -> Vec<Action> {
-        let Payload::Assign { attempt, lease_ms } = &env.payload else {
+        let Payload::Assign { attempt, lease_ms, .. } = &env.payload else {
             return Vec::new();
         };
         if env.is_expired(now_ms) {
@@ -1389,7 +1393,7 @@ impl Agent {
             payload: Payload::RenewAck {
                 task_id: env.task_id.clone(),
                 attempt,
-                expires_ms,
+                expires_ms, voucher: None,
             },
         }
     }
@@ -1820,7 +1824,8 @@ impl Agent {
 
             // Claim carried widget ops before `Kind::Widget` existed; both are
             // for the shared-widgets board, never for the agent.
-            Kind::Claim | Kind::Widget => Vec::new(),
+            // Receipts and pay-stops belong to the paid lane (wired in a later lane).
+            Kind::Claim | Kind::Widget | Kind::Receipt | Kind::PayStop => Vec::new(),
 
             #[cfg(feature = "swarm-leases")]
             Kind::Offer => self.on_offer(env, inf, now_ms),
@@ -1861,7 +1866,7 @@ impl Agent {
                 Payload::RenewAck {
                     task_id,
                     attempt,
-                    expires_ms,
+                    expires_ms, ..
                 } => {
                     if let Some(flight) = self.in_flight.iter_mut().find(|f| {
                         f.env.task_id == *task_id
@@ -2599,6 +2604,291 @@ pub fn set_root_quorum(agent: &mut Agent, quorum: usize) {
     }
 }
 
+/// Two-queue scheduling core for the paid lane (pure, no I/O, no clock).
+///
+/// Rules: Priority is always dequeued first; with two or more slots one is
+/// reserved for Priority (Free may hold at most `slots - 1`); with one slot an
+/// arriving Priority job preempts a running Free job at the next token-batch
+/// boundary, at most once per Free task (after that it cannot be starved);
+/// Priority is never preempted. Wiring into the live agent is lane B1b.
+#[cfg(feature = "swarm-paid")]
+#[allow(dead_code)]
+pub(crate) mod lanes {
+    use super::super::billing::{TokenBuckets, FREE_MAX_TOKENS, PRIORITY_MAX_TOKENS};
+    use super::super::proto::{Lane, RejectReason};
+    use std::collections::{HashSet, VecDeque};
+
+    pub const LANE_SLOTS_DEFAULT: usize = 1;
+    pub const FREE_QUEUE_CAP: usize = 16;
+    pub const PRIORITY_QUEUE_CAP: usize = 32;
+    /// Preempted task ids remembered (so a re-submitted attempt is not preempted again).
+    pub const MAX_PREEMPT_MEMORY: usize = 256;
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct Running {
+        pub id: String,
+        pub lane: Lane,
+        pub preemptible: bool,
+    }
+
+    /// A Free job was stopped at a batch boundary and a Priority job took its slot.
+    /// The caller sends the victim `Reject { Busy }` plus `Result { partial: true }`;
+    /// the root supersedes it as attempt + 1 (existing `grant_with_lease` behaviour).
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct Preemption {
+        pub victim: String,
+        pub started: String,
+    }
+
+    pub struct LaneQueues {
+        slots: usize,
+        free: VecDeque<String>,
+        priority: VecDeque<String>,
+        running: Vec<Running>,
+        preempted: VecDeque<String>,
+        preempted_set: HashSet<String>,
+    }
+
+    /// Token cap for a request: the buyer's ask, bounded by the lane cap
+    /// (`None` = lane default).
+    pub fn max_tokens_for(lane: Lane, requested: Option<u32>) -> u32 {
+        let cap = match lane {
+            Lane::Free => FREE_MAX_TOKENS,
+            Lane::Priority => PRIORITY_MAX_TOKENS,
+        };
+        requested.map_or(cap, |r| r.clamp(1, cap))
+    }
+
+    /// Free admission: reserve `min(max_tokens, FREE_MAX_TOKENS)` from the
+    /// peer's bucket. `Err(RateLimited)` when it is empty. Returns the reservation.
+    pub fn admit_free(buckets: &mut TokenBuckets, peer: &str, requested: Option<u32>, now_ms: u64) -> Result<u32, RejectReason> {
+        let n = max_tokens_for(Lane::Free, requested);
+        if buckets.take(peer, n, now_ms) {
+            Ok(n)
+        } else {
+            Err(RejectReason::RateLimited)
+        }
+    }
+
+    /// On Result: refund the unused part of the reservation.
+    pub fn settle_free(buckets: &mut TokenBuckets, peer: &str, reserved: u32, used: u32, now_ms: u64) {
+        buckets.refund(peer, reserved.saturating_sub(used), now_ms);
+    }
+
+    impl LaneQueues {
+        pub fn new(slots: usize) -> Self {
+            Self {
+                slots: slots.max(1),
+                free: VecDeque::new(),
+                priority: VecDeque::new(),
+                running: Vec::new(),
+                preempted: VecDeque::new(),
+                preempted_set: HashSet::new(),
+            }
+        }
+
+        /// Most Free jobs that may run at once.
+        pub fn free_cap(&self) -> usize {
+            if self.slots >= 2 {
+                self.slots - 1
+            } else {
+                1
+            }
+        }
+
+        pub fn running(&self) -> &[Running] {
+            &self.running
+        }
+
+        pub fn queued(&self, lane: Lane) -> usize {
+            match lane {
+                Lane::Free => self.free.len(),
+                Lane::Priority => self.priority.len(),
+            }
+        }
+
+        fn known(&self, id: &str) -> bool {
+            self.running.iter().any(|r| r.id == id) || self.free.iter().any(|j| j == id) || self.priority.iter().any(|j| j == id)
+        }
+
+        /// Queue a job. Over-cap queues answer `PriorityFull` or `Busy`.
+        /// A duplicate id is accepted without effect (idempotent).
+        pub fn submit(&mut self, id: &str, lane: Lane) -> Result<(), RejectReason> {
+            if self.known(id) {
+                return Ok(());
+            }
+            match lane {
+                Lane::Priority if self.priority.len() >= PRIORITY_QUEUE_CAP => Err(RejectReason::PriorityFull),
+                Lane::Free if self.free.len() >= FREE_QUEUE_CAP => Err(RejectReason::Busy),
+                Lane::Priority => {
+                    self.priority.push_back(id.to_owned());
+                    Ok(())
+                }
+                Lane::Free => {
+                    self.free.push_back(id.to_owned());
+                    Ok(())
+                }
+            }
+        }
+
+        fn was_preempted(&self, id: &str) -> bool {
+            self.preempted_set.contains(id)
+        }
+
+        fn start(&mut self, id: String, lane: Lane) -> Running {
+            let preemptible = lane == Lane::Free && !self.was_preempted(&id);
+            let r = Running { id, lane, preemptible };
+            self.running.push(r.clone());
+            r
+        }
+
+        /// Fill free slots, Priority first. Returns the jobs started.
+        pub fn schedule(&mut self) -> Vec<Running> {
+            let mut started = Vec::new();
+            while self.running.len() < self.slots {
+                if let Some(id) = self.priority.pop_front() {
+                    started.push(self.start(id, Lane::Priority));
+                    continue;
+                }
+                let free_running = self.running.iter().filter(|r| r.lane == Lane::Free).count();
+                if free_running < self.free_cap() {
+                    if let Some(id) = self.free.pop_front() {
+                        started.push(self.start(id, Lane::Free));
+                        continue;
+                    }
+                }
+                break;
+            }
+            started
+        }
+
+        /// Call at each token-batch boundary. When a Priority job waits with no
+        /// slot free and a running Free job has not been preempted before,
+        /// that Free job is stopped and the Priority job takes its slot.
+        pub fn at_batch_boundary(&mut self) -> Option<Preemption> {
+            if self.priority.is_empty() || self.running.len() < self.slots {
+                return None;
+            }
+            let i = self.running.iter().position(|r| r.lane == Lane::Free && r.preemptible)?;
+            let victim = self.running.remove(i).id;
+            self.preempted_set.insert(victim.clone());
+            self.preempted.push_back(victim.clone());
+            while self.preempted.len() > MAX_PREEMPT_MEMORY {
+                if let Some(old) = self.preempted.pop_front() {
+                    self.preempted_set.remove(&old);
+                }
+            }
+            let next = self.priority.pop_front()?;
+            let started = self.start(next, Lane::Priority).id;
+            Some(Preemption { victim, started })
+        }
+
+        /// A job ended (or was cancelled): free its slot / drop it from a queue.
+        pub fn finish(&mut self, id: &str) {
+            self.running.retain(|r| r.id != id);
+            self.free.retain(|j| j != id);
+            self.priority.retain(|j| j != id);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn ids(r: &[Running]) -> Vec<&str> {
+            r.iter().map(|r| r.id.as_str()).collect()
+        }
+
+        #[test]
+        fn priority_preempts_running_free_at_batch_boundary() {
+            let mut q = LaneQueues::new(1);
+            q.submit("f1", Lane::Free).unwrap();
+            assert_eq!(ids(&q.schedule()), ["f1"]);
+            q.submit("p1", Lane::Priority).unwrap();
+            assert!(q.schedule().is_empty(), "no slot until the boundary");
+            let p = q.at_batch_boundary().expect("preempts");
+            assert_eq!(p, Preemption { victim: "f1".into(), started: "p1".into() });
+            assert_eq!(ids(q.running()), ["p1"]);
+        }
+
+        #[test]
+        fn preempted_free_task_not_preempted_twice() {
+            let mut q = LaneQueues::new(1);
+            q.submit("f1", Lane::Free).unwrap();
+            q.schedule();
+            q.submit("p1", Lane::Priority).unwrap();
+            assert!(q.at_batch_boundary().is_some());
+            q.finish("p1");
+            // The root supersedes the victim: same task re-submitted.
+            q.submit("f1", Lane::Free).unwrap();
+            let s = q.schedule();
+            assert_eq!(ids(&s), ["f1"]);
+            assert!(!s[0].preemptible);
+            q.submit("p2", Lane::Priority).unwrap();
+            assert_eq!(q.at_batch_boundary(), None, "second preemption refused");
+            assert_eq!(ids(q.running()), ["f1"]);
+            q.finish("f1");
+            assert_eq!(ids(&q.schedule()), ["p2"]);
+        }
+
+        #[test]
+        fn priority_is_never_preempted_and_goes_first() {
+            let mut q = LaneQueues::new(1);
+            q.submit("p1", Lane::Priority).unwrap();
+            q.submit("f1", Lane::Free).unwrap();
+            assert_eq!(ids(&q.schedule()), ["p1"]);
+            q.submit("p2", Lane::Priority).unwrap();
+            assert_eq!(q.at_batch_boundary(), None);
+            q.finish("p1");
+            assert_eq!(ids(&q.schedule()), ["p2"], "Priority dequeued before older Free");
+        }
+
+        #[test]
+        fn reserved_slot_blocks_free_when_two_slots() {
+            let mut q = LaneQueues::new(2);
+            q.submit("f1", Lane::Free).unwrap();
+            q.submit("f2", Lane::Free).unwrap();
+            assert_eq!(ids(&q.schedule()), ["f1"], "second slot is reserved");
+            q.submit("p1", Lane::Priority).unwrap();
+            assert_eq!(ids(&q.schedule()), ["p1"]);
+            assert_eq!(q.at_batch_boundary(), None, "no preemption needed or possible");
+        }
+
+        #[test]
+        fn queues_are_capped_with_the_right_reject_reason() {
+            let mut q = LaneQueues::new(1);
+            for i in 0..FREE_QUEUE_CAP {
+                q.submit(&format!("f{i}"), Lane::Free).unwrap();
+            }
+            assert_eq!(q.submit("fx", Lane::Free), Err(RejectReason::Busy));
+            for i in 0..PRIORITY_QUEUE_CAP {
+                q.submit(&format!("p{i}"), Lane::Priority).unwrap();
+            }
+            assert_eq!(q.submit("px", Lane::Priority), Err(RejectReason::PriorityFull));
+            assert_eq!(q.submit("p0", Lane::Priority), Ok(()), "duplicate is idempotent");
+        }
+
+        #[test]
+        fn lane_token_caps() {
+            assert_eq!(max_tokens_for(Lane::Free, None), 256);
+            assert_eq!(max_tokens_for(Lane::Free, Some(10_000)), 256);
+            assert_eq!(max_tokens_for(Lane::Priority, None), 2048);
+            assert_eq!(max_tokens_for(Lane::Priority, Some(100)), 100);
+        }
+
+        #[test]
+        fn free_admission_reserves_and_refunds() {
+            let mut b = TokenBuckets::default();
+            assert_eq!(admit_free(&mut b, "p", None, 0), Ok(256));
+            assert_eq!(admit_free(&mut b, "p", None, 0), Ok(256));
+            assert_eq!(admit_free(&mut b, "p", None, 0), Err(RejectReason::RateLimited));
+            settle_free(&mut b, "p", 256, 100, 0);
+            assert_eq!(admit_free(&mut b, "p", Some(156), 0), Ok(156));
+            assert_eq!(admit_free(&mut b, "other", None, 0), Ok(256), "buckets are per peer");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2767,7 +3057,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: 1.0,
-                max_ctx: 8192,
+                max_ctx: 8192, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
             },
         };
 
@@ -3231,7 +3521,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: 1.0,
-                max_ctx: 8192,
+                max_ctx: 8192, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
             },
         };
         let mut root_model =
@@ -3328,7 +3618,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: 1.0,
-                max_ctx: 8192,
+                max_ctx: 8192, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
             },
         };
         agent.on_envelope(hello, &mut model, 0, 0.0);
@@ -3393,7 +3683,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: 1.0,
-                max_ctx: 8192,
+                max_ctx: 8192, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
             },
         };
         agent.on_envelope(hello, &mut model, 0, 0.0);
@@ -3472,7 +3762,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: 1.0,
-                max_ctx,
+                max_ctx, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
             },
         };
         let mut model =
@@ -3934,6 +4224,7 @@ mod tests {
             load: 0.0,
             tok_per_s: 10.0,
             max_ctx: 8192,
+            ..Default::default()
         });
         let granted = root
             .lease_plan
@@ -4041,7 +4332,7 @@ mod tests {
             payload: Payload::RenewAck {
                 task_id: "t-remote".into(),
                 attempt: 2,
-                expires_ms: 20_000,
+                expires_ms: 20_000, voucher: None,
             },
         };
         assert!(worker.on_envelope(ack, &mut model, 9_100, 0.0).is_empty());
@@ -4334,7 +4625,7 @@ mod tests {
                 max_ctx: 8192,
                 accept: true,
                 reason: None,
-                attempt: 1,
+                attempt: 1, lane: crate::apps::swarm::proto::Lane::Free, price_per_1k: None, rail: None,
             },
         };
         let out = {
@@ -4653,7 +4944,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.0,
                 tok_per_s: tps,
-                max_ctx: ctx,
+                max_ctx: ctx, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
             },
         }
     }

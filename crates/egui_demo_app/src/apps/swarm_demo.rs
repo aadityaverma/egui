@@ -1374,7 +1374,7 @@ impl SwarmDemo {
     }
 
     fn note_assign(tree: &mut Vec<TaskNode>, env: &Envelope, now_ms: u64) {
-        let Payload::Assign { attempt, lease_ms } = &env.payload else {
+        let Payload::Assign { attempt, lease_ms, .. } = &env.payload else {
             return;
         };
         let assignee = env.target.clone().unwrap_or_else(|| env.origin.clone());
@@ -1396,7 +1396,7 @@ impl SwarmDemo {
         let Payload::RenewAck {
             task_id,
             attempt,
-            expires_ms,
+            expires_ms, ..
         } = &env.payload
         else {
             return;
@@ -2125,9 +2125,9 @@ mod lease_tree_tests {
                     caps: vec![],
                     max_ctx: 0,
                     deadline: u64::MAX,
-                    attempt,
+                    attempt, lane: crate::apps::swarm::proto::Lane::Free, max_price_per_1k: None, max_tokens: None, rail: None,
                 },
-                Kind::Assign => Payload::Assign { attempt, lease_ms },
+                Kind::Assign => Payload::Assign { attempt, lease_ms, voucher: None  },
                 _ => Payload::Opine { topic: "x".into() },
             },
         }
@@ -2180,7 +2180,7 @@ mod lease_tree_tests {
             task_id: tree[0].task_id.clone(),
             attempt: 1,
             // The root's clock is unrelated to ours; the grant length wins.
-            expires_ms: 99,
+            expires_ms: 99, voucher: None,
         };
         SwarmDemo::note_renew(&mut tree, &ack, 8_000);
         assert_eq!(tree[0].lease_expires_ms, Some(18_000));
@@ -2189,7 +2189,7 @@ mod lease_tree_tests {
         ack.payload = Payload::RenewAck {
             task_id: tree[0].task_id.clone(),
             attempt: 0,
-            expires_ms: 99,
+            expires_ms: 99, voucher: None,
         };
         SwarmDemo::note_renew(&mut tree, &ack, 9_000);
         assert_eq!(tree[0].lease_expires_ms, Some(18_000));
@@ -2201,7 +2201,7 @@ mod lease_tree_tests {
         ack.payload = Payload::RenewAck {
             task_id: tree[0].task_id.clone(),
             attempt: 1,
-            expires_ms: 99,
+            expires_ms: 99, voucher: None,
         };
         SwarmDemo::note_renew(&mut tree, &ack, 9_500);
         assert_eq!(tree[0].lease_expires_ms, None);
@@ -2452,7 +2452,7 @@ mod marker_label_tests {
                 caps: vec![],
                 max_ctx: 0,
                 deadline: u64::MAX,
-                attempt: 1,
+                attempt: 1, lane: crate::apps::swarm::proto::Lane::Free, max_price_per_1k: None, max_tokens: None, rail: None,
             },
             Kind::Offer,
         );
