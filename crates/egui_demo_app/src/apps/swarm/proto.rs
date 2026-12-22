@@ -461,7 +461,7 @@ pub struct PeerInfo {
 impl PeerInfo {
     /// A Priority offer may only be sent to a peer that advertised it; an old
     /// peer would ignore the fields and serve for free, or drop the envelope.
-    #[cfg_attr(not(feature = "swarm-paid"), allow(dead_code))]
+    #[allow(dead_code)] // consumed by the agent wiring (lane B1b)
     pub fn sells_priority(&self) -> bool {
         self.lane == Lane::Priority
     }

@@ -8,8 +8,10 @@ use super::proto::Lane;
 use std::collections::HashMap;
 
 /// A session lease lasts this long (the 20 s per-task lease nests inside it).
+#[allow(dead_code)] // session wiring is lane B1b
 pub const SESSION_LEASE_MS: u64 = 300_000;
 /// Cumulative token cap of one session channel.
+#[allow(dead_code)] // session wiring is lane B1b
 pub const SESSION_MAX_TOKENS: u32 = 100_000;
 
 /// A paid session: one channel kept across many tasks so the provider can keep
@@ -21,6 +23,7 @@ pub struct SessionLease {
     pub tokens_left: u32,
 }
 
+#[allow(dead_code)] // session wiring is lane B1b
 impl SessionLease {
     pub fn open(channel_id: String, now_ms: u64) -> Self {
         Self {
@@ -83,7 +86,7 @@ impl Offer {
     /// May a buyer send a `lane` request to this peer at no more than
     /// `max_price_per_1k` on `rail`? Free is always fine; Priority needs the
     /// peer to have advertised it, a price within budget, and the rail.
-    #[cfg_attr(not(feature = "swarm-paid"), allow(dead_code))]
+    #[allow(dead_code)] // consumed by the agent wiring (lane B1b)
     pub fn serves(&self, lane: Lane, max_price_per_1k: Option<u32>, rail: &str) -> bool {
         if lane == Lane::Free {
             return true;
