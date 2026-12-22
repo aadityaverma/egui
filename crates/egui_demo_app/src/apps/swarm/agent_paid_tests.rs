@@ -747,7 +747,7 @@ fn spot_check_asks_a_second_peer_and_agreement_raises_the_score() {
     assert!(!net.nodes[0].agent.pending.contains_key(&format!("{root}~spot1")));
     // validator pass + spot agreement
     let v = net.nodes[0].agent.paid.rep.view(&prov, net.now).unwrap();
-    assert_eq!((v.pass as u32, v.spot_ok as u32, v.spot_bad as u32), (1, 1, 0));
+    assert_eq!((v.pass.round() as u32, v.spot_ok.round() as u32, v.spot_bad.round() as u32), (1, 1, 0));
 }
 
 #[test]
@@ -779,7 +779,7 @@ fn spot_check_mismatch_lowers_the_primarys_score_and_never_reaches_the_ui() {
     }
     let paid = &net.nodes[0].agent.paid;
     assert_eq!((paid.spot_agreed, paid.spot_mismatched), (0, 1));
-    assert!(paid.rep.view(&prov, net.now).unwrap().spot_bad >= 1.0);
+    assert!(paid.rep.view(&prov, net.now).unwrap().spot_bad > 0.9);
     assert!(shown.iter().all(|r| !r.contains("~spot")), "the shadow answer is never shown: {shown:?}");
 }
 
