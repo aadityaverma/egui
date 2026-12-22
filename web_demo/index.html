@@ -110,6 +110,7 @@
             }
         }
     </style>
+    <link rel="manifest" href="./manifest.webmanifest">
 </head>
 
 <body>
@@ -264,7 +265,8 @@
             window.__pocagiBuildCheck = () => { last = 0; return check(); }; // tests
         })();
     </script>
-    <!-- pwa: registration goes here -->
+    <!-- Offline app shell (pocagi src/pwa/): registers ./sw.js for this build only. -->
+    <script src="./pwa.js?v=__BUILD__"></script>
 </body>
 
 </html>
