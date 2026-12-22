@@ -10,7 +10,7 @@
 //! (`pocagi.swarm.envelope.v1\0`), so a signed envelope can never be replayed as
 //! a voucher or receipt, or the reverse.
 
-// The agent wiring is a later lane (B1b); until then the lib sees this as unused.
+// Some helpers are only used by tests or by a host that enables a feature.
 #![allow(dead_code)]
 
 use super::identity::{hex_decode, peer_id_from_public_key, verify_hex, write_canonical, Identity};
@@ -401,6 +401,13 @@ impl ChannelState {
         self.prev_hash = Some(std::mem::replace(&mut self.hash, voucher_hash(&new)));
         self.voucher = new;
         Ok(())
+    }
+
+    /// Buyer side of a session renewal: sign future receipts against the
+    /// renewed voucher (the provider accepts either hash until it adopts it).
+    pub fn replace_voucher(&mut self, new: Voucher) {
+        self.prev_hash = Some(std::mem::replace(&mut self.hash, voucher_hash(&new)));
+        self.voucher = new;
     }
 
     /// Value to settle: the highest-seq verified receipt, nothing after it.

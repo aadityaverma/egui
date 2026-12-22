@@ -34,6 +34,8 @@ pub mod browser_llm;
 mod chat_app;
 /// Bindings and shapes for the documents feature's JS bridge (`pocagiDocs`).
 pub mod docs_bridge;
+#[cfg(feature = "swarm-paid")]
+pub mod billing_bridge;
 pub mod docs_chat;
 /// The Documents side panel (file list, previews, citation opening).
 pub mod docs_panel;

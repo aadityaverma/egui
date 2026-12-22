@@ -403,6 +403,20 @@ impl Inference for LocalModel {
         out
     }
 
+    /// Drop whatever is queued for a task whose paid channel halted. A real
+    /// generation already running in the bridge cannot be aborted (the bridge
+    /// has no such call); its late events are ignored by the agent.
+    fn cancel(&mut self, task_id: &str) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.tokens.borrow_mut().retain(|(t, _)| t != task_id);
+            self.inbox.borrow_mut().retain(|(t, _)| t != task_id);
+            self.held.borrow_mut().retain(|(t, _, _)| t != task_id);
+            self.paced.borrow_mut().retain(|(t, _, _)| t != task_id);
+        }
+        self.done.retain(|(t, _)| t != task_id);
+    }
+
     fn load(&self) -> f32 {
         if self.test_mode {
             return 0.0;
@@ -695,13 +709,30 @@ pub(crate) struct Core {
     demo_joined: bool,
     /// The model is the never-ready stand-in: this peer only asks.
     requester_only: bool,
+    /// Paid lane (mock credits): price this peer sells Priority at, millicredits
+    /// per 1000 tokens (0 = the default), and the most it pays when it buys.
+    #[cfg(feature = "swarm-paid")]
+    sell_price_mc: u32,
+    #[cfg(feature = "swarm-paid")]
+    buy_max_price_mc: u32,
 }
+
+/// Default Priority price: 0.04 credits per 1000 tokens.
+#[cfg(feature = "swarm-paid")]
+pub(crate) const DEFAULT_SELL_PRICE_MC: u32 = 40;
+/// Default most a buyer pays per 1000 tokens.
+#[cfg(feature = "swarm-paid")]
+pub(crate) const DEFAULT_BUY_MAX_PRICE_MC: u32 = 100;
 
 thread_local! {
     static SESSION: Rc<RefCell<Core>> = Rc::new(RefCell::new(Core::idle()));
     #[cfg(target_arch = "wasm32")]
     static TICKER: RefCell<Option<super::swarm::ticker::Ticker>> = const { RefCell::new(None) };
     static PEER: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Secret seed of this tab's identity, kept so the paid lane can sign
+    /// vouchers and receipts with the same key as the wire codec.
+    #[cfg(feature = "swarm-paid")]
+    static IDENTITY_SEED: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
 }
 
 /// The tab's one swarm session, created lazily by whoever asks first (the demo
@@ -738,6 +769,8 @@ pub(crate) fn session_peer_id() -> String {
             .get_or_insert_with(|| {
                 let id = load_identity();
                 let peer = id.peer_id();
+                #[cfg(feature = "swarm-paid")]
+                IDENTITY_SEED.with(|s| s.set(Some(id.to_bytes())));
                 super::swarm::identity::wire::set_identity(id);
                 peer
             })
@@ -785,6 +818,8 @@ impl Core {
     ) {
         let mut agent = agent;
         agent.set_library(super::swarm::files::shared_library());
+        #[cfg(feature = "swarm-paid")]
+        self.setup_paid(&mut agent);
         self.chain = Some(Chain::start_at(kind, factory.as_mut()));
         self.factory = Some(factory);
         self.agent = Some(agent);
@@ -809,6 +844,60 @@ impl Core {
             TransportKind::WsHub,
             true,
         );
+    }
+
+    /// The experimental paid lane: only with `paid=1` in the page URL. Test mode
+    /// also reads `sell=<price>` (sell Priority) and `priority=1` (buy it).
+    #[cfg(feature = "swarm-paid")]
+    fn setup_paid(&mut self, agent: &mut Agent) {
+        let search = SwarmDemo::swarm_search();
+        if query_param(&search, "paid").as_deref() != Some("1") || agent.paid_enabled() {
+            return;
+        }
+        let Some(seed) = IDENTITY_SEED.with(std::cell::Cell::get) else {
+            return;
+        };
+        agent.enable_paid(super::swarm::identity::Identity::from_bytes(&seed));
+        if query_param(&search, "test").as_deref() == Some("1") {
+            if let Some(p) = query_param(&search, "sell") {
+                self.sell_price_mc = p.parse().ok().filter(|p| *p > 0).unwrap_or(DEFAULT_SELL_PRICE_MC);
+                agent.set_sell(Some(self.sell_price_mc));
+            }
+            if query_param(&search, "priority").as_deref() == Some("1") {
+                self.buy_max_price_mc = query_param(&search, "max_price")
+                    .and_then(|p| p.parse().ok())
+                    .filter(|p| *p > 0)
+                    .unwrap_or(DEFAULT_BUY_MAX_PRICE_MC);
+                agent.set_buy(Some(super::swarm::paid::BuyTerms { max_price_per_1k: self.buy_max_price_mc, session: false }));
+            }
+        }
+    }
+
+    /// The paid lane's totals, when this peer has it on (`paid=1`).
+    #[cfg(feature = "swarm-paid")]
+    pub(crate) fn paid_view(&self) -> Option<super::swarm::paid::PaidView> {
+        self.agent.as_ref().map(Agent::paid_view).filter(|v| v.enabled)
+    }
+
+    /// "Sell idle GPU": serve the Priority lane at `price_mc` per 1000 tokens.
+    #[cfg(feature = "swarm-paid")]
+    pub(crate) fn set_selling(&mut self, on: bool, price_mc: u32) {
+        self.sell_price_mc = price_mc.max(1);
+        if let Some(a) = self.agent.as_mut() {
+            a.set_sell(on.then_some(self.sell_price_mc));
+        }
+    }
+
+    /// Chat toggle: ask for the Priority lane (`true`) or the Free swarm.
+    #[cfg(feature = "swarm-paid")]
+    pub(crate) fn set_priority(&mut self, on: bool) {
+        if self.buy_max_price_mc == 0 {
+            self.buy_max_price_mc = DEFAULT_BUY_MAX_PRICE_MC;
+        }
+        let terms = on.then(|| super::swarm::paid::BuyTerms { max_price_per_1k: self.buy_max_price_mc, session: false });
+        if let Some(a) = self.agent.as_mut() {
+            a.set_buy(terms);
+        }
     }
 
     /// Register a consumer; returns its id.
@@ -1110,6 +1199,10 @@ impl Core {
                 actions.extend(agent.on_envelope(env, model, now, self.jitter));
             }
             actions.extend(agent.tick(model, now));
+            // The paid lane's wallet calls run right here, so a hold exists
+            // before the next envelope is handled.
+            #[cfg(feature = "swarm-paid")]
+            actions.extend(super::swarm::paid::pump_wallet(agent, &mut super::billing_bridge::HostWallet));
             actions
         };
 
@@ -1486,6 +1579,27 @@ impl SwarmDemo {
         serde_json::Value::Array(Vec::new())
     }
 
+    /// The paid lane's totals for the snapshot (`null` unless `paid=1`).
+    #[cfg(target_arch = "wasm32")]
+    fn paid_json(core: &Core) -> serde_json::Value {
+        #[cfg(feature = "swarm-paid")]
+        if let Some(v) = core.paid_view() {
+            return serde_json::json!({
+                "selling": v.selling,
+                "price_per_1k": v.price_per_1k,
+                "buying_priority": v.buying_priority,
+                "balance_mc": v.balance_mc,
+                "earned_mc": v.earned_mc,
+                "spent_mc": v.spent_mc,
+                "served_priority": v.served_priority,
+                "served_free": v.served_free,
+                "open_channels": v.open_channels,
+            });
+        }
+        let _ = core;
+        serde_json::Value::Null
+    }
+
     /// JSON snapshot for the browser smoke test: peers, task tree, logs.
     #[cfg(target_arch = "wasm32")]
     fn debug_snapshot_json(&self, search: &str) -> String {
@@ -1504,6 +1618,8 @@ impl SwarmDemo {
                             "model_ready": p.model_ready,
                             "load": p.load,
                             "tok_per_s": p.tok_per_s,
+                            "lane": format!("{:?}", p.lane).to_lowercase(),
+                            "price_per_1k": p.price_per_1k,
                         })
                     })
                     .collect::<Vec<_>>()
@@ -1569,6 +1685,7 @@ impl SwarmDemo {
                 .unwrap_or_default(),
             "action": query_param(&search, "action"),
             "last_cmd": self.last_cmd.clone(),
+            "paid": Self::paid_json(&core),
             "dropped_unsigned": super::swarm::identity::wire::stats().0,
             "dropped_forged": super::swarm::identity::wire::stats().1,
             "dropped_undecryptable": super::swarm::crypto::stats().dropped_undecryptable,
@@ -1811,6 +1928,39 @@ impl SwarmDemo {
                 ui.separator();
                 ui.checkbox(&mut self.ask_files, "use peers' files")
                     .on_hover_text("Ask for answers grounded in files peers shared privately");
+                #[cfg(feature = "swarm-paid")]
+                if let Some(v) = core.paid_view() {
+                    // Experimental (page URL has `paid=1`): sell this GPU's idle time
+                    // for mock credits. Free is always served; Priority is the paid lane.
+                    ui.separator();
+                    let mut sell = v.selling;
+                    let mut price = f64::from(if v.price_per_1k > 0 {
+                        v.price_per_1k
+                    } else if core.sell_price_mc > 0 {
+                        core.sell_price_mc
+                    } else {
+                        DEFAULT_SELL_PRICE_MC
+                    }) / 1000.0;
+                    let a = ui
+                        .checkbox(&mut sell, "Sell idle GPU")
+                        .on_hover_text("Serve the Priority lane for mock credits (no real money). Free requests are always served.");
+                    let b = ui
+                        .add_enabled(
+                            !sell,
+                            egui::DragValue::new(&mut price).range(0.001..=10.0).speed(0.001).fixed_decimals(3).suffix(" credits/1k"),
+                        )
+                        .on_hover_text("Price per 1000 tokens");
+                    if a.changed() || b.changed() {
+                        core.set_selling(sell, (price * 1000.0).round() as u32);
+                    }
+                    ui.label(format!(
+                        "balance {} credits · answered {} priority, {} free · earned {} credits",
+                        super::swarm::paid::credits(v.balance_mc),
+                        v.served_priority,
+                        v.served_free,
+                        super::swarm::paid::credits(v.earned_mc),
+                    ));
+                }
                 if ui.button("+ session").clicked() {
                     let id = self.next_session_id;
                     self.next_session_id += 1;

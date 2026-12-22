@@ -10,6 +10,8 @@ pub mod agent;
 // Paid Priority lane (mock credits): vouchers, receipts, buckets. Pure, no I/O.
 #[cfg(feature = "swarm-paid")]
 pub mod billing;
+#[cfg(feature = "swarm-paid")]
+pub mod paid;
 pub mod context;
 pub mod crypto;
 pub mod docs_remote;
