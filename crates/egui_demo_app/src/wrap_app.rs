@@ -122,7 +122,6 @@ pub enum Anchor {
 }
 
 impl Anchor {
-    #[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
     fn all() -> Vec<Self> {
         vec![
             Self::Home,

@@ -920,6 +920,26 @@ impl ChatApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_share_hook(&mut self, _ctx: &egui::Context) {}
 
+    /// Free swarm / Priority and the mock balance. Experimental: shown only when the
+    /// page URL has `paid=1` (the session's agent has the paid lane on). Credits, not money.
+    #[cfg(feature = "swarm-paid")]
+    fn paid_toggle(ui: &mut egui::Ui) {
+        let session = crate::apps::swarm_demo::swarm_session();
+        let Some(v) = session.borrow().paid_view() else {
+            return;
+        };
+        let mut priority = v.buying_priority;
+        ui.separator();
+        ui.selectable_value(&mut priority, false, "Free swarm")
+            .on_hover_text("Peers answer for free, in the shared queue.");
+        ui.selectable_value(&mut priority, true, "Priority")
+            .on_hover_text("Peers that sell their idle GPU answer first, for mock credits.");
+        ui.weak(format!("{} credits", crate::apps::swarm::paid::credits(v.balance_mc)));
+        if priority != v.buying_priority {
+            session.borrow_mut().set_priority(priority);
+        }
+    }
+
     /// Polls and checklists shared with the swarm, live for every peer.
     fn shared_board_ui(&mut self, ui: &mut egui::Ui) {
         if self.shared.is_empty() {
@@ -1051,6 +1071,10 @@ impl ChatApp {
                         )
                         .on_disabled_hover_text("Needs the signed and sealed swarm, which this build does not have.");
                 });
+            }
+            #[cfg(feature = "swarm-paid")]
+            if self.ask_swarm {
+                Self::paid_toggle(ui);
             }
             if !self.swarm_status.is_empty() {
                 ui.weak(self.swarm_status.as_str());

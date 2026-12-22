@@ -15,6 +15,14 @@ use super::proto::{
 use super::proto::RejectReason;
 use super::stream::{StreamAccumulator, StreamLinks, TokenChunk};
 
+// Paid Priority lane wiring (mock credits): `impl Agent` hooks, in their own file.
+#[cfg(feature = "swarm-paid")]
+#[path = "agent_paid.rs"]
+mod paid_impl;
+#[cfg(all(test, feature = "swarm-paid"))]
+#[path = "agent_paid_tests.rs"]
+mod paid_tests;
+
 /// What the local model is being asked to do for a given task.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Job {
@@ -63,6 +71,11 @@ pub trait Inference {
     fn is_ready(&self) -> bool;
 
     fn tok_per_s(&self) -> f32;
+
+    /// Stop generating for `task_id` (a paid channel halted, or a preemption).
+    /// Best effort: the agent drops any event that still arrives for it.
+    #[cfg_attr(not(feature = "swarm-paid"), allow(dead_code))]
+    fn cancel(&mut self, _task_id: &str) {}
 }
 
 /// Prompt that constrains the model to a routing decision. Kept next to
@@ -327,6 +340,9 @@ pub struct Agent {
     docs: super::docs_remote::Owner,
     /// Documents tasks in flight here; the flag says whether the reply is a real answer.
     docs_runs: std::collections::HashMap<TaskId, bool>,
+    /// Paid Priority lane (mock credits): inert until `enable_paid`.
+    #[cfg(feature = "swarm-paid")]
+    paid: super::paid::PaidState,
 }
 
 /// Worker-side fan-out state: children of a delegated root and their results.
@@ -415,6 +431,8 @@ impl Agent {
             quote_cap_words: super::files::DEFAULT_QUOTE_CAP_WORDS,
             docs: super::docs_remote::Owner::default(),
             docs_runs: std::collections::HashMap::new(),
+            #[cfg(feature = "swarm-paid")]
+            paid: Default::default(),
         }
     }
 
@@ -560,6 +578,10 @@ impl Agent {
         #[cfg(feature = "swarm-leases")]
         self.refresh_self(inf);
         let msg_id = self.next_id("hello");
+        #[cfg(feature = "swarm-paid")]
+        let (lane, price_per_1k) = self.paid_hello();
+        #[cfg(not(feature = "swarm-paid"))]
+        let (lane, price_per_1k) = (super::proto::Lane::Free, None::<u32>);
         Envelope {
             msg_id,
             task_id: "-".into(),
@@ -578,7 +600,11 @@ impl Agent {
                 caps: self.caps.clone(),
                 load: inf.load(),
                 tok_per_s: inf.tok_per_s(),
-                max_ctx: self.max_ctx, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
+                max_ctx: self.max_ctx,
+                lane,
+                models: vec![],
+                price_per_1k,
+                accepted_rails: vec!["mock".into()],
             },
         }
     }
@@ -787,6 +813,11 @@ impl Agent {
         now_ms: u64,
     ) -> Vec<Action> {
         let _ = now_ms;
+        #[cfg(feature = "swarm-paid")]
+        let (lane, max_price_per_1k, max_tokens, rail) = self.paid_offer_terms(task_id);
+        #[cfg(not(feature = "swarm-paid"))]
+        let (lane, max_price_per_1k, max_tokens, rail) =
+            (super::proto::Lane::Free, None::<u32>, None::<u32>, None::<String>);
         let mut out = Vec::with_capacity(peers.len());
         for peer in peers {
             out.push(Action::Publish(Envelope {
@@ -805,7 +836,11 @@ impl Agent {
                     caps: self.caps.clone(),
                     max_ctx: 0,
                     deadline,
-                    attempt, lane: crate::apps::swarm::proto::Lane::Free, max_price_per_1k: None, max_tokens: None, rail: None,
+                    attempt,
+                    lane,
+                    max_price_per_1k,
+                    max_tokens,
+                    rail: rail.clone(),
                 },
             }));
         }
@@ -841,6 +876,13 @@ impl Agent {
             // No known peer: keep the legacy direct-task path.
             return None;
         }
+        // Paid lane: a Priority offer goes only to peers that advertised it and
+        // is never a vote (one holder is paid); otherwise it stays a Free offer.
+        #[cfg(feature = "swarm-paid")]
+        let (peers, votable) = {
+            let (lane, peers) = self.paid_plan_offer(task_id, peers);
+            (peers, votable && lane == super::proto::Lane::Free)
+        };
         let deadline = now_ms + DEFAULT_DEADLINE_MS;
         let pool = peers.len();
         // Voters expected: the holders this task will have (one when it is not
@@ -934,6 +976,21 @@ impl Agent {
             return Vec::new();
         }
         let accept = inf.is_ready() && inf.load() < super::leases::MAX_LOAD;
+        #[cfg(feature = "swarm-paid")]
+        let (accept, reason, bid_lane, bid_price, bid_rail) = {
+            let t = self.paid_bid_terms(&env);
+            match t.decline {
+                Some(why) if accept => (false, Some(why), t.lane, t.price_per_1k, t.rail),
+                _ => (accept, (!accept).then_some(RejectReason::Busy), t.lane, t.price_per_1k, t.rail),
+            }
+        };
+        #[cfg(not(feature = "swarm-paid"))]
+        let (reason, bid_lane, bid_price, bid_rail) = (
+            (!accept).then_some(RejectReason::Busy),
+            super::proto::Lane::Free,
+            None::<u32>,
+            None::<String>,
+        );
         let bid = Envelope {
             msg_id: self.next_id("b"),
             task_id: env.task_id.clone(),
@@ -952,14 +1009,15 @@ impl Agent {
                 load: inf.load(),
                 max_ctx: self.max_ctx,
                 accept,
-                reason: if accept {
-                    None
-                } else {
-                    Some(RejectReason::Busy)
-                },
-                attempt: *attempt, lane: crate::apps::swarm::proto::Lane::Free, price_per_1k: None, rail: None,
+                reason,
+                attempt: *attempt,
+                lane: bid_lane,
+                price_per_1k: bid_price,
+                rail: bid_rail,
             },
         };
+        #[cfg(feature = "swarm-paid")]
+        self.paid_note_bid(&env.task_id, bid_lane);
         self.my_offers.insert(env.task_id.clone(), env);
         vec![Action::Publish(bid)]
     }
@@ -994,6 +1052,10 @@ impl Agent {
             if let Some(p) = self.pending.get_mut(&task_id) {
                 p.bids.remove(peer);
             }
+            return Vec::new();
+        }
+        #[cfg(feature = "swarm-paid")]
+        if !self.paid_bid_ok(&task_id, &env.payload) {
             return Vec::new();
         }
         let target_holders = self.holder_target(&task_id);
@@ -1064,6 +1126,22 @@ impl Agent {
                 Ok(a) => a,
                 Err(_) => return Vec::new(),
             };
+        #[cfg(feature = "swarm-paid")]
+        let voucher = {
+            let winner_bid = bids.iter().find(|b| matches!(b, Payload::Bid { peer, .. } if *peer == assignment.peer));
+            match self.paid_make_voucher(&task_id, &root_id, &assignment.peer, pending_attempt, winner_bid, deadline, now_ms) {
+                Ok(v) => v,
+                Err(()) => {
+                    self.lease_plan.release(&key);
+                    if let Some(p) = self.pending.get_mut(&task_id) {
+                        p.bids.remove(&assignment.peer);
+                    }
+                    return Vec::new();
+                }
+            }
+        };
+        #[cfg(not(feature = "swarm-paid"))]
+        let voucher = None;
         if let Some(p) = self.pending.get_mut(&task_id) {
             p.bids.remove(&assignment.peer);
             p.holders.push(Holder {
@@ -1091,7 +1169,8 @@ impl Agent {
             path: vec![self.peer_id.clone(), target.clone()],
             payload: Payload::Assign {
                 attempt: pending_attempt,
-                lease_ms: self.lease_ms, voucher: None,
+                lease_ms: self.lease_ms,
+                voucher,
             },
         })]
     }
@@ -1106,6 +1185,8 @@ impl Agent {
         if env.is_expired(now_ms) {
             return Vec::new();
         }
+        #[cfg(feature = "swarm-paid")]
+        let mut pre_actions: Vec<Action> = Vec::new();
         let Some(offer) = self.my_offers.get(&env.task_id).cloned() else {
             return Vec::new();
         };
@@ -1129,6 +1210,14 @@ impl Agent {
             return Vec::new();
         }
 
+        // Paid lane: admit the Assign (voucher or token bucket) before leasing it.
+        #[cfg(feature = "swarm-paid")]
+        let admitted = match self.paid_admit(&env, &offer, now_ms) {
+            paid_impl::Admit::Legacy => None,
+            paid_impl::Admit::Duplicate => return Vec::new(),
+            paid_impl::Admit::Reject(reason) => return vec![self.paid_reject(&env, *attempt, reason, &offer)],
+            paid_impl::Admit::Go(lane) => Some(lane),
+        };
         let text = text.clone();
         let mut task = offer;
         task.kind = Kind::Task;
@@ -1174,6 +1263,12 @@ impl Agent {
                 upto: None,
             },
         };
+        #[cfg(feature = "swarm-paid")]
+        if admitted.is_some() {
+            pre_actions.push(Action::Publish(ack));
+            pre_actions.extend(self.paid_enqueue(task, lease, inf, now_ms));
+            return pre_actions;
+        }
         self.begin(task, inf, Some(lease));
         vec![Action::Publish(ack)]
     }
@@ -1272,6 +1367,8 @@ impl Agent {
                 .filter(|p| !excluded.contains(p) && !current.contains(p))
                 .take(DEFAULT_MAX_FANOUT)
                 .collect();
+            #[cfg(feature = "swarm-paid")]
+            self.paid_retain_eligible(&task_id, &mut candidates);
             if candidates.is_empty() {
                 // Failover exception: the only eligible peers are holders whose
                 // lease lapsed. One that has said Hello since the lapse is
@@ -1292,6 +1389,12 @@ impl Agent {
                         })
                     })
                     .collect();
+                #[cfg(feature = "swarm-paid")]
+                let back = {
+                    let mut back = back;
+                    self.paid_retain_eligible(&task_id, &mut back);
+                    back
+                };
                 if !back.is_empty() {
                     if let Some(p) = self.pending.get_mut(&task_id) {
                         p.expired_holders.retain(|h| !back.contains(h));
@@ -1378,7 +1481,13 @@ impl Agent {
     }
 
     #[cfg(feature = "swarm-leases")]
-    fn renew_ack_envelope(&mut self, env: &Envelope, attempt: u32, expires_ms: u64) -> Envelope {
+    fn renew_ack_envelope(&mut self, env: &Envelope, attempt: u32, expires_ms: u64, now_ms: u64) -> Envelope {
+        #[cfg(feature = "swarm-paid")]
+        let voucher = self.paid_renewal_voucher(&env.task_id, &env.origin, attempt, now_ms);
+        #[cfg(not(feature = "swarm-paid"))]
+        let _ = now_ms;
+        #[cfg(not(feature = "swarm-paid"))]
+        let voucher = None;
         Envelope {
             msg_id: self.next_id("ra"),
             task_id: env.task_id.clone(),
@@ -1393,7 +1502,8 @@ impl Agent {
             payload: Payload::RenewAck {
                 task_id: env.task_id.clone(),
                 attempt,
-                expires_ms, voucher: None,
+                expires_ms,
+                voucher,
             },
         }
     }
@@ -1431,6 +1541,20 @@ impl Agent {
 
     /// Handle one inbound envelope.
     pub fn on_envelope(
+        &mut self,
+        env: Envelope,
+        inf: &mut dyn Inference,
+        now_ms: u64,
+        jitter: f32,
+    ) -> Vec<Action> {
+        #[cfg(feature = "swarm-paid")]
+        if self.paid.enabled {
+            return self.paid_on_envelope(env, inf, now_ms, jitter);
+        }
+        self.on_envelope_core(env, inf, now_ms, jitter)
+    }
+
+    fn on_envelope_core(
         &mut self,
         env: Envelope,
         inf: &mut dyn Inference,
@@ -1514,6 +1638,8 @@ impl Agent {
                 self.fanouts.retain(|root_id, _| root_id != &env.root_id);
 
                 self.closed_roots.insert(env.root_id.clone());
+                #[cfg(feature = "swarm-paid")]
+                actions.extend(self.paid_on_close(&env.root_id, inf, now_ms));
                 // Abandon anything still queued or running for this root.
                 self.deferred.retain(|(_, e)| e.root_id != env.root_id);
                 for f in self.in_flight.iter().filter(|f| f.env.root_id == env.root_id) {
@@ -1860,7 +1986,7 @@ impl Agent {
                         .map(|a| a.expires_ms)
                         .unwrap_or(0);
                     vec![Action::Publish(
-                        self.renew_ack_envelope(&env, *attempt, expires_ms),
+                        self.renew_ack_envelope(&env, *attempt, expires_ms, now_ms),
                     )]
                 }
                 Payload::RenewAck {
@@ -1876,6 +2002,13 @@ impl Agent {
                             lease.expires_ms = *expires_ms;
                         }
                     }
+                    Vec::new()
+                }
+                // A holder declined or was preempted: its lease is over, so the
+                // root re-offers at once instead of waiting for the lease to lapse.
+                #[cfg(feature = "swarm-paid")]
+                Payload::Reject { attempt, reason } => {
+                    self.paid_on_reject(&env, *attempt, *reason, now_ms);
                     Vec::new()
                 }
                 _ => Vec::new(),
@@ -2035,6 +2168,12 @@ impl Agent {
             text: cumulative,
         }];
         if aggregator != self.peer_id {
+            // A paid channel meters its stream: a chunk goes out only while the
+            // buyer's receipts keep up (see `paid_hold`).
+            #[cfg(feature = "swarm-paid")]
+            if self.paid_hold(task_id, seq, delta, now_ms, &mut actions) {
+                return actions;
+            }
             self.links.record_sent(
                 &(task_id.to_owned(), attempt),
                 &aggregator,
@@ -2215,6 +2354,8 @@ impl Agent {
         actions.extend(self.tick_renewals(now_ms));
 
         actions.extend(self.tick_token_resends(now_ms));
+        #[cfg(feature = "swarm-paid")]
+        actions.extend(self.tick_paid(inf, now_ms));
 
         let due = self
             .last_hello_ms
@@ -2290,6 +2431,12 @@ impl Agent {
                     actions.extend(self.partial_action(&task_id, &delta, now_ms));
                 }
                 InferenceEvent::Done(outcome) => {
+                    // A paid stream finishes only once its held chunks are out.
+                    #[cfg(feature = "swarm-paid")]
+                    let outcome = match self.paid_defer_done(&task_id, outcome) {
+                        Ok(()) => continue,
+                        Err(outcome) => outcome,
+                    };
                     // Send a final token so a root that has been collecting
                     // deltas can finalize even if the Result is delayed.
                     actions.extend(self.final_token_action(&task_id, now_ms));
@@ -2301,6 +2448,25 @@ impl Agent {
     }
 
     fn finish(
+        &mut self,
+        task_id: &str,
+        outcome: Completed,
+        inf: &mut dyn Inference,
+        now_ms: u64,
+    ) -> Vec<Action> {
+        #[cfg(feature = "swarm-paid")]
+        let used_chars = match &outcome {
+            Completed::Text(t) => t.chars().count(),
+            Completed::Failed(_) => 0,
+        };
+        #[cfg_attr(not(feature = "swarm-paid"), allow(unused_mut))]
+        let mut out = self.finish_core(task_id, outcome, inf, now_ms);
+        #[cfg(feature = "swarm-paid")]
+        out.extend(self.paid_after_finish(task_id, used_chars, inf, now_ms));
+        out
+    }
+
+    fn finish_core(
         &mut self,
         task_id: &str,
         outcome: Completed,

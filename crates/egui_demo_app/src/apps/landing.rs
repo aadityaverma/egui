@@ -10,6 +10,7 @@ use crate::apps::docs_panel::handles_name;
 
 /// A sample workbook shipped under `samples/` next to `index.html`.
 pub struct Sample {
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
     pub file: &'static str,
     pub title: &'static str,
     pub blurb: &'static str,
@@ -49,6 +50,7 @@ pub fn format_bytes(n: u64) -> String {
 }
 
 /// Bytes sent from the user's files, out of a `pocagiMeter.snapshot()` JSON string.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
 pub fn files_sent_from_snapshot(json: &str) -> Option<u64> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let n = v.get("files")?.get("sent")?.as_f64()?;
