@@ -367,9 +367,9 @@ mod tests {
             caps: vec![],
             load: 0.0,
             tok_per_s: 0.0,
-            max_ctx: 0
+            max_ctx: 0, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
         }));
-        assert!(!is_sealable(&Payload::Assign { attempt: 0, lease_ms: 1 }));
+        assert!(!is_sealable(&Payload::Assign { attempt: 0, lease_ms: 1, voucher: None  }));
     }
 
     fn setup(sealed: bool) {
@@ -391,7 +391,7 @@ mod tests {
             caps: vec![],
             load: 0.0,
             tok_per_s: 0.0,
-            max_ctx: 0,
+            max_ctx: 0, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
         };
         wire::set_identity(Identity::from_bytes(&a.to_bytes()));
         let text = wire::encode(&env(&a, None, hello));

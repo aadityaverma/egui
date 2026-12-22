@@ -81,6 +81,11 @@ pub enum Kind {
     /// the chat's shared-widgets board consumes it. Older peers drop an
     /// envelope of an unknown kind, so it is invisible to them.
     Widget,
+    /// Buyer-signed payment receipt ([`Payload::Receipt`]), paid lane only.
+    /// Older peers drop an envelope of an unknown kind.
+    Receipt,
+    /// Either side ends a paid channel ([`Payload::PayStop`]).
+    PayStop,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -109,6 +114,19 @@ pub enum Payload {
         /// Context chars the peer can accept; older peers omit it (0).
         #[serde(default)]
         max_ctx: u32,
+        /// Lanes this peer sells: `Priority` means "both" (Priority peers also
+        /// serve Free). Absent on the wire (and for older peers) is `Free`.
+        #[serde(default, skip_serializing_if = "is_free")]
+        lane: Lane,
+        /// Model ids this peer can serve (`model_id` stays the loaded one).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<String>,
+        /// Millicredits per 1000 tokens for the Priority lane.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        price_per_1k: Option<u32>,
+        /// Payment rails this peer accepts; absent means mock only.
+        #[serde(default = "mock_rails", skip_serializing_if = "is_mock_only")]
+        accepted_rails: Vec<String>,
     },
     /// Free-form "what do you think about X".
     Opine {
@@ -160,6 +178,16 @@ pub enum Payload {
         max_ctx: u32,
         deadline: u64,
         attempt: u32,
+        /// Buyer terms (paid lane). All absent for a Free offer.
+        #[serde(default, skip_serializing_if = "is_free")]
+        lane: Lane,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_price_per_1k: Option<u32>,
+        /// `None` = lane default (Free 256, Priority 2048).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rail: Option<String>,
     },
     /// Peer response: capabilities and an accept/decline decision.
     Bid {
@@ -173,11 +201,21 @@ pub enum Payload {
         /// Which offer attempt this bid answers; older peers omit it (0).
         #[serde(default)]
         attempt: u32,
+        /// Lane the bidder will serve this at; absent (old peers) is `Free`.
+        #[serde(default, skip_serializing_if = "is_free")]
+        lane: Lane,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        price_per_1k: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rail: Option<String>,
     },
     /// Root assignment: peer runs this attempt for `lease_ms`.
     Assign {
         attempt: u32,
         lease_ms: u64,
+        /// Buyer-signed spending authorisation; Priority only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voucher: Option<Voucher>,
     },
     /// Peer ack that it accepted the assignment. With `upto` set it is
     /// instead a cumulative token ack from a stream's receiver: every `Token`
@@ -199,6 +237,20 @@ pub enum Payload {
         task_id: String,
         attempt: u32,
         expires_ms: u64,
+        /// Session renewals carry a freshly signed voucher (later expiry).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voucher: Option<Voucher>,
+    },
+    /// Buyer's signed receipt for tokens received so far (paid lane).
+    Receipt {
+        attempt: u32,
+        receipt: Receipt,
+    },
+    /// Either side ends a paid channel.
+    PayStop {
+        attempt: u32,
+        channel_id: String,
+        reason: PayStopReason,
     },
     /// Decline with a reason (also carries an attempt so stale rejects are ignored).
     Reject {
@@ -229,6 +281,70 @@ pub enum Payload {
 
 fn widget_op_v1() -> u8 {
     1
+}
+
+/// Which queue a request is served from. `Free` is the default and is never
+/// written to the wire, so a Free message is byte-identical to a pre-paid one.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lane {
+    #[default]
+    Free,
+    Priority,
+}
+
+fn is_free(l: &Lane) -> bool {
+    *l == Lane::Free
+}
+
+fn mock_rails() -> Vec<String> {
+    vec!["mock".into()]
+}
+
+fn is_mock_only(v: &[String]) -> bool {
+    v.len() == 1 && v[0] == "mock"
+}
+
+/// Buyer-signed authorisation for one channel to spend up to a cap on one
+/// provider. Signed bytes: see `swarm/billing.rs` (`voucher_bytes`). Amounts
+/// are integer millicredits (1 credit = 1000 mc); there are no floats.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Voucher {
+    pub v: u8,
+    pub channel_id: String,
+    pub task_id: TaskId,
+    pub attempt: u32,
+    pub buyer: PeerId,
+    pub provider: PeerId,
+    pub model_id: String,
+    pub max_tokens: u32,
+    pub price_per_1k: u32,
+    pub rail: String,
+    pub expires_ms: u64,
+    pub session: bool,
+    pub buyer_pk: String,
+    pub sig: String,
+}
+
+/// Buyer's signed running total for a channel. `seq` is strictly increasing.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Receipt {
+    pub channel_id: String,
+    pub seq: u64,
+    pub cumulative_tokens: u32,
+    /// Millicredits: ceil(cumulative_tokens * price_per_1k / 1000).
+    pub cumulative_amount: u64,
+    pub buyer_sig: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PayStopReason {
+    LateReceipt,
+    Invalid,
+    Stalled,
+    BudgetSpent,
+    Cancelled,
 }
 
 /// The content key of a [`Payload::Sealed`], wrapped for one recipient.
@@ -334,10 +450,22 @@ pub struct PeerInfo {
     pub tok_per_s: f32,
     /// Context chars advertised by the peer; 0 means "unknown".
     pub max_ctx: u32,
+    /// Lanes sold (`Priority` = both); `Free` for older peers.
+    pub lane: Lane,
+    pub models: Vec<String>,
+    pub price_per_1k: Option<u32>,
+    pub accepted_rails: Vec<String>,
     pub last_seen_ms: u64,
 }
 
 impl PeerInfo {
+    /// A Priority offer may only be sent to a peer that advertised it; an old
+    /// peer would ignore the fields and serve for free, or drop the envelope.
+    #[cfg_attr(not(feature = "swarm-paid"), allow(dead_code))]
+    pub fn sells_priority(&self) -> bool {
+        self.lane == Lane::Priority
+    }
+
     #[inline]
     pub fn is_stale(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.last_seen_ms) > PEER_TTL_MS
@@ -369,6 +497,10 @@ impl PeerTable {
             load,
             tok_per_s,
             max_ctx,
+            lane,
+            models,
+            price_per_1k,
+            accepted_rails,
         } = &env.payload
         else {
             return;
@@ -385,6 +517,10 @@ impl PeerTable {
                 load: *load,
                 tok_per_s: *tok_per_s,
                 max_ctx: *max_ctx,
+                lane: *lane,
+                models: models.clone(),
+                price_per_1k: *price_per_1k,
+                accepted_rails: accepted_rails.clone(),
                 last_seen_ms: now_ms,
             },
         );
@@ -464,6 +600,12 @@ pub enum RejectReason {
     NoCap,
     NotReady,
     Failed,
+    /// Paid lane. A new provider sends these only to peers whose Bid/Offer
+    /// carried the new fields (an old peer cannot parse them); else `Busy`.
+    NoVoucher,
+    BadVoucher,
+    RateLimited,
+    PriorityFull,
 }
 
 /// Everything a peer knows about itself when deciding whether to take work.
@@ -990,7 +1132,7 @@ mod tests {
                 caps: vec![Cap::Answer],
                 load: 0.1,
                 tok_per_s: 12.0,
-                max_ctx: 8192,
+                max_ctx: 8192, lane: Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
             },
         };
         table.observe(&hello, 0);
@@ -1035,7 +1177,7 @@ mod tests {
                         caps: vec![Cap::Answer],
                         load: 0.0,
                         tok_per_s: 1.0,
-                        max_ctx: 8192,
+                        max_ctx: 8192, lane: Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
                     },
                 },
                 0,
@@ -1080,7 +1222,7 @@ mod tests {
                         caps: vec![],
                         load: 0.0,
                         tok_per_s: 0.0,
-                        max_ctx: 8192,
+                        max_ctx: 8192, lane: Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()],
                     },
                 },
                 0,
@@ -1112,5 +1254,270 @@ mod tests {
         let text = serde_json::to_string(&env).expect("serialize");
         let back: Envelope = serde_json::from_str(&text).expect("deserialize");
         assert_eq!(env, back);
+    }
+}
+
+#[cfg(test)]
+mod paid_wire_tests {
+    use super::super::identity::{parse_and_verify, sign_envelope, Identity, VerifyError};
+    use super::*;
+
+    fn env(id: &Identity, payload: Payload) -> Envelope {
+        Envelope {
+            msg_id: "m1".into(),
+            task_id: "t1".into(),
+            root_id: "t1".into(),
+            kind: Kind::Assign,
+            origin: id.peer_id(),
+            target: Some("peer-b".into()),
+            hops: 0,
+            max_hops: 3,
+            deadline: 9_999,
+            path: vec![],
+            payload,
+        }
+    }
+
+    fn free_hello() -> Payload {
+        Payload::Hello {
+            nickname: "alice".into(),
+            model_id: "qwen".into(),
+            model_ready: true,
+            caps: vec![Cap::Answer],
+            load: 0.25,
+            tok_per_s: 12.5,
+            max_ctx: 8192,
+            lane: Lane::Free,
+            models: vec![],
+            price_per_1k: None,
+            accepted_rails: vec!["mock".into()],
+        }
+    }
+
+    fn priority_hello() -> Payload {
+        Payload::Hello {
+            nickname: "alice".into(),
+            model_id: "qwen".into(),
+            model_ready: true,
+            caps: vec![Cap::Answer],
+            load: 0.25,
+            tok_per_s: 12.5,
+            max_ctx: 8192,
+            lane: Lane::Priority,
+            models: vec!["qwen".into(), "llama".into()],
+            price_per_1k: Some(40),
+            accepted_rails: vec!["mock".into(), "upi".into()],
+        }
+    }
+
+    fn voucher() -> Voucher {
+        Voucher {
+            v: 1,
+            channel_id: "0011223344556677".into(),
+            task_id: "t1".into(),
+            attempt: 1,
+            buyer: "peer-a".into(),
+            provider: "peer-b".into(),
+            model_id: "qwen".into(),
+            max_tokens: 2048,
+            price_per_1k: 40,
+            rail: "mock".into(),
+            expires_ms: 99_000,
+            session: false,
+            buyer_pk: "ab".repeat(32),
+            sig: "cd".repeat(64),
+        }
+    }
+
+    #[test]
+    fn old_hello_without_lane_fields_deserialises_as_free() {
+        let old = r#"{"t":"hello","nickname":"a","model_id":"m","model_ready":true,"caps":["answer"],"load":0.1,"tok_per_s":5.0,"max_ctx":100}"#;
+        let p: Payload = serde_json::from_str(old).unwrap();
+        let Payload::Hello { lane, models, price_per_1k, accepted_rails, .. } = p else {
+            panic!("not a hello");
+        };
+        assert_eq!(lane, Lane::Free);
+        assert!(models.is_empty());
+        assert_eq!(price_per_1k, None);
+        assert_eq!(accepted_rails, vec!["mock".to_owned()]);
+        // Offer / Bid / Assign / RenewAck from an old peer parse as Free, no voucher.
+        let offer: Payload = serde_json::from_str(r#"{"t":"offer","text":"x","caps":[],"max_ctx":0,"deadline":1,"attempt":1}"#).unwrap();
+        assert!(matches!(offer, Payload::Offer { lane: Lane::Free, max_tokens: None, rail: None, .. }));
+        let bid: Payload = serde_json::from_str(
+            r#"{"t":"bid","peer":"p","model_id":"m","tok_per_s":1.0,"load":0.0,"max_ctx":1,"accept":true,"reason":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(bid, Payload::Bid { lane: Lane::Free, price_per_1k: None, .. }));
+        let assign: Payload = serde_json::from_str(r#"{"t":"assign","attempt":1,"lease_ms":20000}"#).unwrap();
+        assert!(matches!(assign, Payload::Assign { voucher: None, .. }));
+        let ack: Payload = serde_json::from_str(r#"{"t":"renew_ack","task_id":"t","attempt":1,"expires_ms":5}"#).unwrap();
+        assert!(matches!(ack, Payload::RenewAck { voucher: None, .. }));
+    }
+
+    #[test]
+    fn free_hello_bytes_identical_to_pre_paid_golden() {
+        // Captured from the wire format before the paid lane existed.
+        let golden = r#"{"t":"hello","nickname":"alice","model_id":"qwen","model_ready":true,"caps":["answer"],"load":0.25,"tok_per_s":12.5,"max_ctx":8192}"#;
+        assert_eq!(serde_json::to_string(&free_hello()).unwrap(), golden);
+        let offer = Payload::Offer {
+            text: "x".into(),
+            caps: vec![],
+            max_ctx: 0,
+            deadline: 1,
+            attempt: 1,
+            lane: Lane::Free,
+            max_price_per_1k: None,
+            max_tokens: None,
+            rail: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&offer).unwrap(),
+            r#"{"t":"offer","text":"x","caps":[],"max_ctx":0,"deadline":1,"attempt":1}"#
+        );
+        let bid = Payload::Bid {
+            peer: "p".into(),
+            model_id: "m".into(),
+            tok_per_s: 1.0,
+            load: 0.0,
+            max_ctx: 1,
+            accept: true,
+            reason: None,
+            attempt: 1,
+            lane: Lane::Free,
+            price_per_1k: None,
+            rail: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&bid).unwrap(),
+            r#"{"t":"bid","peer":"p","model_id":"m","tok_per_s":1.0,"load":0.0,"max_ctx":1,"accept":true,"reason":null,"attempt":1}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Payload::Assign { attempt: 1, lease_ms: 20_000, voucher: None }).unwrap(),
+            r#"{"t":"assign","attempt":1,"lease_ms":20000}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Payload::RenewAck { task_id: "t".into(), attempt: 1, expires_ms: 5, voucher: None }).unwrap(),
+            r#"{"t":"renew_ack","task_id":"t","attempt":1,"expires_ms":5}"#
+        );
+    }
+
+    #[test]
+    fn priority_fields_roundtrip() {
+        let p = priority_hello();
+        let back: Payload = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        let a = Payload::Assign { attempt: 1, lease_ms: 1, voucher: Some(voucher()) };
+        let back: Payload = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
+        let r = Payload::Receipt {
+            attempt: 1,
+            receipt: Receipt { channel_id: "c".into(), seq: 1, cumulative_tokens: 64, cumulative_amount: 3, buyer_sig: "s".into() },
+        };
+        let back: Payload = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+    }
+
+    /// What an old peer's typed code knows about `Assign` and `Hello`.
+    #[derive(Deserialize, Serialize)]
+    #[serde(tag = "t", rename_all = "snake_case")]
+    enum OldPayload {
+        Assign {
+            attempt: u32,
+            lease_ms: u64,
+        },
+        Hello {
+            nickname: String,
+            model_id: String,
+            model_ready: bool,
+            caps: Vec<Cap>,
+            load: f32,
+            tok_per_s: f32,
+            #[serde(default)]
+            max_ctx: u32,
+        },
+    }
+
+    /// An old forwarder that re-serialises the payload through today's types
+    /// (keeping `pk`/`sig`), the way a typed `Envelope` round trip would.
+    fn reencode_like_old_peer(json: &str) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
+        let old: OldPayload = serde_json::from_value(v["payload"].clone()).unwrap();
+        v["payload"] = serde_json::to_value(old).unwrap();
+        v.to_string()
+    }
+
+    #[test]
+    fn old_peer_ignores_voucher_and_receipt_kind() {
+        let id = Identity::generate();
+        // (1) A new Assign with a voucher parses on an old peer (unknown field
+        // ignored) and its signature verifies over the received JSON.
+        let json = sign_envelope(&id, env(&id, Payload::Assign { attempt: 1, lease_ms: 20_000, voucher: Some(voucher()) })).to_json();
+        let (parsed, res) = parse_and_verify(&json).unwrap();
+        assert_eq!(res, Ok(id.peer_id()));
+        assert!(matches!(parsed.payload, Payload::Assign { voucher: Some(_), .. }));
+        let old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(serde_json::from_value::<OldPayload>(old["payload"].clone()).is_ok(), "old peer parses it");
+
+        // (2) A receipt envelope has a kind an old peer does not know: it fails
+        // to parse as an Envelope and is dropped, exactly like Kind::Widget.
+        let mut rj: serde_json::Value = serde_json::from_str(&json).unwrap();
+        rj["kind"] = "some_future_kind".into();
+        assert!(serde_json::from_value::<Envelope>(rj).is_err());
+        let rec = sign_envelope(
+            &id,
+            Envelope {
+                kind: Kind::Receipt,
+                payload: Payload::Receipt {
+                    attempt: 1,
+                    receipt: Receipt { channel_id: "c".into(), seq: 1, cumulative_tokens: 64, cumulative_amount: 3, buyer_sig: "s".into() },
+                },
+                ..env(&id, free_hello())
+            },
+        )
+        .to_json();
+        assert!(matches!(parse_and_verify(&rec), Some((_, Ok(_)))));
+    }
+
+    #[test]
+    fn forwarded_by_old_peer_free_survives_priority_fields_do_not() {
+        let id = Identity::generate();
+        // Free traffic: nothing new on the wire, so a typed re-encode is lossless.
+        let free = sign_envelope(&id, env(&id, free_hello())).to_json();
+        let (_, res) = parse_and_verify(&reencode_like_old_peer(&free)).unwrap();
+        assert_eq!(res, Ok(id.peer_id()), "Free message re-encoded by an old peer still verifies");
+        let free_assign = sign_envelope(&id, env(&id, Payload::Assign { attempt: 1, lease_ms: 5, voucher: None })).to_json();
+        assert_eq!(parse_and_verify(&reencode_like_old_peer(&free_assign)).unwrap().1, Ok(id.peer_id()));
+
+        // Priority traffic: an old peer that re-serialises through its typed
+        // payload drops the new fields and the original signature breaks.
+        // That path does not exist in the live code (every envelope is built
+        // by its origin and signed with the origin's key; transports and the
+        // relay pass the received bytes through untouched), so the rule is:
+        // new fields go only to peers that advertised them.
+        let prio = sign_envelope(&id, env(&id, priority_hello())).to_json();
+        assert_eq!(parse_and_verify(&prio).unwrap().1, Ok(id.peer_id()), "raw pass-through verifies");
+        assert_eq!(
+            parse_and_verify(&reencode_like_old_peer(&prio)).unwrap().1,
+            Err(VerifyError::BadSignature),
+            "typed re-encode by an old peer strips lane/price and breaks the signature"
+        );
+        let assign = sign_envelope(&id, env(&id, Payload::Assign { attempt: 1, lease_ms: 5, voucher: Some(voucher()) })).to_json();
+        assert_eq!(parse_and_verify(&reencode_like_old_peer(&assign)).unwrap().1, Err(VerifyError::BadSignature));
+    }
+
+    #[test]
+    fn peer_table_copies_lane_fields_and_gates_priority() {
+        let id = Identity::generate();
+        let mut table = PeerTable::default();
+        table.observe(&env(&id, priority_hello()), 1);
+        let p = table.get(&id.peer_id()).unwrap();
+        assert_eq!((p.lane, p.price_per_1k), (Lane::Priority, Some(40)));
+        assert_eq!(p.models, ["qwen", "llama"]);
+        assert!(p.sells_priority());
+        let old = Identity::generate();
+        table.observe(&env(&old, free_hello()), 1);
+        let p = table.get(&old.peer_id()).unwrap();
+        assert!(!p.sells_priority());
+        assert_eq!(p.accepted_rails, ["mock"]);
     }
 }

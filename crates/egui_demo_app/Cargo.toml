@@ -33,6 +33,10 @@ swarm-signed = []
 # End-to-end seal user content (swarm/crypto.rs). Implies swarm-signed. Off: wire unchanged
 # (incoming sealed envelopes are still opened).
 swarm-sealed = ["swarm-signed"]
+# Paid Priority lane with mock credits (swarm/billing.rs): vouchers, receipts, two queues.
+# Needs signatures for vouchers and receipts and leases for the Assign handshake.
+# Off: wire types still parse (fields default) and everything is served as Free.
+swarm-paid = ["swarm-leases", "swarm-signed"]
 
 accessibility_inspector = ["dep:accesskit", "dep:accesskit_consumer", "eframe/accesskit"]
 easymark = [] # easymark is off by default, because it a pretty shitty markup language

@@ -4,7 +4,56 @@
 //! The live routing path still uses the current `should_execute`/claim logic
 //! until this is wired into `agent`; the feature keeps old behaviour intact.
 
+use super::proto::Lane;
 use std::collections::HashMap;
+
+/// A session lease lasts this long (the 20 s per-task lease nests inside it).
+pub const SESSION_LEASE_MS: u64 = 300_000;
+/// Cumulative token cap of one session channel.
+pub const SESSION_MAX_TOKENS: u32 = 100_000;
+
+/// A paid session: one channel kept across many tasks so the provider can keep
+/// the model warm. Ends at `expires_ms` or when the tokens run out.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionLease {
+    pub channel_id: String,
+    pub expires_ms: u64,
+    pub tokens_left: u32,
+}
+
+impl SessionLease {
+    pub fn open(channel_id: String, now_ms: u64) -> Self {
+        Self {
+            channel_id,
+            expires_ms: now_ms.saturating_add(SESSION_LEASE_MS),
+            tokens_left: SESSION_MAX_TOKENS,
+        }
+    }
+
+    pub fn is_live(&self, now_ms: u64) -> bool {
+        now_ms < self.expires_ms && self.tokens_left > 0
+    }
+
+    /// Account for tokens served (saturating at zero).
+    pub fn consume(&mut self, tokens: u32) {
+        self.tokens_left = self.tokens_left.saturating_sub(tokens);
+    }
+
+    /// Cumulative tokens used so far on this session channel.
+    pub fn used(&self) -> u32 {
+        SESSION_MAX_TOKENS - self.tokens_left
+    }
+
+    /// Terms for a renewal voucher: `(expires_ms, cumulative max_tokens)`.
+    /// The voucher never outlives the session; the cap stays cumulative so
+    /// receipts keep counting across tasks. `None` once the session is over.
+    pub fn renewal_terms(&self, now_ms: u64, task_lease_ms: u64) -> Option<(u64, u32)> {
+        if !self.is_live(now_ms) {
+            return None;
+        }
+        Some((now_ms.saturating_add(task_lease_ms).min(self.expires_ms), SESSION_MAX_TOKENS))
+    }
+}
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub const DEFAULT_LEASE_MS: u64 = 20_000;
@@ -12,7 +61,7 @@ pub const MAX_ATTEMPTS: u32 = 3;
 /// Load above which a peer declines new work (matches `LOAD_ACCEPT_THRESHOLD`).
 pub const MAX_LOAD: f32 = 0.75;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Offer {
     pub peer: String,
     pub model: String,
@@ -21,9 +70,38 @@ pub struct Offer {
     pub tok_per_s: f32,
     /// Prompt tokens the peer's context can hold.
     pub max_ctx: u32,
+    /// Lanes sold (`Priority` = both). Absent on older peers: `Free`.
+    pub lane: Lane,
+    pub models: Vec<String>,
+    /// Millicredits per 1000 tokens (Priority lane).
+    pub price_per_1k: Option<u32>,
+    /// Empty means "mock only" (the pre-paid default).
+    pub accepted_rails: Vec<String>,
 }
 
 impl Offer {
+    /// May a buyer send a `lane` request to this peer at no more than
+    /// `max_price_per_1k` on `rail`? Free is always fine; Priority needs the
+    /// peer to have advertised it, a price within budget, and the rail.
+    #[cfg_attr(not(feature = "swarm-paid"), allow(dead_code))]
+    pub fn serves(&self, lane: Lane, max_price_per_1k: Option<u32>, rail: &str) -> bool {
+        if lane == Lane::Free {
+            return true;
+        }
+        let rails_ok = if self.accepted_rails.is_empty() {
+            rail == "mock"
+        } else {
+            self.accepted_rails.iter().any(|r| r == rail)
+        };
+        self.lane == Lane::Priority
+            && rails_ok
+            && match (self.price_per_1k, max_price_per_1k) {
+                (Some(p), Some(max)) => p <= max,
+                (Some(_), None) => false,
+                (None, _) => false,
+            }
+    }
+
     pub fn can_take(&self, prompt_tokens: u32) -> bool {
         self.max_ctx >= prompt_tokens && self.load <= MAX_LOAD
     }
@@ -44,6 +122,8 @@ pub struct Assignment {
     /// Window the root granted; renewal extends by this much, not by the
     /// default, so a 60 s test lease is not shortened to 20 s.
     pub lease_ms: u64,
+    /// Paid session this assignment belongs to; `None` for ordinary tasks.
+    pub session: Option<SessionLease>,
 }
 
 impl Assignment {
@@ -128,6 +208,7 @@ impl Plan {
             peer,
             expires_ms: now_ms + lease_ms,
             lease_ms,
+            session: None,
         };
         // Superseding is explicit: the previous attempt is no longer live.
         self.live.insert(task.id.clone(), assignment.clone());
@@ -346,6 +427,7 @@ mod tests {
             load,
             tok_per_s,
             max_ctx,
+            ..Default::default()
         }
     }
 

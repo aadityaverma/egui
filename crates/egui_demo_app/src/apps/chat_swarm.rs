@@ -610,7 +610,7 @@ mod tests {
             path: vec![],
             payload: Payload::Assign {
                 attempt: 2,
-                lease_ms: 1000,
+                lease_ms: 1000, voucher: None,
             },
         };
         s.observe(&env, 1_000);
