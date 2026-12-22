@@ -119,7 +119,41 @@ pub fn parse_and_validate(raw: &str) -> Validated {
         nodes.truncate(MAX_NODES);
         ctx.flag(Issue::TooManyNodes);
     }
+    let names = super::formula::input_names(&nodes);
+    for n in &mut nodes {
+        check_formulas(n, &names, &mut ctx);
+    }
     finish(nodes, ctx.issues)
+}
+
+/// A stat's `formula` survives only if it compiles against the reply's slider and
+/// number names; otherwise it is removed (the stored `value` stays), `bad_formula`.
+/// Inputs are never formulas, so a cycle cannot be written.
+fn check_formulas(n: &mut Node, names: &std::collections::HashSet<String>, ctx: &mut Ctx) {
+    match n {
+        Node::Section { children, .. } => {
+            for c in children {
+                check_formulas(c, names, ctx);
+            }
+        }
+        Node::Stat { formula, .. } if !formula.is_empty() => {
+            if super::formula::compile(formula, &|name| names.contains(name)).is_err() {
+                formula.clear();
+                ctx.flag(Issue::BadFormula);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Text of a shared fixture file. `POCAGI_FIXTURES` (a directory) overrides the
+/// default, the main checkout next to this repo, so a lane can test its own worktree.
+#[cfg(test)]
+pub(crate) fn fixture_text(name: &str) -> String {
+    let dir = std::env::var("POCAGI_FIXTURES").unwrap_or_else(|_| {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../../pocagi/test/fixtures").to_owned()
+    });
+    std::fs::read_to_string(format!("{dir}/{name}")).unwrap_or_else(|e| panic!("{dir}/{name}: {e}"))
 }
 
 /// Orders issues by their code string, the order the contract promises.
@@ -675,11 +709,18 @@ impl Ctx {
                         Trend::Flat
                     }
                 };
+                // Syntax is checked once the whole tree is known (`check_formulas`).
+                let formula = get("formula")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_owned();
                 Node::Stat {
                     label,
                     value,
                     delta,
                     trend,
+                    formula,
                 }
             }
             "kv" => Node::Kv {
@@ -1563,13 +1604,13 @@ mod tests {
 
     #[test]
     fn every_golden_fixture_matches_the_contract() {
-        const FIXTURES: &str =
-            include_str!("../../../../../../pocagi/test/fixtures/ui_nodes_cases.json");
-        let cases: Vec<Value> = serde_json::from_str(FIXTURES).expect("fixtures parse");
-        assert_eq!(
-            cases.len(),
-            60,
-            "the fixture file changed; update this count"
+        let fixtures = fixture_text("ui_nodes_cases.json");
+        let cases: Vec<Value> = serde_json::from_str(&fixtures).expect("fixtures parse");
+        // 60 cases before the formula lane, 74 with it; never fewer than the original 60.
+        assert!(
+            cases.len() >= 60,
+            "the fixture file lost cases ({})",
+            cases.len()
         );
         let mut failures = Vec::new();
         for case in &cases {
@@ -1906,7 +1947,8 @@ mod tests {
                 label: "Users".into(),
                 value: "1.2k".into(),
                 delta: "+12345678901".into(),
-                trend: Trend::Flat
+                trend: Trend::Flat,
+                formula: String::new(),
             }
         );
         assert_eq!(v.issues, vec![Issue::Clamped], "delta is cut silently");

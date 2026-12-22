@@ -9,6 +9,7 @@ pub mod bubbles;
 pub mod cfg_view;
 pub mod changes;
 pub mod charts;
+pub mod formula;
 pub mod gallery;
 pub mod graphs;
 pub mod markdown;

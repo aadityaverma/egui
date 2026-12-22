@@ -4,6 +4,7 @@
 //! Header), plus `egui_extras` tables, the date picker and syntax highlighting.
 
 use super::charts;
+use super::formula;
 use super::graphs::{
     self, CfgData, CfgEdgeKind, CfgViewState, GraphData, GraphLayoutKind, GraphViewState,
 };
@@ -123,10 +124,85 @@ pub enum Interaction {
 
 pub fn show_nodes(ui: &mut Ui, nodes: &mut [NodeInstance]) -> Vec<Interaction> {
     let mut out = Vec::new();
+    // Live slider / number values, by formula name, for `stat` formulas.
+    let env = formula_env(nodes);
     for (i, n) in nodes.iter_mut().enumerate() {
-        ui.push_id(i, |ui| show_one(ui, n, &mut out));
+        ui.push_id(i, |ui| show_one(ui, n, &mut out, &env));
     }
     out
+}
+
+/// Current value of every slider and number, keyed by formula name.
+fn formula_env(nodes: &[NodeInstance]) -> std::collections::HashMap<String, f64> {
+    fn walk<'a>(nodes: &'a [NodeInstance], out: &mut Vec<(&'a str, f64)>) {
+        for n in nodes {
+            match (&n.node, &n.state) {
+                (Node::Slider { label, .. } | Node::Number { label, .. }, NodeState::Num(v)) => {
+                    out.push((label.as_str(), *v));
+                }
+                (Node::Section { .. }, _) => walk(&n.children, out),
+                _ => {}
+            }
+        }
+    }
+    let mut inputs = Vec::new();
+    walk(nodes, &mut inputs);
+    let names = formula::unique_names(inputs.iter().map(|(l, _)| *l));
+    names
+        .into_iter()
+        .zip(inputs)
+        .filter_map(|(name, (_, v))| name.map(|n| (n, v)))
+        .collect()
+}
+
+/// Result of one stat formula for display.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Outcome {
+    Value(f64),
+    Error(formula::FormulaError),
+    /// Does not pass the viewer's checks: show the stored value instead.
+    Rejected,
+}
+
+/// Remembers formula results so nothing is re-evaluated until a formula or one
+/// of its inputs changes (the viewer redraws every frame).
+#[derive(Clone, Default)]
+pub(crate) struct FormulaMemo {
+    map: std::collections::HashMap<u64, Outcome>,
+    /// How many times a formula was actually compiled and run (tests).
+    pub evals: usize,
+}
+
+impl FormulaMemo {
+    pub(crate) fn lookup(
+        &mut self,
+        text: &str,
+        vars: &std::collections::HashMap<String, f64>,
+    ) -> Outcome {
+        use std::hash::{Hash, Hasher};
+        let mut sorted: Vec<(&String, u64)> = vars.iter().map(|(k, v)| (k, v.to_bits())).collect();
+        sorted.sort();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        sorted.hash(&mut h);
+        let key = h.finish();
+        if let Some(o) = self.map.get(&key) {
+            return o.clone();
+        }
+        if self.map.len() >= 512 {
+            self.map.clear();
+        }
+        self.evals += 1;
+        let o = match formula::compile(text, &|n| vars.contains_key(n)) {
+            Err(_) => Outcome::Rejected,
+            Ok(c) => match c.eval(vars) {
+                Ok(v) => Outcome::Value(v),
+                Err(e) => Outcome::Error(e),
+            },
+        };
+        self.map.insert(key, o.clone());
+        o
+    }
 }
 
 fn changed(out: &mut Vec<Interaction>, label: &str, value: impl ToString) {
@@ -136,7 +212,12 @@ fn changed(out: &mut Vec<Interaction>, label: &str, value: impl ToString) {
     });
 }
 
-fn show_one(ui: &mut Ui, n: &mut NodeInstance, out: &mut Vec<Interaction>) {
+fn show_one(
+    ui: &mut Ui,
+    n: &mut NodeInstance,
+    out: &mut Vec<Interaction>,
+    env: &std::collections::HashMap<String, f64>,
+) {
     let NodeInstance {
         node,
         state,
@@ -324,13 +405,38 @@ fn show_one(ui: &mut Ui, n: &mut NodeInstance, out: &mut Vec<Interaction>) {
                 value,
                 delta,
                 trend,
+                formula,
             },
             _,
         ) => {
+            let outcome = (!formula.is_empty()).then(|| {
+                let id = egui::Id::new("ui_nodes_formula_memo");
+                ui.data_mut(|d| d.get_temp_mut_or_default::<FormulaMemo>(id).lookup(formula, env))
+            });
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new(label.as_str()).small().weak());
-                    ui.label(RichText::new(value.as_str()).size(28.0).strong());
+                    match &outcome {
+                        Some(Outcome::Value(v)) => {
+                            ui.label(RichText::new(formula::format_value(*v)).size(28.0).strong());
+                        }
+                        Some(Outcome::Error(e)) => {
+                            ui.label(
+                                RichText::new(e.code())
+                                    .size(28.0)
+                                    .strong()
+                                    .color(ui.visuals().error_fg_color),
+                            );
+                            ui.label(RichText::new(e.reason()).small().weak());
+                        }
+                        Some(Outcome::Rejected) => {
+                            ui.label(RichText::new(value.as_str()).size(28.0).strong());
+                            ui.label(RichText::new("formula not allowed").small().weak());
+                        }
+                        None => {
+                            ui.label(RichText::new(value.as_str()).size(28.0).strong());
+                        }
+                    }
                     if !delta.is_empty() {
                         let (arrow, color) = trend_style(*trend);
                         ui.label(
@@ -411,7 +517,7 @@ fn show_one(ui: &mut Ui, n: &mut NodeInstance, out: &mut Vec<Interaction>) {
                 .default_open(*open)
                 .show(ui, |ui| {
                     for (i, child) in children.iter_mut().enumerate() {
-                        ui.push_id(i, |ui| show_one(ui, child, out));
+                        ui.push_id(i, |ui| show_one(ui, child, out, env));
                     }
                 });
         }
@@ -996,6 +1102,66 @@ mod tests {
             |ui, (nodes, events)| events.extend(show_nodes(ui, nodes)),
             (nodes(json), Vec::new()),
         )
+    }
+
+    const EMI: &str = r#"[{"type":"text","md":"x"},{"type":"slider","label":"Rate","min":0,"max":0.2,"value":0.085},{"type":"slider","label":"Years","min":1,"max":40,"value":20},{"type":"slider","label":"Amount","min":0,"max":10000000,"value":5000000},{"type":"stat","label":"EMI","value":"43,391","delta":"","trend":"flat","formula":"=PMT(rate/12, years*12, -amount)"}]"#;
+
+    #[test]
+    fn a_stat_formula_follows_the_sliders_without_a_model_call() {
+        let mut h = harness(EMI);
+        h.run();
+        h.get_by_label("43,391.16");
+        // Move the Years slider (as a drag would) and redraw.
+        h.state_mut().0[2].state = NodeState::Num(30.0);
+        h.run();
+        h.get_by_label("38,445.67");
+        assert!(h.query_by_label("43,391.16").is_none());
+    }
+
+    #[test]
+    fn formula_errors_show_inline_and_do_not_break_the_reply() {
+        let mut h = harness(
+            r#"[{"type":"text","md":"x"},{"type":"slider","label":"Years","min":0,"max":9,"value":1},{"type":"stat","label":"Per year","value":"-","delta":"","trend":"flat","formula":"=10/years"},{"type":"badge","label":"Still here","color":"blue"}]"#,
+        );
+        h.run();
+        h.get_by_label("10");
+        h.state_mut().0[1].state = NodeState::Num(0.0);
+        h.run();
+        h.get_by_label("#DIV/0!");
+        h.get_by_label("division by zero");
+        h.get_by_label("Still here");
+    }
+
+    #[test]
+    fn a_hand_built_bad_formula_shows_the_stored_value() {
+        let mut inst = nodes(r#"[{"type":"text","md":"x"},{"type":"stat","label":"S","value":"7","delta":"","trend":"flat"}]"#);
+        if let Node::Stat { formula, .. } = &mut inst[1].node {
+            *formula = "=NOW()".into();
+        }
+        let mut h = Harness::new_ui_state(
+            |ui, nodes: &mut Vec<NodeInstance>| {
+                show_nodes(ui, nodes);
+            },
+            inst,
+        );
+        h.run();
+        h.get_by_label("7");
+        h.get_by_label("formula not allowed");
+    }
+
+    #[test]
+    fn formulas_are_not_re_evaluated_until_an_input_changes() {
+        let vars: std::collections::HashMap<String, f64> =
+            [("rate".to_owned(), 2.0)].into_iter().collect();
+        let mut memo = FormulaMemo::default();
+        for _ in 0..100 {
+            assert_eq!(memo.lookup("=rate*3", &vars), Outcome::Value(6.0));
+        }
+        assert_eq!(memo.evals, 1, "100 frames, one evaluation");
+        let vars: std::collections::HashMap<String, f64> =
+            [("rate".to_owned(), 3.0)].into_iter().collect();
+        assert_eq!(memo.lookup("=rate*3", &vars), Outcome::Value(9.0));
+        assert_eq!(memo.evals, 2);
     }
 
     #[test]

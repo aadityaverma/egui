@@ -260,6 +260,10 @@ pub enum Node {
         value: String,
         delta: String,
         trend: Trend,
+        /// Optional `=PMT(rate/12, years*12, -amount)` over slider / number labels
+        /// (see `formula.rs`). Empty when absent; `value` stays as the last result.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        formula: String,
     },
     Kv {
         items: Vec<KvItem>,
@@ -402,6 +406,7 @@ pub enum Issue {
     TooManyNodes,
     Duplicate,
     BadValue,
+    BadFormula,
 }
 
 impl Issue {
@@ -421,6 +426,7 @@ impl Issue {
             Self::TooManyNodes => "too_many_nodes",
             Self::Duplicate => "duplicate",
             Self::BadValue => "bad_value",
+            Self::BadFormula => "bad_formula",
         }
     }
 }
