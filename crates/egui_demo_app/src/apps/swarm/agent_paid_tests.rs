@@ -579,3 +579,235 @@ fn closing_the_root_settles_both_sides_and_frees_the_slot() {
     assert_eq!(net.nodes[0].wallet.spent_mc, net.nodes[1].wallet.earned_mc);
     assert_eq!(net.nodes[0].wallet.balance_mc + net.nodes[0].wallet.spent_mc, START_MC);
 }
+
+// ------------------------------------------------------------------ reputation and spot checks
+
+use crate::apps::swarm::reputation::{self, NEW_SCORE};
+
+/// buyer (0), Priority sellers (1: first, 2: second). Both sell at `PRICE`.
+fn two_sellers(a: Vec<String>, b: Vec<String>) -> Net {
+    let mut buyer = Node::new("buyer", vec![], true);
+    buyer.agent.set_buy(buyer_terms(false));
+    let mut pa = Node::new("sellerA", a, true);
+    pa.agent.set_sell(Some(PRICE));
+    let mut pb = Node::new("sellerB", b, true);
+    pb.agent.set_sell(Some(PRICE));
+    let mut net = Net::new(vec![buyer, pa, pb]);
+    net.hellos();
+    let n = &mut net.nodes[0];
+    let _ = pump_wallet(&mut n.agent, &mut n.wallet);
+    net
+}
+
+fn assigned_to(net: &Net, task_prefix: &str) -> Vec<String> {
+    net.of_kind(Kind::Assign).iter().filter(|a| a.task_id.starts_with(task_prefix)).filter_map(|a| a.target.clone()).collect()
+}
+
+#[test]
+fn an_honest_priority_answer_raises_the_providers_score_and_the_buyers_standing() {
+    let mut net = three(vec![long_text(400)]);
+    net.nodes[1].mdl.per_poll = 4;
+    let prov = net.nodes[1].id();
+    let buyer = net.nodes[0].id();
+    assert!(net.nodes[0].agent.paid.rep.is_new(&prov));
+    assert_eq!(net.nodes[0].agent.paid_view().reputation_label(&prov), "new provider");
+    net.submit(0, "write something");
+    net.run(6_000, 50);
+    let rep = &net.nodes[0].agent.paid.rep;
+    assert_eq!(rep.obs(&prov), 1);
+    assert!(rep.score(&prov, net.now) > NEW_SCORE, "{}", rep.score(&prov, net.now));
+    assert!(net.nodes[0].agent.paid_view().reputation_label(&prov).starts_with("score "));
+    assert_eq!(net.nodes[0].agent.paid.spot_started, 0, "no spot check at rate 0 draw");
+    // the provider saw the buyer honour its receipts
+    let prep = &net.nodes[1].agent.paid.rep;
+    assert!(prep.rows(net.now).iter().any(|r| r.peer == buyer && r.buyer_ratio > 0.5));
+    // the snapshot carries it as `rep` lines
+    assert!(net.nodes[0].agent.paid_view().links.iter().any(|l| l.starts_with("rep ") && l.contains(&prov)));
+}
+
+#[test]
+fn a_provider_that_streams_garbage_is_stopped_unpaid_and_scored_down() {
+    let mut net = three(vec![long_text(1000)]);
+    net.nodes[1].agent.set_test_garbage(true);
+    net.nodes[1].mdl.per_poll = 8;
+    let prov = net.nodes[1].id();
+    net.submit(0, "write something long");
+    net.run(6_000, 50);
+    assert!(net.of_kind(Kind::Receipt).is_empty(), "nothing is paid for symbol soup");
+    assert!(net.of_kind(Kind::PayStop).iter().any(|e| matches!(&e.payload, Payload::PayStop { reason: PayStopReason::Invalid, .. }) && e.origin == net.nodes[0].id()));
+    assert_eq!(net.nodes[0].wallet.spent_mc, 0);
+    let rep = &net.nodes[0].agent.paid.rep;
+    assert_eq!(rep.obs(&prov), 1);
+    assert!(rep.score(&prov, net.now) < NEW_SCORE, "{}", rep.score(&prov, net.now));
+}
+
+#[test]
+fn after_a_bad_answer_the_next_priority_offer_goes_to_the_honest_provider() {
+    // seller A streams garbage and is the only seller at first; B joins afterwards
+    let mut net = two_sellers(vec![long_text(1000)], vec![long_text(400)]);
+    net.nodes[2].agent.set_sell(None);
+    net.run(6_000, 500); // B's Hello now says Free
+    net.nodes[1].agent.set_test_garbage(true);
+    net.nodes[1].mdl.per_poll = 8;
+    let (a, b) = (net.nodes[1].id(), net.nodes[2].id());
+    let r1 = net.submit(0, "first");
+    net.run(6_000, 50);
+    assert_eq!(assigned_to(&net, &r1), vec![a.clone()], "the only Priority seller took it");
+    assert!(net.nodes[0].agent.paid.rep.score(&a, net.now) < NEW_SCORE);
+    assert!(!net.nodes[0].agent.paid.rep.provider_refused(&a, net.now), "one bad answer is below the observation minimum");
+
+    // B starts selling; A is still eligible (not yet below the floor) but ranks lower
+    net.nodes[2].agent.set_sell(Some(PRICE));
+    net.nodes[2].mdl.per_poll = 8;
+    net.run(6_000, 500);
+    let r2 = net.submit(0, "second");
+    net.run(8_000, 50);
+    let offers: Vec<_> = net.of_kind(Kind::Offer).into_iter().filter(|o| o.task_id == r2).collect();
+    assert!(!offers.is_empty());
+    assert!(offers.iter().all(|o| o.target.as_deref() == Some(b.as_str())), "ranked: only the better-scored seller is offered the task");
+    assert_eq!(assigned_to(&net, &r2), vec![b.clone()]);
+    assert!(net.nodes[2].wallet.earned_mc > 0, "the honest provider was paid");
+    assert!(net.nodes[0].agent.paid.rep.score(&b, net.now) > net.nodes[0].agent.paid.rep.score(&a, net.now));
+}
+
+#[test]
+fn known_good_provider_outranks_an_unknown_and_a_bad_one() {
+    let mut net = two_sellers(vec!["ok from a".into()], vec!["ok from b".into()]);
+    let (a, b) = (net.nodes[1].id(), net.nodes[2].id());
+    for _ in 0..4 {
+        net.nodes[0].agent.paid.rep.record_validation(&b, true, 1.0, 0);
+    }
+    net.nodes[0].agent.paid.rep.record_validation(&a, false, 1.0, 0);
+    let r = net.submit(0, "who answers");
+    net.run(3_000, 50);
+    assert_eq!(assigned_to(&net, &r), vec![b.clone()]);
+    assert!(net.closed(0, &r));
+}
+
+#[test]
+fn providers_below_the_floor_are_not_offered_priority_and_the_buyer_falls_back_to_free() {
+    let mut net = three(vec!["a free answer".into()]);
+    let prov = net.nodes[1].id();
+    for _ in 0..3 {
+        net.nodes[0].agent.paid.rep.record_validation(&prov, false, 1.0, 0);
+    }
+    assert!(net.nodes[0].agent.paid.rep.provider_refused(&prov, 0));
+    let root = net.submit(0, "anything");
+    net.run(4_000, 50);
+    assert!(net.of_kind(Kind::Offer).iter().all(|o| matches!(&o.payload, Payload::Offer { lane: Lane::Free, .. })), "no Priority offer to a refused provider");
+    assert!(net.closed(0, &root));
+    assert_eq!(net.nodes[0].wallet.spent_mc, 0, "and nothing is charged");
+}
+
+#[test]
+fn a_provider_refuses_priority_from_a_buyer_that_stiffed_it_repeatedly() {
+    let mut net = three(vec!["fine".into()]);
+    let buyer = net.nodes[0].id();
+    for _ in 0..3 {
+        net.nodes[1].agent.paid.rep.record_buyer(&buyer, false, 0);
+    }
+    net.submit(0, "please");
+    net.run(2_000, 50);
+    assert!(net.of_kind(Kind::Reject).iter().any(|e| e.origin == net.nodes[1].id() && matches!(&e.payload, Payload::Reject { reason: RejectReason::RateLimited, .. })));
+    assert_eq!(net.nodes[0].wallet.spent_mc, 0);
+    assert_eq!(net.nodes[1].wallet.earned_mc, 0);
+}
+
+#[test]
+fn a_late_receipt_halt_counts_against_the_buyer() {
+    let mut net = three(vec![long_text(1000)]);
+    net.nodes[1].mdl.per_poll = 4;
+    let buyer = net.nodes[0].id();
+    // the buyer's receipts never arrive
+    net.filter = Box::new(|e| if e.kind == Kind::Receipt { None } else { Some(e.clone()) });
+    net.submit(0, "long");
+    net.run(RECEIPT_TIMEOUT_MS + 3_000, 50);
+    let row = net.nodes[1].agent.paid.rep.rows(net.now).into_iter().find(|r| r.peer == buyer).expect("buyer row");
+    assert!(row.buyer_ratio < 0.5, "{}", row.buyer_ratio);
+}
+
+#[test]
+fn spot_check_asks_a_second_peer_and_agreement_raises_the_score() {
+    let said = "The budget for the Goa trip is 42000 rupees, covering flights, a hotel for three nights and local transport.";
+    let mut net = three(vec![said.into()]);
+    net.nodes[2].mdl = Gen::new(vec!["Expect about 42000 rupees for the Goa trip: flights, three hotel nights and local transport.".into()]);
+    net.nodes[0].agent.paid.spot_rate_bp = 10_000; // every turn (the public setter caps at 10%)
+    let (prov, free) = (net.nodes[1].id(), net.nodes[2].id());
+    let root = net.submit(0, "plan the Goa trip budget");
+    net.run(8_000, 50);
+    assert!(net.closed(0, &root));
+    assert_eq!(net.nodes[0].agent.paid.spot_started, 1);
+    let shadow: Vec<_> = net.of_kind(Kind::Offer).into_iter().filter(|o| o.task_id.contains("~spot")).collect();
+    assert!(!shadow.is_empty());
+    assert!(shadow.iter().all(|o| o.target.as_deref() == Some(free.as_str()) && matches!(&o.payload, Payload::Offer { lane: Lane::Free, .. })), "a Free offer to the one other peer");
+    assert!(net.of_kind(Kind::Assign).iter().filter(|a| a.task_id.contains("~spot")).all(|a| matches!(&a.payload, Payload::Assign { voucher: None, .. })));
+    let paid = &net.nodes[0].agent.paid;
+    assert_eq!((paid.spot_agreed, paid.spot_mismatched), (1, 0));
+    assert!(paid.spots.is_empty(), "the shadow task is cleaned up");
+    assert!(!net.nodes[0].agent.pending.contains_key(&format!("{root}~spot1")));
+    // validator pass + spot agreement
+    let v = net.nodes[0].agent.paid.rep.view(&prov, net.now).unwrap();
+    assert_eq!((v.pass as u32, v.spot_ok as u32, v.spot_bad as u32), (1, 1, 0));
+}
+
+#[test]
+fn spot_check_mismatch_lowers_the_primarys_score_and_never_reaches_the_ui() {
+    let mut net = three(vec!["The budget for the Goa trip is 42000 rupees, covering flights, a hotel and transport.".into()]);
+    net.nodes[2].mdl = Gen::new(vec!["Photosynthesis converts sunlight, water and carbon dioxide into glucose and oxygen.".into()]);
+    net.nodes[0].agent.paid.spot_rate_bp = 10_000;
+    let prov = net.nodes[1].id();
+    // run by hand so the UI actions can be inspected
+    let now = net.now;
+    let acts = net.nodes[0].agent.submit("plan the Goa trip budget".into(), None, now);
+    set_root_quorum(&mut net.nodes[0].agent, 1);
+    let mut shown = Vec::new();
+    let mut all = acts;
+    for _ in 0..200 {
+        net.deliver(std::mem::take(&mut all));
+        net.now += 50;
+        let (n, now) = (&mut net.nodes[0], net.now);
+        let a = n.agent.tick(&mut n.mdl, now);
+        shown.extend(a.iter().filter_map(|x| match x {
+            Action::Show { root_id, .. } | Action::Partial { root_id, .. } => Some(root_id.clone()),
+            _ => None,
+        }));
+        all.extend(a);
+        for i in 1..3 {
+            let (n, now) = (&mut net.nodes[i], net.now);
+            all.extend(n.agent.tick(&mut n.mdl, now));
+        }
+    }
+    let paid = &net.nodes[0].agent.paid;
+    assert_eq!((paid.spot_agreed, paid.spot_mismatched), (0, 1));
+    assert!(paid.rep.view(&prov, net.now).unwrap().spot_bad >= 1.0);
+    assert!(shown.iter().all(|r| !r.contains("~spot")), "the shadow answer is never shown: {shown:?}");
+}
+
+#[test]
+fn spot_checks_are_off_at_rate_zero_and_capped_at_ten_percent() {
+    let mut net = three(vec!["one".into(), "two".into()]);
+    net.nodes[0].agent.set_spot_rate_bp(0);
+    net.submit(0, "a");
+    net.run(3_000, 50);
+    assert_eq!(net.nodes[0].agent.paid.spot_started, 0);
+    net.nodes[0].agent.set_spot_rate_bp(5_000);
+    assert_eq!(net.nodes[0].agent.paid.spot_rate_bp, reputation::SPOT_RATE_BP_MAX);
+    assert_eq!(Agent::new("p".into(), "n".into(), "m".into()).paid.spot_rate_bp, reputation::SPOT_RATE_BP_DEFAULT);
+}
+
+#[test]
+fn reputation_persists_through_json() {
+    let mut net = three(vec![long_text(400)]);
+    net.nodes[1].mdl.per_poll = 4;
+    let prov = net.nodes[1].id();
+    net.submit(0, "x");
+    net.run(6_000, 50);
+    let json = net.nodes[0].agent.paid.rep.to_json();
+    let mut probe = Node::new("probe", vec![], true);
+    assert!(probe.agent.take_reputation_json().is_none(), "nothing changed yet");
+    probe.agent.load_reputation_json(&json);
+    assert!(probe.agent.take_reputation_json().is_some(), "a load marks it for saving");
+    let mut fresh = Node::new("fresh", vec![], true);
+    fresh.agent.load_reputation_json(&json);
+    assert_eq!(fresh.agent.paid.rep.obs(&prov), 1);
+}

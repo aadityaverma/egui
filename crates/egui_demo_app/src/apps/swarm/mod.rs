@@ -12,6 +12,8 @@ pub mod agent;
 pub mod billing;
 #[cfg(feature = "swarm-paid")]
 pub mod paid;
+#[cfg(feature = "swarm-paid")]
+pub mod reputation;
 pub mod context;
 pub mod crypto;
 pub mod docs_remote;
