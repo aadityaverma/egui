@@ -41,6 +41,9 @@ pub mod js {
         pub fn answer_peer(json: &str) -> Result<js_sys::Promise, JsValue>;
         #[wasm_bindgen(js_namespace = pocagiDocs, catch, js_name = peerLog)]
         pub fn peer_log() -> Result<js_sys::Promise, JsValue>;
+        /// Audit a spreadsheet: `{findings: [...]}` (pocagi `src/docs/formula/audit.js`).
+        #[wasm_bindgen(js_namespace = pocagiDocs, catch)]
+        pub fn audit(id: &str) -> Result<js_sys::Promise, JsValue>;
     }
 
     /// Await a bridge promise that resolves to a string (JSON or an id).
@@ -141,6 +144,31 @@ pub struct FileStatus {
     pub document: Option<DocumentInfo>,
     #[serde(default)]
     pub semantic: bool,
+}
+
+/// One audit finding (`audit(id)`): a formula or structure problem found in a workbook.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct Finding {
+    /// circular | external-link | ref-error | hard-coded | pattern-break | total-range | hidden | truncated
+    #[serde(default)]
+    pub check: String,
+    /// error | warning | info
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub sheet: String,
+    #[serde(default)]
+    pub cells: Vec<String>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub evidence: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct AuditReport {
+    #[serde(default)]
+    pub findings: Vec<Finding>,
 }
 
 /// What a citation chip points at.

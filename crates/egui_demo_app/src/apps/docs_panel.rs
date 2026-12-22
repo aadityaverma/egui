@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use super::docs_bridge::{FileStatus, Flags, PeerLogEntry, Source};
+use super::docs_bridge::{AuditReport, FileStatus, Finding, Flags, PeerLogEntry, Source};
 use super::docs_chat::{clean_block, clean_line};
 
 /// Poll period while any file is still being processed.
@@ -293,6 +293,125 @@ pub fn name_request(id: &str, name: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Audit
+// ---------------------------------------------------------------------------
+
+/// The checks the audit runs (pocagi `formula/audit.js` `CHECKS`), with plain-English names.
+pub const AUDIT_CHECKS: &[(&str, &str)] = &[
+    ("circular", "circular references"),
+    ("external-link", "links to other files"),
+    ("ref-error", "broken references (#REF!, #DIV/0!)"),
+    ("hard-coded", "numbers typed over formulas"),
+    ("pattern-break", "formulas that differ from their neighbours"),
+    ("total-range", "totals that miss rows"),
+    ("hidden", "hidden sheets, rows and columns"),
+];
+
+/// "No problems found" text: names the checks that ran.
+pub fn checks_ran_text() -> String {
+    let names: Vec<&str> = AUDIT_CHECKS.iter().map(|(_, n)| *n).collect();
+    format!("Checked for {}.", names.join(", "))
+}
+
+pub fn parse_audit(json: &str) -> Result<Vec<Finding>, String> {
+    serde_json::from_str::<AuditReport>(json).map(|r| r.findings).map_err(|e| format!("bad audit result: {e}"))
+}
+
+fn severity_rank(s: &str) -> usize {
+    match s {
+        "error" => 0,
+        "warning" => 1,
+        _ => 2,
+    }
+}
+
+pub fn severity_label(s: &str) -> &'static str {
+    match s {
+        "error" => "Errors",
+        "warning" => "Warnings",
+        _ => "Notes",
+    }
+}
+
+/// Findings grouped by severity, errors first; order inside a group is kept (the worker already sorts by check).
+/// Unknown severities count as notes. Empty groups are left out.
+pub fn group_findings(findings: &[Finding]) -> Vec<(&'static str, Vec<&Finding>)> {
+    let mut groups: Vec<(&'static str, Vec<&Finding>)> = vec![("error", vec![]), ("warning", vec![]), ("info", vec![])];
+    for f in findings {
+        groups[severity_rank(&f.severity)].1.push(f);
+    }
+    groups.retain(|(_, v)| !v.is_empty());
+    groups
+}
+
+/// "2 errors · 1 warning · 3 notes" (non-zero parts only), or "no problems".
+pub fn audit_counts_text(findings: &[Finding]) -> String {
+    let n = |rank: usize| findings.iter().filter(|f| severity_rank(&f.severity) == rank).count();
+    let plural = |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+    let mut parts = vec![];
+    if n(0) > 0 {
+        parts.push(plural(n(0), "error", "errors"));
+    }
+    if n(1) > 0 {
+        parts.push(plural(n(1), "warning", "warnings"));
+    }
+    if n(2) > 0 {
+        parts.push(plural(n(2), "note", "notes"));
+    }
+    if parts.is_empty() {
+        "no problems".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Where a finding lives: `Sheet!A1, A2, A3 (+N more)`; the first cells only.
+pub fn finding_where(f: &Finding) -> String {
+    let no_sheet = f.sheet.is_empty() || f.sheet == "(workbook)";
+    if f.cells.is_empty() {
+        return if no_sheet { String::new() } else { f.sheet.clone() };
+    }
+    let shown: Vec<&str> = f.cells.iter().take(3).map(String::as_str).collect();
+    let total = f.evidence.get("totalCells").and_then(|v| v.as_u64()).unwrap_or(f.cells.len() as u64) as usize;
+    let more = total.saturating_sub(shown.len());
+    let list = shown.join(", ");
+    let mut s = if no_sheet { list } else { format!("{}!{}", f.sheet, list) };
+    if more > 0 {
+        s.push_str(&format!(" (+{more} more)"));
+    }
+    s
+}
+
+/// A sheet name as written in a reference (quoted unless it is letters, digits and `_`).
+fn quote_sheet(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+}
+
+/// The citation-style source for a finding: opens the workbook at its first cell (or just its sheet).
+pub fn finding_source(file: &str, name: &str, f: &Finding) -> Source {
+    let r#ref = if f.sheet.is_empty() || f.sheet == "(workbook)" {
+        f.cells.first().cloned()
+    } else {
+        match f.cells.first() {
+            Some(c) => Some(format!("{}!{}", quote_sheet(&f.sheet), c)),
+            None => Some(format!("{}!", quote_sheet(&f.sheet))),
+        }
+    };
+    Source { file: file.to_owned(), name: name.to_owned(), r#ref, ..Default::default() }
+}
+
+/// Per-file audit state: running, then the findings or an error.
+#[derive(Clone, Debug, Default)]
+pub struct AuditState {
+    pub running: bool,
+    pub result: Option<Result<Vec<Finding>, String>>,
+}
+
+// ---------------------------------------------------------------------------
 // Preview data (`Preview` in api.js)
 // ---------------------------------------------------------------------------
 
@@ -409,6 +528,8 @@ pub enum Call {
     Preview { seq: u64, json: String },
     /// The requests peers made to this browser (`peerLog()`).
     PeerLog,
+    /// Audit a spreadsheet (`audit(id)`).
+    Audit(String),
 }
 
 /// One line of the "Requests answered" list. The question is peer-supplied text: shown flat and clipped.
@@ -469,6 +590,7 @@ struct State {
     preview: PreviewState,
     peer_log: Vec<PeerLogEntry>,
     log_due_at: f64,
+    audits: std::collections::HashMap<String, AuditState>,
 }
 
 impl State {
@@ -499,6 +621,16 @@ impl State {
             self.queue.retain(|c| !matches!(c, Call::Preview { .. }));
         }
         self.queue.push_back(call);
+    }
+
+    /// Start an audit; a re-run replaces the earlier result once it finishes.
+    fn start_audit(&mut self, id: &str) {
+        let a = self.audits.entry(id.to_owned()).or_default();
+        if a.running {
+            return;
+        }
+        a.running = true;
+        self.enqueue(Call::Audit(id.to_owned()));
     }
 
     fn pending_mutation(&self) -> bool {
@@ -548,6 +680,13 @@ impl State {
                 }
             }
             (Call::PeerLog, Err(_)) => {}
+            (Call::Audit(id), res) => {
+                let a = self.audits.entry(id.clone()).or_default();
+                a.running = false;
+                a.result = Some(res.and_then(|j| parse_audit(&j)));
+                // The findings also became issues on the file: refresh the list soon.
+                self.list_due_at = 0.0;
+            }
             (_, Err(e)) => self.error = Some(e),
             (_, Ok(_)) => {
                 self.error = None;
@@ -807,6 +946,10 @@ impl DocsPanel {
                     }
                 });
         }
+        let mut open_finding: Option<Source> = None;
+        if is_ready(f) && f.workbook.is_some() {
+            open_finding = self.audit_section(ui, f);
+        }
         // Switches.
         let mut flags = f.flags.clone();
         let mut changed = false;
@@ -850,6 +993,65 @@ impl DocsPanel {
         if open_preview {
             self.open_source(&Source { file: f.id.clone(), name: f.name.clone(), ..Default::default() });
         }
+        if let Some(src) = open_finding {
+            self.open_source(&src);
+        }
+    }
+
+    /// The "Audit" button and its findings; returns the finding the user clicked, to open in the preview.
+    fn audit_section(&mut self, ui: &mut egui::Ui, f: &FileStatus) -> Option<Source> {
+        let st = self.state.borrow().audits.get(&f.id).cloned().unwrap_or_default();
+        let mut clicked = None;
+        ui.horizontal(|ui| {
+            let label = if st.result.is_some() { "Audit again" } else { "Audit" };
+            let b = ui.add_enabled(!st.running, egui::Button::new(label).small());
+            if b.on_hover_text("Look for broken totals, typed-over formulas, circular references and more").clicked() {
+                self.state.borrow_mut().start_audit(&f.id);
+            }
+            if st.running {
+                ui.spinner();
+                ui.weak("auditing…");
+            }
+        });
+        let (warn, err) = (ui.visuals().warn_fg_color, ui.visuals().error_fg_color);
+        match &st.result {
+            Some(Err(e)) => {
+                ui.colored_label(err, clean_line(e, 200));
+            }
+            Some(Ok(findings)) if findings.is_empty() => {
+                ui.colored_label(egui::Color32::from_rgb(80, 170, 100), "No problems found");
+                ui.weak(checks_ran_text());
+            }
+            Some(Ok(findings)) => {
+                ui.strong(format!("Audit: {}", audit_counts_text(findings)));
+                for (sev, group) in group_findings(findings) {
+                    let color = match sev {
+                        "error" => err,
+                        "warning" => warn,
+                        _ => ui.visuals().weak_text_color(),
+                    };
+                    egui::CollapsingHeader::new(egui::RichText::new(format!("{} ({})", severity_label(sev), group.len())).color(color))
+                        .id_salt(("docs_audit", &f.id, sev))
+                        .default_open(sev != "info")
+                        .show(ui, |ui| {
+                            for (i, fd) in group.iter().enumerate() {
+                                ui.push_id(i, |ui| {
+                                    let r = ui.add(egui::Label::new(clean_line(&fd.message, 300)).sense(egui::Sense::click()));
+                                    let at = finding_where(fd);
+                                    if !at.is_empty() {
+                                        ui.weak(clean_line(&at, 120));
+                                    }
+                                    if r.on_hover_text("Open the sheet at this cell").clicked() {
+                                        clicked = Some(finding_source(&f.id, &f.name, fd));
+                                    }
+                                });
+                            }
+                        });
+                }
+            }
+            None => {}
+        }
+        clicked
     }
 
     fn preview_window(&mut self, ctx: &egui::Context) {
@@ -1024,6 +1226,7 @@ async fn execute(call: &Call) -> Result<String, String> {
         }
         Call::Preview { json, .. } => js::text(js::preview(json)).await,
         Call::PeerLog => js::text(js::peer_log()).await,
+        Call::Audit(id) => js::text(js::audit(id)).await,
     }
 }
 
@@ -1309,5 +1512,78 @@ mod tests {
         assert!(t.chars().count() <= PREVIEW_CELL_CHARS);
         let w = PCell { w: Some("\u{200b}1,234\u{0}".into()), ..Default::default() };
         assert_eq!(cell_text(&w), "1,234 ");
+    }
+
+    fn finding(check: &str, sev: &str, sheet: &str, cells: &[&str]) -> Finding {
+        Finding { check: check.into(), severity: sev.into(), sheet: sheet.into(), cells: cells.iter().map(|c| c.to_string()).collect(), message: format!("{check} problem"), evidence: serde_json::Value::Null }
+    }
+
+    #[test]
+    fn audit_json_parses_and_ignores_new_fields() {
+        let j = r#"{"findings":[{"check":"total-range","severity":"error","sheet":"Q 2","cells":["B10"],"message":"Total skips B9","evidence":{"totalCells":4},"extra":1}]}"#;
+        let v = parse_audit(j).unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].evidence["totalCells"], 4);
+        assert!(parse_audit("{}").unwrap().is_empty());
+        assert!(parse_audit("nope").is_err());
+    }
+
+    #[test]
+    fn findings_group_errors_first_and_keep_order() {
+        let v = vec![
+            finding("hidden", "info", "S", &[]),
+            finding("pattern-break", "warning", "S", &["C3"]),
+            finding("circular", "error", "S", &["A1"]),
+            finding("ref-error", "error", "S", &["A2"]),
+            finding("x", "weird", "S", &[]),
+        ];
+        let g = group_findings(&v);
+        assert_eq!(g.iter().map(|(s, l)| (*s, l.len())).collect::<Vec<_>>(), vec![("error", 2), ("warning", 1), ("info", 2)]);
+        assert_eq!(g[0].1[0].check, "circular");
+        assert_eq!(audit_counts_text(&v), "2 errors · 1 warning · 2 notes");
+        assert_eq!(audit_counts_text(&[]), "no problems");
+        assert!(group_findings(&[]).is_empty());
+    }
+
+    #[test]
+    fn finding_locations_and_preview_requests() {
+        let mut f = finding("total-range", "error", "Q 2", &["B10", "B11", "B12", "B13"]);
+        f.evidence = serde_json::json!({"totalCells": 6});
+        assert_eq!(finding_where(&f), "Q 2!B10, B11, B12 (+3 more)");
+        assert_eq!(finding_where(&finding("hidden", "info", "Data", &[])), "Data");
+        assert_eq!(finding_where(&finding("truncated", "info", "(workbook)", &[])), "");
+
+        let src = finding_source("id1", "a.xlsx", &f);
+        assert_eq!(src.r#ref.as_deref(), Some("'Q 2'!B10"));
+        // the same machinery as a citation: highlight and sheet are set, a grid preview is queued
+        let mut st = State::default();
+        st.files.push(file("id1", "ready"));
+        st.open_source(&src);
+        assert_eq!(st.preview.sheet.as_deref(), Some("Q 2"));
+        assert_eq!(st.preview.highlight, Some(CellRange { c0: 1, r0: 9, c1: 1, r1: 9 }));
+        assert_eq!(finding_source("i", "n", &finding("hidden", "info", "Data", &[])).r#ref.as_deref(), Some("Data!"));
+        assert_eq!(finding_source("i", "n", &finding("circular", "error", "It's", &["A1"])).r#ref.as_deref(), Some("'It''s'!A1"));
+    }
+
+    #[test]
+    fn audit_runs_once_and_a_rerun_replaces_results() {
+        let mut st = State::default();
+        st.start_audit("a");
+        st.start_audit("a"); // already running: not queued twice
+        assert_eq!(st.queue.iter().filter(|c| matches!(c, Call::Audit(_))).count(), 1);
+        let call = st.queue.pop_front().unwrap();
+        st.finish(&call, Ok(r#"{"findings":[{"check":"circular","severity":"error","sheet":"S","cells":["A1"],"message":"m"}]}"#.into()), 0.0);
+        assert!(!st.audits["a"].running);
+        assert_eq!(st.audits["a"].result.as_ref().unwrap().as_ref().unwrap().len(), 1);
+        assert_eq!(st.list_due_at, 0.0, "refresh the list so merged issues show");
+        st.start_audit("a");
+        let call = st.queue.pop_front().unwrap();
+        st.finish(&call, Ok(r#"{"findings":[]}"#.into()), 0.0);
+        assert!(st.audits["a"].result.as_ref().unwrap().as_ref().unwrap().is_empty());
+        st.start_audit("a");
+        let call = st.queue.pop_front().unwrap();
+        st.finish(&call, Err("Only spreadsheets can be audited.".into()), 0.0);
+        assert!(st.audits["a"].result.as_ref().unwrap().is_err());
+        assert!(checks_ran_text().contains("circular references"));
     }
 }
