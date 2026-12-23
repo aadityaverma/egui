@@ -68,7 +68,9 @@ pub fn describe(e: &BridgeError, secrets: &[&str]) -> String {
             Some(ms) => format!("Rate limited. Try again in {}.", wait_text(ms)),
             None => "Rate limited. Wait a moment, then try again.".to_owned(),
         }),
-        Some("auth_failed") => detail("The API key was not accepted. Check it in the model picker."),
+        Some("auth_failed") => {
+            detail("The API key was not accepted. Check it in the model picker.")
+        }
         Some("transient" | "timeout") => detail("Temporary problem. Try again."),
         Some("permanent" | "schema_invalid") => detail("The request cannot be completed."),
         Some("blocked") => detail("Blocked."),

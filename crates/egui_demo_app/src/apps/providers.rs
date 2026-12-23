@@ -57,7 +57,11 @@ impl Serialize for SecretKey {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct as _;
         let mut st = s.serialize_struct("SecretKey", 2)?;
-        let kept = if self.remember { self.value.as_str() } else { "" };
+        let kept = if self.remember {
+            self.value.as_str()
+        } else {
+            ""
+        };
         st.serialize_field("value", kept)?;
         st.serialize_field("remember", &self.remember)?;
         st.end()
@@ -66,7 +70,11 @@ impl Serialize for SecretKey {
 
 impl std::fmt::Debug for SecretKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = if self.value.is_empty() { "empty" } else { "hidden" };
+        let state = if self.value.is_empty() {
+            "empty"
+        } else {
+            "hidden"
+        };
         write!(f, "SecretKey({state}, remember: {})", self.remember)
     }
 }
@@ -478,7 +486,9 @@ fn slot_ui(ui: &mut egui::Ui, p: &mut ProviderSettings, kind: ProviderKind) {
             ui.checkbox(&mut slot.first_model, "Use the server's first model");
         }
         ui.checkbox(&mut slot.key.remember, "Remember on this device")
-            .on_hover_text("Off: the key is forgotten when the page closes. On: it is saved in this browser.");
+            .on_hover_text(
+                "Off: the key is forgotten when the page closes. On: it is saved in this browser.",
+            );
     });
 }
 
@@ -624,7 +634,11 @@ mod tests {
         ] {
             assert!(is_loopback(url) && !is_cloud(url), "{url}");
         }
-        for url in ["http://192.168.1.4:8080", "http://box.local", "http://[fd00::1]"] {
+        for url in [
+            "http://192.168.1.4:8080",
+            "http://box.local",
+            "http://[fd00::1]",
+        ] {
             assert!(!is_loopback(url) && !is_cloud(url), "{url}");
         }
         for url in [
@@ -664,7 +678,10 @@ mod tests {
         assert_eq!(v["baseUrl"], LFM3_URL);
         assert_eq!(v["allowCloud"], false);
         assert!(v.get("apiKey").is_none(), "no other provider's key");
-        assert!(v.get("fallback").is_none(), "no cloud fallback without consent");
+        assert!(
+            v.get("fallback").is_none(),
+            "no cloud fallback without consent"
+        );
         assert!(p.stays_on_computer());
 
         p.allow_cloud = true;

@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Shown next to the toggle.
-pub const WHAT_IS_SENT: &str = "Sends only your question (personal data masked) to pocagi.com/search.";
+pub const WHAT_IS_SENT: &str =
+    "Sends only your question (personal data masked) to pocagi.com/search.";
 
 /// One source, as `sourceList` builds it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,7 +195,10 @@ mod tests {
                 "Search is rate limited. Try again in 4 seconds."
             ]
         );
-        assert_eq!(Outcome::default().sources().problems, ["Search found nothing."]);
+        assert_eq!(
+            Outcome::default().sources().problems,
+            ["Search found nothing."]
+        );
     }
 
     #[test]
@@ -211,8 +215,7 @@ mod tests {
     #[test]
     fn only_web_links_are_clickable_and_the_options_name_the_server() {
         assert!(is_web_link("https://a.org") && !is_web_link("javascript:alert(1)"));
-        let v: Value =
-            serde_json::from_str(&options_json(true, MaskMode::Redact, "ab")).unwrap();
+        let v: Value = serde_json::from_str(&options_json(true, MaskMode::Redact, "ab")).unwrap();
         assert_eq!(v["sources"][0], "searxng");
         assert_eq!(v["maskMode"], "redact");
     }
