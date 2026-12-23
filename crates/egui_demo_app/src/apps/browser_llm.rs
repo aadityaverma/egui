@@ -1,3 +1,4 @@
+use crate::apps::llm_errors::BridgeError;
 use js_sys::Function;
 use wasm_bindgen::prelude::*;
 
@@ -62,6 +63,38 @@ extern "C" {
 
     #[wasm_bindgen(js_namespace = webllm, catch, js_name = unloadModel)]
     pub fn unload_model() -> Result<js_sys::Promise, JsValue>;
+
+    /// NOT IN pocagi YET: which provider of a fallback chain answered last
+    /// (JSON `{host, switched, code}`), or "".
+    #[wasm_bindgen(js_namespace = webllm, catch, js_name = lastProviderInfo)]
+    fn last_provider_info_js() -> Result<String, JsValue>;
+
+    /// NOT IN pocagi YET: see `web_search` (the module) for the JSON.
+    #[wasm_bindgen(js_namespace = pocagiSearch, catch, js_name = webSearch)]
+    pub fn web_search(query: &str, options_json: &str) -> Result<js_sys::Promise, JsValue>;
+}
+
+/// Who answered the last request, or "" (also for a bridge without fallback support).
+pub fn last_provider_info() -> String {
+    last_provider_info_js().unwrap_or_default()
+}
+
+/// A rejected bridge promise: message plus the typed `code` / `retryAfterMs`
+/// (`code` NOT forwarded by pocagi's worker yet).
+pub fn bridge_error(value: &JsValue) -> BridgeError {
+    use wasm_bindgen::JsCast as _;
+    let read = |key: &str| js_sys::Reflect::get(value, &JsValue::from_str(key)).ok();
+    let message = match value.dyn_ref::<js_sys::Error>() {
+        Some(e) => String::from(e.message()),
+        None => value.as_string().unwrap_or_else(|| format!("{value:?}")),
+    };
+    BridgeError {
+        code: read("code").and_then(|v| v.as_string()),
+        message,
+        retry_after_ms: read("retryAfterMs")
+            .and_then(|v| v.as_f64())
+            .map(|ms| ms.max(0.0) as u64),
+    }
 }
 
 /// Load reported by the bridge's single admission queue, or 0 for an older

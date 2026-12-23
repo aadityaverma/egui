@@ -68,6 +68,12 @@ pub fn meter_text(sent: Option<u64>) -> String {
 /// Current `files` bytes sent, from `globalThis.pocagiMeter.snapshot()`.
 /// `None` when the meter is missing (or off the web).
 pub fn files_sent_bytes() -> Option<u64> {
+    files_sent_from_snapshot(&meter_snapshot()?)
+}
+
+/// `globalThis.pocagiMeter.snapshot()` as JSON. `None` when the meter is missing
+/// (or off the web).
+pub fn meter_snapshot() -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
         use wasm_bindgen::JsCast as _;
@@ -81,8 +87,7 @@ pub fn files_sent_bytes() -> Option<u64> {
             .dyn_into()
             .ok()?;
         let snap = snap_fn.call0(&meter).ok()?;
-        let json = js_sys::JSON::stringify(&snap).ok()?.as_string()?;
-        files_sent_from_snapshot(&json)
+        js_sys::JSON::stringify(&snap).ok()?.as_string()
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

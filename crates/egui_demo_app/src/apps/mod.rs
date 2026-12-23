@@ -48,6 +48,9 @@ pub mod share_ui;
 mod chat_swarm;
 pub mod shared_widgets;
 pub mod model_picker;
+pub mod providers;
+pub mod llm_errors;
+pub mod web_search;
 pub use chat_app::ChatApp;
 
 pub mod landing;
