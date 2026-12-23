@@ -59,7 +59,7 @@ impl Identity {
     /// Fresh random identity. Panics only if the OS RNG is unavailable.
     pub fn generate() -> Self {
         let mut seed = [0u8; 32];
-        getrandom_03::fill(&mut seed).expect("OS random source unavailable");
+        crate::fill_random(&mut seed);
         Self::from_bytes(&seed)
     }
 
@@ -93,7 +93,7 @@ impl Identity {
     /// Raw Ed25519 signature (hex) over `msg`. Callers own domain separation
     /// (the envelope `DOMAIN` is NOT added): used by `billing.rs` for vouchers
     /// and receipts, each with its own domain prefix.
-    pub(super) fn sign_hex(&self, msg: &[u8]) -> String {
+    pub fn sign_hex(&self, msg: &[u8]) -> String {
         hex_encode(&self.key.sign(msg).to_bytes())
     }
 
@@ -115,7 +115,7 @@ pub fn peer_id_from_public_key(pk: &[u8; 32]) -> PeerId {
 }
 
 /// Strict Ed25519 verify of hex `sig` over `msg` with hex `pk`. No domain is added.
-pub(super) fn verify_hex(pk: &str, sig: &str, msg: &[u8]) -> bool {
+pub fn verify_hex(pk: &str, sig: &str, msg: &[u8]) -> bool {
     let Some(pk) = hex_decode(pk).and_then(|v| <[u8; 32]>::try_from(v).ok()) else {
         return false;
     };
@@ -165,7 +165,7 @@ impl SignedEnvelope {
 }
 
 /// Deterministic JSON: sorted object keys, no whitespace.
-pub(super) fn write_canonical(v: &serde_json::Value, out: &mut Vec<u8>) {
+pub fn write_canonical(v: &serde_json::Value, out: &mut Vec<u8>) {
     use serde_json::Value;
     match v {
         Value::Object(m) => {
@@ -437,7 +437,7 @@ pub mod wire {
     const SECURE_CAP: usize = 4096;
 
     /// Remember that `msg_id` was delivered signed and sealed.
-    pub(crate) fn note_secure(msg_id: &str) {
+    pub fn note_secure(msg_id: &str) {
         SECURE.with(|s| {
             let (set, order) = &mut *s.borrow_mut();
             if set.insert(msg_id.to_owned()) {

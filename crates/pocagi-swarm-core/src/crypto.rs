@@ -167,7 +167,7 @@ fn header_aad(env: &Envelope) -> Vec<u8> {
 
 fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
-    getrandom_03::fill(&mut b).expect("OS random source unavailable");
+    crate::fill_random(&mut b);
     b
 }
 
@@ -406,7 +406,7 @@ mod tests {
             caps: vec![],
             load: 0.0,
             tok_per_s: 0.0,
-            max_ctx: 0, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
+            max_ctx: 0, lane: crate::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
         }));
         assert!(!is_sealable(&Payload::Assign { attempt: 0, lease_ms: 1, voucher: None  }));
     }
@@ -430,7 +430,7 @@ mod tests {
             caps: vec![],
             load: 0.0,
             tok_per_s: 0.0,
-            max_ctx: 0, lane: crate::apps::swarm::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
+            max_ctx: 0, lane: crate::proto::Lane::Free, models: vec![], price_per_1k: None, accepted_rails: vec!["mock".into()], room_caps: None,
         };
         wire::set_identity(Identity::from_bytes(&a.to_bytes()));
         let text = wire::encode(&env(&a, None, hello));
@@ -510,14 +510,13 @@ mod tests {
 
     #[test]
     fn file_grounded_task_and_result_are_sealed_to_the_task_group() {
-        use crate::apps::swarm::files;
         setup(true);
         let (a, b, x) = (Identity::generate(), Identity::generate(), Identity::generate());
         let seed = |i: &Identity| Identity::from_bytes(&i.to_bytes());
         note_peer(&b.peer_id(), &b.public_key_bytes());
         wire::set_identity(seed(&a));
         let question = "which zeppelin hangar budget did hunter2 approve?";
-        let task = Payload::Opine { topic: files::mark(question) };
+        let task = Payload::Opine { topic: format!("[[swarm:files]] {question}") };
         let t = wire::encode(&env(&a, Some(&b), task.clone()));
         wire::clear_identities();
         note_peer(&a.peer_id(), &a.public_key_bytes());
