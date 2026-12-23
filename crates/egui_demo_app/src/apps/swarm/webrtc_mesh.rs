@@ -418,8 +418,21 @@ fn handle_signal(shared: &Rc<RefCell<Shared>>, msg: serde_json::Value) {
 /// sides create it with the same id, so no extra signalling is needed and the
 /// existing signalling path is untouched. Bytes never touch Rust or the hub.
 fn attach_model_channel(pc: &RtcPeerConnection, other: &str) {
+    attach_hook_channel(pc, other, "pocagiModelShare", 1, "model");
+}
+
+/// Release-bundle sharing (p2p hosting, `specs/R0-release-v1.md` 9.1). Same
+/// shape as the model channel: if the page installed `globalThis.pocagiBundle`
+/// (`pocagi/src/release/peer.js`), open the pre-negotiated channel id 2, label
+/// "bundle", next to channel 1 and hand it to JS. Channels 1 and 2 share one
+/// SCTP association. No page hook, no channel.
+fn attach_bundle_channel(pc: &RtcPeerConnection, other: &str) {
+    attach_hook_channel(pc, other, "pocagiBundle", 2, "bundle");
+}
+
+fn attach_hook_channel(pc: &RtcPeerConnection, other: &str, hook_name: &str, id: u16, label: &str) {
     let global = js_sys::global();
-    let Ok(hook) = js_sys::Reflect::get(&global, &JsValue::from_str("pocagiModelShare")) else {
+    let Ok(hook) = js_sys::Reflect::get(&global, &JsValue::from_str(hook_name)) else {
         return;
     };
     if hook.is_undefined() || hook.is_null() {
@@ -427,8 +440,8 @@ fn attach_model_channel(pc: &RtcPeerConnection, other: &str) {
     }
     let init = web_sys::RtcDataChannelInit::new();
     init.set_negotiated(true);
-    init.set_id(1);
-    let channel = pc.create_data_channel_with_data_channel_dict("model", &init);
+    init.set_id(id);
+    let channel = pc.create_data_channel_with_data_channel_dict(label, &init);
     channel.set_binary_type(web_sys::RtcDataChannelType::Arraybuffer);
     if let Ok(add) = js_sys::Reflect::get(&hook, &JsValue::from_str("addPeer")) {
         if let Some(f) = add.dyn_ref::<js_sys::Function>() {
@@ -447,6 +460,7 @@ fn new_peer_connection(
     cfg.set_ice_servers(&servers);
     let pc = RtcPeerConnection::new_with_configuration(&cfg)?;
     attach_model_channel(&pc, other);
+    attach_bundle_channel(&pc, other);
 
     // Trickle our candidates to the far side as they are discovered.
     {
