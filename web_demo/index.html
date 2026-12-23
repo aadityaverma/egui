@@ -236,7 +236,7 @@
          style="position:fixed;right:16px;bottom:16px;z-index:10;display:none;gap:10px;align-items:center;
                 padding:10px 12px;border-radius:8px;font:14px system-ui,sans-serif;
                 background:#1f2937;color:#f9fafb;box-shadow:0 4px 16px rgba(0,0,0,.3)">
-        <span>A new version of pocagi is available.</span>
+        <span id="pocagi_update_text">A new version of pocagi is available.</span>
         <button id="pocagi_update_reload" type="button"
                 style="font:inherit;padding:4px 10px;border:0;border-radius:6px;background:#3b82f6;color:#fff;cursor:pointer">Reload</button>
         <button id="pocagi_update_close" type="button" aria-label="Dismiss"
@@ -261,13 +261,30 @@
                     if (!r.ok) return;
                     const m = (await r.text()).match(/egui_demo_app\.js\?v=(\d{14})/);
                     if (m) live = m[1];
-                    show(live !== null && live > BUILD && live !== dismissed);
+                    if (!staged) show(live !== null && live > BUILD && live !== dismissed);
                 } catch (_) {
                     // offline or blocked: try again later
                 }
             }
-            document.getElementById("pocagi_update_reload").onclick = () => location.reload();
-            document.getElementById("pocagi_update_close").onclick = () => { dismissed = live; show(false); };
+            // A build staged from peers (src/release/update.js, only when the release build is pinned): same notice,
+            // marked "from peers, verified". Reload switches to the staged build first (the service worker verified it).
+            const text = document.getElementById("pocagi_update_text");
+            let staged = null;
+            window.__pocagiStaged = (info) => {
+                staged = info.build;
+                text.textContent = info.text;
+                show(staged !== dismissed);
+            };
+            if (window.pocagiRelease && window.pocagiRelease.staged) window.__pocagiStaged(window.pocagiRelease.staged); // staged before this ran
+            document.getElementById("pocagi_update_reload").onclick = async () => {
+                try {
+                    if (staged && window.pocagiRelease && (await window.pocagiRelease.switchAndReload(staged)).ok) return;
+                } catch (_) {
+                    // fall through to a plain reload
+                }
+                location.reload();
+            };
+            document.getElementById("pocagi_update_close").onclick = () => { dismissed = staged || live; show(false); };
             setInterval(check, EVERY_MS);
             document.addEventListener("visibilitychange", () => { if (!document.hidden) check(); });
             window.__pocagiBuildCheck = () => { last = 0; return check(); }; // tests
