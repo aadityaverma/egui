@@ -16,11 +16,9 @@ pub mod paid;
 #[cfg(feature = "swarm-paid")]
 pub mod reputation;
 pub mod context;
-pub mod crypto;
 pub mod docs_remote;
 pub mod files;
 pub mod fallback;
-pub mod identity;
 pub mod merge;
 
 #[cfg(feature = "swarm-leases")]
@@ -35,7 +33,7 @@ pub mod leases;
 pub mod libp2p_relay;
 
 // web-sys RTC bindings exist only on the web target.
-pub mod proto;
+pub use pocagi_swarm_core::{crypto, identity, proto};
 pub mod stream;
 #[cfg(target_arch = "wasm32")]
 pub mod ticker;

@@ -29,10 +29,10 @@ web_app = ["http", "persistence"]
 swarm-leases = []
 # Drop unsigned or forged envelopes (see swarm/identity.rs `Verifier`). Off: signatures are
 # still verifiable but nothing is enforced.
-swarm-signed = []
+swarm-signed = ["pocagi-swarm-core/swarm-signed"]
 # End-to-end seal user content (swarm/crypto.rs). Implies swarm-signed. Off: wire unchanged
 # (incoming sealed envelopes are still opened).
-swarm-sealed = ["swarm-signed"]
+swarm-sealed = ["swarm-signed", "pocagi-swarm-core/swarm-sealed"]
 # Paid Priority lane with mock credits (swarm/billing.rs): vouchers, receipts, two queues.
 # Needs signatures for vouchers and receipts and leases for the Assign handshake.
 # Off: wire types still parse (fields default) and everything is served as Free.
@@ -56,6 +56,7 @@ wayland = ["eframe/wayland"]
 x11 = ["eframe/x11"]
 
 [dependencies]
+pocagi-swarm-core = { path = "../pocagi-swarm-core" }
 eframe = { workspace = true, default-features = false, features = ["web_screen_reader"] }
 egui = { workspace = true, features = ["callstack", "default"] }
 egui_demo_lib = { workspace = true, features = ["default", "jiff"] }
