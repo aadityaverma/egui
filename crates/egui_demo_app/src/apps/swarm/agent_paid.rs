@@ -186,7 +186,7 @@ impl Agent {
                     format!("{:?} held={} chars={} sent={} receipted={} halt={:?} finished={} stopped={}", l.role, l.held.len(), l.emitted_chars, sent, rcpt, l.halt, l.finished, l.stopped)
                 })
                 // The snapshot only carries `links`, so reputation rides along as `rep` lines.
-                .chain(rows.iter().map(|r| format!("rep peer={} score={:.3} obs={} label={:?} below_floor={} buyer_ratio={:.2}", r.peer, r.score, r.obs, r.label, r.below_floor, r.buyer_ratio)))
+                .chain(rows.iter().map(|r| format!("rep peer={} score={:.3} obs={} label={} below_floor={} buyer_ratio={:.2}", r.peer, r.score, r.obs, r.label.replace(' ', "_"), r.below_floor, r.buyer_ratio)))
                 .collect(),
             reputation: rows,
             spot_started: self.paid.spot_started,
@@ -1351,8 +1351,9 @@ impl Agent {
 }
 
 /// Same length as `delta`, but symbols: what a broken or hostile provider streams.
+/// (No `%`: the test snapshot rides in the URL hash and is percent-decoded.)
 fn garble(delta: &str) -> String {
-    "#@%&*!~^".chars().cycle().take(delta.chars().count()).collect()
+    "*!~^+=?|".chars().cycle().take(delta.chars().count()).collect()
 }
 
 /// Per-browser persistence of the reputation book (`localStorage`), and the URL
