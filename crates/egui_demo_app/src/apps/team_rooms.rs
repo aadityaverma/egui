@@ -41,9 +41,18 @@ pub fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= MAX_NAME && word_chars(n)
 }
 
+/// The shortest room secret accepted: 22 base64url characters carry 132 bits. A shorter hand-made
+/// secret could be guessed offline, because the room id is a plain SHA-256 of name and secret and
+/// is published to relays and trackers.
+pub const MIN_SECRET_CHARS: usize = 22;
+
 pub fn valid_secret(k: &str) -> bool {
-    (8..=64).contains(&k.len()) && word_chars(k)
+    (MIN_SECRET_CHARS..=64).contains(&k.len()) && word_chars(k)
 }
+
+/// Why a secret was refused, in words a person can act on.
+pub const SHORT_SECRET_WHY: &str = "That room secret is too short (it needs at least 22 characters, 128 bits). \
+A short secret can be guessed offline from the public room id. Ask for a new invite, or create a new team room.";
 
 impl RoomSpec {
     pub fn is_team(&self) -> bool {
@@ -89,14 +98,16 @@ impl RoomSpec {
     }
 }
 
-/// A fresh room: `team-xxxxxx` and a 22-character secret (about 130 bits).
+/// A fresh room: `team-xxxxxx` and a 22-character base64url secret (132 bits: 6 bits per character,
+/// drawn with `byte & 63`, which is unbiased).
 pub fn generate() -> RoomSpec {
     const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
+    const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut b = [0u8; 28];
     getrandom_03::fill(&mut b).expect("OS random source unavailable");
     let pick = |x: u8| ALPHABET[usize::from(x) % ALPHABET.len()] as char;
     let name: String = b[..6].iter().map(|x| pick(*x)).collect();
-    let secret: String = b[6..].iter().map(|x| pick(*x)).collect();
+    let secret: String = b[6..].iter().map(|x| B64URL[usize::from(x & 63)] as char).collect();
     RoomSpec { name: format!("team-{name}"), secret: Some(secret) }
 }
 
@@ -130,14 +141,36 @@ pub fn parse_invite(link: &str) -> Option<RoomSpec> {
     Some(spec)
 }
 
-/// The room this page was opened for: the fragment (`#swarm?room=..&k=..`) wins for the secret;
-/// the query (`?room=..`, the test hook, optionally `&k=` for tests) names it otherwise.
+/// Does an invite carry a `k=` that is too short (so the link must be re-created)?
+pub fn invite_problem(link: &str) -> Option<&'static str> {
+    let link = link.trim();
+    let tail = match link.split_once('#') {
+        Some((_, frag)) => frag,
+        None => link.split_once('?').map_or(link, |(_, q)| q),
+    };
+    let tail = tail.split_once('?').map_or(tail, |(_, q)| q);
+    param(tail, "k").filter(|k| !valid_secret(k)).map(|_| SHORT_SECRET_WHY)
+}
+
+/// The room this page was opened for. The secret is read ONLY from the fragment
+/// (`#swarm?room=..&k=..`), which is never sent to a server; query strings are logged and sent in
+/// `Referer`. The query (`?room=..`) only names a room (the test hook), and honours `&k=` only
+/// together with `test=1`. A fragment whose `k` is present but invalid opens nothing (it must not
+/// silently join an unprotected room).
 pub fn from_location(search: &str, hash: &str) -> Option<RoomSpec> {
     let q = search.strip_prefix('?').unwrap_or(search);
     let frag = hash.strip_prefix('#').unwrap_or(hash);
     let frag = frag.split_once('?').map_or(frag, |(_, r)| r);
+    if param(frag, "k").is_some_and(|k| !valid_secret(&k)) {
+        return None;
+    }
     let from_frag = parse_params(frag);
-    let from_query = parse_params(q);
+    let mut from_query = parse_params(q);
+    if param(q, "test").as_deref() != Some("1") {
+        if let Some(spec) = from_query.as_mut() {
+            spec.secret = None;
+        }
+    }
     match (from_query, from_frag) {
         (Some(q), Some(f)) if q.name == f.name => Some(RoomSpec { name: q.name, secret: f.secret.or(q.secret) }),
         (Some(q), _) => Some(q),
@@ -275,6 +308,8 @@ thread_local! {
     static TIER: RefCell<String> = const { RefCell::new(String::new()) };
     static CATALOG_GPU: Cell<Option<bool>> = const { Cell::new(None) };
     static GPU_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    /// The page was opened with an invite whose secret is too short.
+    static SHORT_LINK: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The room this page is in, resolved once (URL first, then the room this browser last created or joined).
@@ -284,6 +319,7 @@ pub fn active() -> Option<RoomSpec> {
     }
     let (search, hash) = location_parts();
     let spec = from_location(&search, &hash).or_else(stored);
+    SHORT_LINK.with(|c| c.set(invite_problem(&hash).is_some()));
     set_active(spec.clone());
     spec
 }
@@ -479,6 +515,9 @@ pub fn panel(ui: &mut egui::Ui, st: &mut PanelState, members: &[Member]) -> Pane
     egui::CollapsingHeader::new("Team room").id_salt("team_room").default_open(true).show(ui, |ui| {
         match &team {
             None => {
+                if SHORT_LINK.with(Cell::get) {
+                    ui.colored_label(ui.visuals().warn_fg_color, SHORT_SECRET_WHY);
+                }
                 ui.weak("A private room only people with the link can enter. The secret stays in the link's fragment, which is never sent to a server.");
                 ui.horizontal(|ui| {
                     if ui.button("Create team room").clicked() {
@@ -489,7 +528,12 @@ pub fn panel(ui: &mut egui::Ui, st: &mut PanelState, members: &[Member]) -> Pane
                         match parse_invite(&st.join_text) {
                             Some(spec) if spec.is_team() => act = PanelAction::Join(spec),
                             Some(_) => st.join_error = Some("That link has no secret (k=...).".to_owned()),
-                            None => st.join_error = Some("That is not a team room invite link.".to_owned()),
+                            None => {
+                                st.join_error = Some(match invite_problem(&st.join_text) {
+                                    Some(why) => why.to_owned(),
+                                    None => "That is not a team room invite link.".to_owned(),
+                                });
+                            }
                         }
                     }
                 });
@@ -546,12 +590,12 @@ mod tests {
 
     #[test]
     fn invite_build_and_parse_round_trip() {
-        let s = spec("team-abc123", Some("k3y9k3y9k3y9k3y9"));
+        let s = spec("team-abc123", Some("k3y9k3y9k3y9k3y9k3y9k3"));
         let link = s.invite("https://pocagi.com/");
-        assert_eq!(link, "https://pocagi.com/#swarm?room=team-abc123&k=k3y9k3y9k3y9k3y9");
+        assert_eq!(link, "https://pocagi.com/#swarm?room=team-abc123&k=k3y9k3y9k3y9k3y9k3y9k3");
         assert_eq!(parse_invite(&link), Some(s.clone()));
-        assert_eq!(parse_invite("#swarm?room=team-abc123&k=k3y9k3y9k3y9k3y9"), Some(s.clone()));
-        assert_eq!(parse_invite("room=team-abc123&k=k3y9k3y9k3y9k3y9"), Some(s));
+        assert_eq!(parse_invite("#swarm?room=team-abc123&k=k3y9k3y9k3y9k3y9k3y9k3"), Some(s.clone()));
+        assert_eq!(parse_invite("room=team-abc123&k=k3y9k3y9k3y9k3y9k3y9k3"), Some(s));
         // The secret lives only in the fragment.
         assert!(!link.split('#').next().unwrap().contains("k3y9"));
     }
@@ -563,6 +607,11 @@ mod tests {
         // A present but malformed secret must not silently join an unprotected room.
         assert_eq!(parse_invite("#swarm?room=plain&k=short"), None);
         assert_eq!(parse_invite("#swarm?room=bad name&k=abcdefgh12"), None);
+        assert_eq!(parse_invite("#swarm?room=plain&k=password"), None, "8 chars is offline-guessable");
+        assert_eq!(parse_invite("#swarm?room=plain&k=abcdefghijklmnopqrstu"), None, "21 chars is one short");
+        assert!(parse_invite("#swarm?room=plain&k=abcdefghijklmnopqrstuv").is_some(), "22 chars is the minimum");
+        assert!(invite_problem("#swarm?room=plain&k=password").is_some());
+        assert!(invite_problem("#swarm?room=plain&k=abcdefghijklmnopqrstuv").is_none());
         assert_eq!(parse_invite("https://pocagi.com/#swarm"), None);
         assert_eq!(parse_invite("garbage"), None);
         assert_eq!(parse_invite(&format!("room={}", "x".repeat(MAX_NAME + 1))), None);
@@ -570,13 +619,42 @@ mod tests {
 
     #[test]
     fn location_prefers_the_fragment_secret_and_ignores_the_test_snapshot_hash() {
-        let k = "abcdefgh12345678";
+        let k = "abcdefgh12345678ABCDEF";
         assert_eq!(from_location("", &format!("#swarm?room=r1&k={k}")), Some(spec("r1", Some(k))));
         assert_eq!(from_location("?room=r1", &format!("#swarm?room=r1&k={k}")), Some(spec("r1", Some(k))));
         assert_eq!(from_location("?room=r1&x=1", "#snap={\"a\":1}"), Some(spec("r1", None)));
-        assert_eq!(from_location("?room=r1", "#swarm?room=other&k=abcdefgh12345678"), Some(spec("r1", None)));
+        assert_eq!(from_location("?room=r1", &format!("#swarm?room=other&k={k}")), Some(spec("r1", None)));
         assert_eq!(from_location("", "#snap=%7B%7D"), None);
         assert_eq!(from_location("?test=1", ""), None);
+    }
+
+    #[test]
+    fn the_secret_is_read_only_from_the_fragment_never_the_query_string() {
+        let k = "abcdefgh12345678ABCDEF";
+        // Production: a `k` in the query string is ignored, the room opens without a secret.
+        assert_eq!(from_location(&format!("?room=r1&k={k}"), ""), Some(spec("r1", None)));
+        assert_eq!(from_location(&format!("?anchor=swarm&room=r1&k={k}"), "#snap=1"), Some(spec("r1", None)));
+        // Test hook: `test=1` keeps `k` in the query working.
+        assert_eq!(from_location(&format!("?test=1&room=r1&k={k}"), ""), Some(spec("r1", Some(k))));
+        // A fragment with a too-short secret opens nothing rather than an unprotected room.
+        assert_eq!(from_location("", "#swarm?room=r1&k=short"), None);
+        assert_eq!(from_location("?room=r1", "#swarm?room=r1&k=short"), None);
+    }
+
+    #[test]
+    fn generated_secrets_have_at_least_128_bits() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let s = generate().secret.unwrap();
+            // 22 base64url characters = 132 bits.
+            assert_eq!(s.len(), 22);
+            assert!(s.len() * 6 >= 128 && valid_secret(&s));
+            assert!(s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+            seen.insert(s);
+        }
+        assert_eq!(seen.len(), 50);
+        assert!(!valid_secret("abcdefgh12345678"), "16 chars (an old hand-typed secret) is refused");
+        assert!(!valid_secret(&"a".repeat(65)) && !valid_secret(&format!("{}!", "a".repeat(22))));
     }
 
     #[test]

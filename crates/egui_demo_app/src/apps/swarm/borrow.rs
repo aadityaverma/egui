@@ -39,6 +39,37 @@ pub fn last_user_text(messages_json: &str) -> Option<String> {
         .and_then(|m| m.get("content")?.as_str().map(str::to_owned))
 }
 
+/// The earlier exchanges that may go to a lender (security review H2). A borrowed turn carries only
+/// what the lender needs to generate this reply: the system prompt and the conversation's chat text.
+/// An exchange whose content came from the user's documents or attached files (`is_document`) is
+/// left out unless the user opted in for this turn.
+pub fn select_history<T>(exchanges: &[T], is_document: impl Fn(&T) -> bool, include_documents: bool) -> Vec<&T> {
+    exchanges.iter().filter(|e| include_documents || !is_document(e)).collect()
+}
+
+thread_local! {
+    /// Test hook: the message JSON of the borrowed turns this peer received as a lender (newest last).
+    static RECEIVED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Record the messages JSON a lender is about to run (kept for the `test=1` debug snapshot only).
+#[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
+pub fn note_received(messages_json: &str) {
+    RECEIVED.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.len() >= 8 {
+            r.remove(0);
+        }
+        r.push(messages_json.chars().take(20_000).collect());
+    });
+}
+
+/// What this peer received as a lender, for the debug snapshot.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
+pub fn received() -> Vec<String> {
+    RECEIVED.with(|r| r.borrow().clone())
+}
+
 /// Is this task text a borrowed turn?
 pub fn is_borrowed(text: &str) -> bool {
     text.contains(BORROW_MARKER)
@@ -61,6 +92,25 @@ mod tests {
         assert_eq!(strip(&w), Some((msgs.to_owned(), Some(r#"{"ui":"json"}"#.to_owned()))));
         assert_eq!(strip(&mark(msgs, None)), Some((msgs.to_owned(), None)));
         assert_eq!(strip(&format!("context\n{w}")).map(|x| x.0), Some(msgs.to_owned()));
+    }
+
+    #[test]
+    fn history_for_a_lender_drops_document_exchanges_unless_opted_in() {
+        let turns = [("chat a", false), ("what is Q3 payroll", true), ("chat b", false)];
+        let kept = select_history(&turns, |t| t.1, false);
+        assert_eq!(kept.iter().map(|t| t.0).collect::<Vec<_>>(), ["chat a", "chat b"]);
+        let all = select_history(&turns, |t| t.1, true);
+        assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn lender_side_recorder_keeps_the_latest_turns() {
+        for i in 0..10 {
+            note_received(&format!("m{i}"));
+        }
+        let got = received();
+        assert_eq!(got.len(), 8);
+        assert_eq!(got.last().map(String::as_str), Some("m9"));
     }
 
     #[test]

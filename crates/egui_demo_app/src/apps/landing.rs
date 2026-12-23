@@ -90,6 +90,44 @@ pub fn files_sent_bytes() -> Option<u64> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static MARKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes recorded by [`mark_files_sent`] on this thread (host tests only).
+#[cfg(test)]
+pub fn marked_files_bytes() -> u64 {
+    MARKED.with(std::cell::Cell::get)
+}
+
+/// Tell the privacy meter that `bytes` derived from the user's files left this device
+/// (`pocagiMeter.mark("files", n)`). A no-op when the meter is missing or off the web.
+pub fn mark_files_sent(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    #[cfg(test)]
+    MARKED.with(|m| m.set(m.get() + bytes as u64));
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast as _;
+        let g = js_sys::global();
+        let Ok(meter) = js_sys::Reflect::get(&g, &"pocagiMeter".into()) else {
+            return;
+        };
+        if meter.is_undefined() || meter.is_null() {
+            return;
+        }
+        let Ok(mark) = js_sys::Reflect::get(&meter, &"mark".into()) else {
+            return;
+        };
+        if let Ok(f) = mark.dyn_into::<js_sys::Function>() {
+            let _ = f.call2(&meter, &"files".into(), &(bytes as f64).into());
+        }
+    }
+}
+
 /// The privacy chip: green at zero, amber otherwise.
 pub fn meter_chip(ui: &mut egui::Ui) {
     let sent = files_sent_bytes();

@@ -423,11 +423,17 @@ impl ChatSwarm {
     /// Submit a turn as a swarm root task. `Err` means the swarm cannot be
     /// used at all: the caller should answer locally.
     pub fn begin(&mut self, text: String) -> Result<(), String> {
+        self.begin_to(text, None)
+    }
+
+    /// Like [`Self::begin`], but with `Some(peer)` the task is a direct, sealed task for that one
+    /// peer (never an offer to the room): only it can read or answer it.
+    pub fn begin_to(&mut self, text: String, target: Option<String>) -> Result<(), String> {
         let (core, id) = self.connect()?;
         let now = now_ms();
         let root = core
             .borrow_mut()
-            .submit_root(id, text, None, now)
+            .submit_root(id, text, target, now)
             .ok_or("the swarm did not accept the task")?;
         self.state.start(root, now);
         self.cancelled = false;

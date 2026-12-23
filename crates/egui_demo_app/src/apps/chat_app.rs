@@ -132,6 +132,12 @@ impl Turn {
         request::user_content(&self.attachments, &self.sent)
     }
 
+    /// This exchange carries content from the user's documents or attached files (a document answer,
+    /// or file text in the user turn), so it must not go to a lender unless the user opts in.
+    fn document_derived(&self) -> bool {
+        self.reply.plain.is_some() || !self.attachments.is_empty()
+    }
+
     /// The copy kept in browser storage: large attachment content is dropped.
     fn persisted(&self) -> Self {
         let mut t = self.clone();
@@ -224,6 +230,10 @@ impl Reply {
     }
 }
 
+/// Shown when the borrowed turn ran locally because the lender is no longer in the room.
+const BORROW_LENDER_GONE: &str =
+    "The peer lending its GPU is gone. Answering on this browser's model instead (nothing was sent to the room).";
+
 /// `State` is restored with serde, so `ChatApp::default()` -- not `new()` -- is
 /// what the running app gets. Runtime fields are skipped and rebuilt on load;
 /// the unsent composer text and the toggles are carried across sessions.
@@ -261,6 +271,10 @@ pub struct ChatApp {
     /// With `ask_swarm`: ask peers about their documents and spreadsheets. They answer under their own
     /// per-file policy (totals and citations; the files never leave). Needs the signed + sealed swarm.
     ask_swarm_docs: bool,
+    /// Per borrowed turn: also send document-derived context (document answers, attached file text)
+    /// to the lender. Off by default and reset after every send (security review H2).
+    #[serde(skip)]
+    borrow_include_docs: bool,
     #[serde(skip)]
     swarm: ChatSwarm,
     /// Polls and checklists shared with peers; persists with the conversation.
@@ -362,6 +376,7 @@ impl Default for ChatApp {
             ask_swarm: false,
             ask_swarm_files: false,
             ask_swarm_docs: false,
+            borrow_include_docs: false,
             swarm: ChatSwarm::default(),
             shared: SharedBoard::default(),
             swarm_fallback: None,
@@ -616,7 +631,12 @@ impl ChatApp {
         });
         ui.label(&self.status);
         if self.picker.borrowing {
-            ui.weak("Chat runs on a room peer's GPU (end-to-end encrypted). Documents stay on this device.");
+            ui.weak("Chat runs on the chosen room peer's GPU (end-to-end encrypted, sent to that peer only). Your documents and attached files stay on this device.");
+            ui.checkbox(&mut self.borrow_include_docs, "Include document context with this borrowed turn")
+                .on_hover_text("Off by default. Document answers and attached file text from earlier in this chat are normally left out of what the lender receives.");
+            if self.borrow_include_docs {
+                ui.colored_label(ui.visuals().warn_fg_color, "The lender will be able to read earlier document answers and attached file text. Counted in your privacy meter.");
+            }
         }
         model_picker::fallback_banner(ui, self.picker.notice.as_deref());
         if let Some(note) = self.fallback_note() {
@@ -1314,6 +1334,35 @@ impl ChatApp {
         out
     }
 
+    /// The request a lender receives (security review H2): the system prompt and the conversation's
+    /// chat text only. Exchanges built from the user's documents or attached files are left out, and
+    /// so are this message's attachment bodies, unless `include_docs`. Returns the messages JSON and
+    /// the number of document-derived bytes it includes (for the privacy meter).
+    fn borrowed_request(&self, sent: &str, current_full: &str, user_pinned: bool, include_docs: bool) -> (String, usize) {
+        let kept = crate::apps::swarm::borrow::select_history(&self.transcript, Turn::document_derived, include_docs);
+        let mut history = Vec::new();
+        let mut doc_bytes = 0usize;
+        for t in kept.into_iter().filter(|t| t.reply.done && t.reply.error.is_none()) {
+            let (user, assistant) = (t.user_content(), t.reply.history_content());
+            if t.document_derived() {
+                doc_bytes += user.len() + assistant.len();
+            }
+            history.push(Msg::new("user", user).pinned(t.user_pinned));
+            history.push(Msg::new("assistant", assistant).pinned(t.reply.pinned));
+        }
+        let current = if include_docs {
+            doc_bytes += current_full.len().saturating_sub(sent.len());
+            current_full.to_owned()
+        } else {
+            sent.to_owned()
+        };
+        let mut messages = request::conversation(&history, Msg::new("user", current).pinned(user_pinned));
+        if !self.ui_mode {
+            messages.insert(0, Msg::new("system", "You are a helpful assistant."));
+        }
+        (request::messages_json(&messages), doc_bytes)
+    }
+
     /// Start a new turn. Returns false when there is nothing to send.
     fn send(&mut self, ctx: &egui::Context, typed: &str) -> bool {
         let changes = self.pending_changes();
@@ -1338,6 +1387,10 @@ impl ChatApp {
             // In UI mode the harness adds its own system prompt.
             messages.insert(0, Msg::new("system", "You are a helpful assistant."));
         }
+        // What a lender would get, built before this turn joins the transcript.
+        let include_docs = std::mem::take(&mut self.borrow_include_docs);
+        let borrow_req = (self.picker.borrowing && !self.ask_swarm)
+            .then(|| self.borrowed_request(&sent, &content, user_pinned, include_docs));
         self.commit_baselines();
         let shown = if !typed.trim().is_empty() {
             typed.trim().to_owned()
@@ -1360,8 +1413,8 @@ impl ChatApp {
             return true;
         }
         let request_json = request::messages_json(&messages);
-        if self.picker.borrowing && !self.ask_swarm {
-            self.start_borrowed(ctx, request_json, ui_mode);
+        if let Some((borrow_json, doc_bytes)) = borrow_req {
+            self.start_borrowed(ctx, request_json, borrow_json, doc_bytes, ui_mode);
         } else if self.ask_swarm {
             self.start_swarm(ctx, content, request_json, ui_mode);
         } else {
@@ -1394,19 +1447,35 @@ impl ChatApp {
         }
     }
 
-    /// Run the turn on a team-room peer's GPU: the full request and the decoding options travel
-    /// sealed to the room, so constrained generative UI still works on a browser without WebGPU.
-    fn start_borrowed(&mut self, ctx: &egui::Context, request_json: String, ui_mode: bool) {
+    /// Run the turn on the chosen team-room peer's GPU: `borrow_json` (the filtered request, see
+    /// [`Self::borrowed_request`]) and the decoding options travel as a direct task sealed to that one
+    /// lender, never an offer to the room. `local` is the full request, for the local fallback only.
+    /// If the lender is gone, answer locally with a notice; a borrowed turn is never broadcast.
+    fn start_borrowed(&mut self, ctx: &egui::Context, local: String, borrow_json: String, doc_bytes: usize, ui_mode: bool) {
         self.generating = true;
+        let Some(lender) = self.lender_peer() else {
+            self.fall_back_to_local(ctx, &local, ui_mode, BORROW_LENDER_GONE);
+            return;
+        };
         let options = ui_mode.then(|| request::options_json(self.constrain, request::normalise_profile(&self.profile)));
-        let text = crate::apps::swarm::borrow::mark(&request_json, options.as_deref());
-        match self.swarm.begin(text) {
+        let text = crate::apps::swarm::borrow::mark(&borrow_json, options.as_deref());
+        match self.swarm.begin_to(text, Some(lender)) {
             Ok(()) => {
-                self.swarm_fallback = Some((request_json, ui_mode));
+                // Document-derived bytes only leave the device when the user opted in.
+                crate::apps::landing::mark_files_sent(doc_bytes);
+                self.swarm_fallback = Some((local, ui_mode));
                 self.swarm_status = "borrowing a peer's GPU…".to_owned();
                 ctx.request_repaint();
             }
-            Err(why) => self.fall_back_to_local(ctx, &request_json, ui_mode, &why),
+            Err(why) => self.fall_back_to_local(ctx, &local, ui_mode, &why),
+        }
+    }
+
+    /// The peer id of the lender picked in the model picker, while it is still offered.
+    fn lender_peer(&self) -> Option<String> {
+        match &self.picker.borrow {
+            Some(crate::apps::team_rooms::BorrowOffer::Available { peer_id, .. }) => Some(peer_id.clone()),
+            _ => None,
         }
     }
 
@@ -2203,6 +2272,72 @@ mod tests {
         );
         assert!(!h[1].content.contains('\n'), "minified");
         assert!(h.iter().all(|m| !m.pinned));
+    }
+
+    /// Chat, a document answer, and a turn with an attached file, all done.
+    fn app_with_document_history() -> ChatApp {
+        let mut app = two_turn_app();
+        let mut docs = ui_turn("what is Q3 payroll by department", "[]");
+        docs.reply.plain = Some("DOCSECRET-PAYROLL: Engineering 412000".into());
+        docs.reply.ui = false;
+        app.transcript.push(docs);
+        let mut file = ui_turn("summarise this", "[]");
+        file.attachments.push(Attachment {
+            name: "pay.csv".into(), size: 12, content: "FILESECRET-ROW".into(), content_dropped: false,
+        });
+        app.transcript.push(file);
+        app
+    }
+
+    #[test]
+    fn a_borrowed_request_leaves_out_document_answers_and_attached_file_text() {
+        let app = app_with_document_history();
+        let (json, doc_bytes) = app.borrowed_request("and now?", "File \"pay.csv\":\nFILESECRET-NOW\n\nand now?", false, false);
+        assert!(json.contains("plan a trip") && json.contains("budget?") && json.contains("and now?"), "{json}");
+        assert!(json.contains("You are a helpful assistant") || app.ui_mode, "system prompt kept: {json}");
+        for secret in ["DOCSECRET", "FILESECRET", "Q3 payroll", "pay.csv", "DOCUMENT"] {
+            assert!(!json.contains(secret), "{secret} must not reach a lender: {json}");
+        }
+        assert_eq!(doc_bytes, 0, "nothing document-derived was sent");
+    }
+
+    #[test]
+    fn a_borrowed_request_includes_documents_only_on_opt_in_and_counts_them() {
+        let app = app_with_document_history();
+        let (json, doc_bytes) = app.borrowed_request("and now?", "File \"pay.csv\":\nFILESECRET-NOW\n\nand now?", false, true);
+        assert!(json.contains("DOCSECRET-PAYROLL") && json.contains("FILESECRET-ROW") && json.contains("FILESECRET-NOW"));
+        let expect_min = "DOCSECRET-PAYROLL: Engineering 412000".len() + "FILESECRET-ROW".len() + "FILESECRET-NOW".len();
+        assert!(doc_bytes >= expect_min, "{doc_bytes} < {expect_min}");
+    }
+
+    #[test]
+    fn the_opt_in_is_off_by_default_and_resets_after_each_send() {
+        assert!(!ChatApp::default().borrow_include_docs);
+        let mut app = ChatApp::default();
+        app.ready = true;
+        app.borrow_include_docs = true;
+        assert!(app.send(&egui::Context::default(), "hi"));
+        assert!(!app.borrow_include_docs, "per turn, not sticky");
+    }
+
+    #[test]
+    fn a_borrowed_turn_goes_to_the_lender_only_and_falls_back_locally_when_it_is_gone() {
+        use crate::apps::team_rooms::{self as rooms, RoomSpec};
+        let mut app = with_catalog(LIMITED);
+        rooms::set_active(Some(RoomSpec { name: "r1".into(), secret: Some("a".repeat(22)) }));
+        rooms::set_gpu_override(Some(false));
+        app.apply_borrow(&[lender()]);
+        assert_eq!(app.lender_peer().as_deref(), Some("abcd1"), "the direct target is the chosen lender");
+        // The lender leaves: no target, so no way to broadcast.
+        app.apply_borrow(&[]);
+        assert_eq!(app.lender_peer(), None);
+        let ctx = egui::Context::default();
+        app.transcript.push(ui_turn("hi", "[]"));
+        app.start_borrowed(&ctx, "[]".into(), "[]".into(), 0, false);
+        assert!(app.swarm_status.contains("lending its GPU is gone"), "{}", app.swarm_status);
+        assert!(!app.swarm.is_connected(), "nothing was submitted to the swarm");
+        rooms::set_gpu_override(None);
+        rooms::set_active(None);
     }
 
     #[test]
