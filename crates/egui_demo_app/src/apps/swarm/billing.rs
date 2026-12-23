@@ -393,7 +393,7 @@ impl ChannelState {
             || !new.session
             || !old.session
             || new.expires_ms <= old.expires_ms
-            || new.max_tokens < old.max_tokens
+            || new.max_tokens != old.max_tokens // a renewal extends time, never the spendable cap
         {
             return Err(BillErr::BadRenewal);
         }

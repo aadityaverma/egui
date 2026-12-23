@@ -1375,7 +1375,9 @@ impl SwarmDemo {
         let hold_ms = query_param(&search, "hold_ms")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
+        // Test pacing: only in a build made with the `test-hooks` feature (never a release build).
         let tok_per_s = query_param(&search, "tok_per_s")
+            .filter(|_| cfg!(feature = "test-hooks"))
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(120.0);
         let model = LocalModel::new(test_mode, hold_ms, tok_per_s);
@@ -2095,7 +2097,7 @@ impl SwarmDemo {
                     }) / 1000.0;
                     let a = ui
                         .checkbox(&mut sell, "Sell idle GPU")
-                        .on_hover_text("Serve the Priority lane for mock credits (no real money). Free requests are always served.");
+                        .on_hover_text("Serve the Priority lane for mock credits: not money, kept in this browser and reset per browser. Free requests are always served.");
                     let b = ui
                         .add_enabled(
                             !sell,
@@ -2106,7 +2108,7 @@ impl SwarmDemo {
                         core.set_selling(sell, (price * 1000.0).round() as u32);
                     }
                     ui.label(format!(
-                        "balance {} credits · answered {} priority, {} free · earned {} credits",
+                        "balance {} mock credits (reset per browser) · answered {} priority, {} free · earned {} mock credits",
                         super::swarm::paid::credits(v.balance_mc),
                         v.served_priority,
                         v.served_free,

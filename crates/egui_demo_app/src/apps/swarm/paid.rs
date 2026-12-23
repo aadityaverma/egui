@@ -50,8 +50,15 @@ pub enum WalletCall {
     /// Drop a hold without settling.
     #[allow(dead_code)] // part of the wallet API; a halted channel settles instead of releasing
     Release { hold_id: String },
-    /// Provider: credit what the highest verified receipt covers.
-    Earn { channel_id: String, amount_mc: u64 },
+    /// Provider: credit what the highest verified receipt covers. Idempotent per
+    /// `(channel, seq)`: a `seq` at or below one already credited is ignored, a
+    /// higher one credits only the difference. `cap_mc` is the most the voucher's
+    /// terms allow (`amount_for(max_tokens, price)`); the wallet never credits
+    /// beyond it.
+    Earn { channel_id: String, seq: u64, amount_mc: u64, cap_mc: u64 },
+    /// Privacy meter: `bytes` of the user's files left the device (a spot check
+    /// re-sent a document-derived prompt). Moves no money.
+    MeterFiles { bytes: u64 },
     #[allow(dead_code)] // part of the wallet API; only the mock rail exists in this stage
     Rails,
 }
@@ -65,6 +72,7 @@ pub enum WalletResult {
     Settled { channel_id: String, debited_mc: u64, balance_mc: u64 },
     Released { balance_mc: u64 },
     Earned { channel_id: String, credited_mc: u64, balance_mc: u64 },
+    Metered,
     Rails(Vec<String>),
 }
 
@@ -85,16 +93,26 @@ pub struct MockWallet {
     /// Total ever debited by `Settle`.
     pub spent_mc: u64,
     holds: HashMap<String, u64>,
+    /// Per channel: `(highest seq credited, amount credited)`.
+    earned_by: HashMap<String, (u64, u64)>,
+    /// Bytes reported to the privacy meter.
+    pub metered_bytes: u64,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl MockWallet {
     pub fn new(balance_mc: u64) -> Self {
-        Self { balance_mc, earned_mc: 0, spent_mc: 0, holds: HashMap::new() }
+        Self { balance_mc, earned_mc: 0, spent_mc: 0, holds: HashMap::new(), earned_by: HashMap::new(), metered_bytes: 0 }
     }
 
     fn held(&self) -> u64 {
         self.holds.values().sum()
+    }
+
+    /// Millicredits currently held for open channels (tests: zero once all channels closed).
+    #[cfg(test)]
+    pub fn held_mc(&self) -> u64 {
+        self.held()
     }
 }
 
@@ -129,14 +147,20 @@ impl Wallet for MockWallet {
                 self.holds.remove(&hold_id);
                 WalletResult::Released { balance_mc: self.balance_mc.saturating_sub(self.held()) }
             }
-            WalletCall::Earn { channel_id, amount_mc } => {
-                self.balance_mc = self.balance_mc.saturating_add(amount_mc);
-                self.earned_mc = self.earned_mc.saturating_add(amount_mc);
-                WalletResult::Earned {
-                    channel_id,
-                    credited_mc: amount_mc,
-                    balance_mc: self.balance_mc.saturating_sub(self.held()),
+            WalletCall::Earn { channel_id, seq, amount_mc, cap_mc } => {
+                let (last_seq, credited) = self.earned_by.get(&channel_id).copied().unwrap_or((0, 0));
+                let target = amount_mc.min(cap_mc);
+                let delta = if seq > last_seq { target.saturating_sub(credited) } else { 0 };
+                if seq > last_seq {
+                    self.earned_by.insert(channel_id.clone(), (seq, credited.max(target)));
                 }
+                self.balance_mc = self.balance_mc.saturating_add(delta);
+                self.earned_mc = self.earned_mc.saturating_add(delta);
+                WalletResult::Earned { channel_id, credited_mc: delta, balance_mc: self.balance_mc.saturating_sub(self.held()) }
+            }
+            WalletCall::MeterFiles { bytes } => {
+                self.metered_bytes = self.metered_bytes.saturating_add(bytes);
+                WalletResult::Metered
             }
             WalletCall::Rails => WalletResult::Rails(vec![MOCK_RAIL.to_owned()]),
         }
@@ -193,6 +217,9 @@ pub(crate) struct Link {
     pub session: Option<SessionLease>,
     /// Buyer: tokens already charged against `session`.
     pub session_charged: u32,
+    /// Buyer: tokens covered by the wallet hold taken when the channel opened.
+    /// A renewal never raises the voucher's cap above this (credits conserved).
+    pub held_tokens: u32,
     /// Buyer: when the channel opened, and when its first token arrived.
     pub started_ms: u64,
     pub first_tok_ms: Option<u64>,
@@ -221,6 +248,7 @@ impl Link {
             resent_at: 0,
             session: None,
             session_charged: 0,
+            held_tokens: 0,
             started_ms: 0,
             first_tok_ms: None,
             adv_tps: 0.0,
