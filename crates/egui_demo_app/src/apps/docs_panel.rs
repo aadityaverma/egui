@@ -952,9 +952,6 @@ impl DocsPanel {
         let mut open_finding: Option<Source> = None;
         if is_ready(f) && f.workbook.is_some() {
             open_finding = self.audit_section(ui, f);
-            if ui.small_button("Make an app from this sheet").on_hover_text("A small calculator file built from the cells you pick").clicked() {
-                self.app_export.start(ui.ctx(), &f.id, &f.name);
-            }
         }
         // Switches.
         let mut flags = f.flags.clone();
@@ -1017,6 +1014,10 @@ impl DocsPanel {
             if st.running {
                 ui.spinner();
                 ui.weak("auditing…");
+            }
+            // on the Audit row, so the card keeps its height
+            if ui.add(egui::Button::new("Make an app from this sheet").small()).on_hover_text("A small calculator file built from the cells you pick").clicked() {
+                self.app_export.start(ui.ctx(), &f.id, &f.name);
             }
         });
         let (warn, err) = (ui.visuals().warn_fg_color, ui.visuals().error_fg_color);
