@@ -84,7 +84,8 @@ pub struct Published {
     pub stat: String,
     pub value: f64,
     pub answered: u32,
-    pub participants: u32,
+    pub participants: u32,    /// Another member reported different inputs for this round: treat the number with caution.
+    pub disputed: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -186,7 +187,7 @@ pub fn abort_text(reason: &str) -> String {
 pub fn round_text(q: Option<&Question>, r: &RoundView) -> String {
     match r.status.as_str() {
         "joining" => format!("Waiting for members: {} of {} ready ({} s left)", r.joined, r.of, r.seconds_left),
-        "contributed" => format!("Your masked answer was sent. Waiting for the combined result ({} s left)", r.seconds_left),
+        "contributed" => format!("Your masked answer was sent. Waiting for everyone's masked answers ({} s left)", r.seconds_left),
         "done" => match (&r.result, q) {
             (Some(res), Some(q)) => format!(
                 "Result: {} (from {} of {} members)",
@@ -410,7 +411,8 @@ impl CirclesUi {
             if c.role == "owner" {
                 for p in &c.pending {
                     ui.horizontal(|ui| {
-                        ui.label(format!("{} asks to join", clean_line(&p.label, 40)));
+                        // the label is free text anyone holding the invite can pick: show the key fingerprint next to it
+                        ui.label(format!("{} asks to join (key {})", clean_line(&p.label, 40), p.key.chars().take(8).collect::<String>()));
                         if ui.small_button("Approve").clicked() {
                             self.send(cmd("approve", json!({"circle": c.id, "key": p.key})));
                         }
@@ -489,11 +491,12 @@ impl CirclesUi {
                     for r in &c.results {
                         let step = c.questions.iter().find(|q| q.id == r.q).map_or(0.0, |q| q.step);
                         ui.label(format!(
-                            "{}: {} ({} of {} members)",
+                            "{}: {} ({} of {} members){}",
                             clean_line(&r.label, 50),
                             format_value(&r.stat, r.value, step),
                             r.answered,
-                            r.participants
+                            r.participants,
+                            if r.disputed { " - a member reported different inputs, treat with caution" } else { "" }
                         ));
                     }
                 });
