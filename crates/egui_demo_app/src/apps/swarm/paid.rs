@@ -17,7 +17,7 @@ use super::agent::{lanes::LaneQueues, Completed};
 use super::billing::{ChannelState, Channels, Role, TokenBuckets, RECEIPT_EVERY_DEFAULT};
 use super::identity::Identity;
 use super::leases::SessionLease;
-use super::proto::{PayStopReason, PeerId, TaskId};
+use super::proto::{Envelope, PayStopReason, PeerId, TaskId};
 use std::collections::{HashMap, VecDeque};
 
 /// Characters per billed token.
@@ -203,6 +203,12 @@ pub(crate) struct Link {
     pub emitted_chars: usize,
     /// Provider: the model finished, waiting for `held` to drain.
     pub done: Option<Completed>,
+    /// Provider: the answer was assembled from sub-tasks (a worker fan-out), so the
+    /// model never streamed it. Its Result waits here while the text is metered out as
+    /// tokens (queued in `held`), then goes out after the last chunk.
+    pub fan_result: Option<Envelope>,
+    /// Provider: sequence number of the final (empty) token of a fan-out answer.
+    pub fan_seq: u64,
     /// Provider: a halt reason found while draining (acted on by the next tick).
     pub halt: Option<PayStopReason>,
     /// Provider: the Result went out; waiting for the last receipt.
@@ -241,6 +247,8 @@ impl Link {
             held: VecDeque::new(),
             emitted_chars: 0,
             done: None,
+            fan_result: None,
+            fan_seq: 0,
             halt: None,
             settling_since: None,
             stopped: false,

@@ -1850,15 +1850,22 @@ impl Agent {
                                 attempt,
                             },
                         };
-                        return vec![
-                            Action::Publish(final_env),
-                            Action::Show {
-                                root_id,
-                                task_id: parent,
-                                by: self.peer_id.clone(),
-                                text: format!("(aggregated: {text})"),
-                            },
-                        ];
+                        let show = Action::Show {
+                            root_id,
+                            task_id: parent,
+                            by: self.peer_id.clone(),
+                            text: format!("(aggregated: {text})"),
+                        };
+                        // On a paid channel the assembled answer is streamed (and paid for) first.
+                        #[cfg(feature = "swarm-paid")]
+                        let final_env = match self.paid_fanout_result(final_env.clone(), now_ms) {
+                            Some(mut acts) => {
+                                acts.push(show);
+                                return acts;
+                            }
+                            None => final_env,
+                        };
+                        return vec![Action::Publish(final_env), show];
                     }
                 }
 

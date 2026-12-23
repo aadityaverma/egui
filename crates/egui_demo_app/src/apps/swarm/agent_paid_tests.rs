@@ -20,11 +20,13 @@ struct Gen {
     per_poll: usize,
     cancelled: Vec<TaskId>,
     started: Vec<(TaskId, Job)>,
+    /// Scripted Route replies (default: `answer`).
+    routes: VecDeque<String>,
 }
 
 impl Gen {
     fn new(answers: Vec<String>) -> Self {
-        Self { answers: answers.into(), active: Vec::new(), per_poll: usize::MAX, cancelled: Vec::new(), started: Vec::new() }
+        Self { answers: answers.into(), active: Vec::new(), per_poll: usize::MAX, cancelled: Vec::new(), started: Vec::new(), routes: VecDeque::new() }
     }
 }
 
@@ -32,7 +34,7 @@ impl Inference for Gen {
     fn start(&mut self, task_id: &str, job: Job, _prompt: &str) {
         self.started.push((task_id.to_owned(), job));
         let text = match job {
-            Job::Route => r#"{"action":"answer"}"#.to_owned(),
+            Job::Route => self.routes.pop_front().unwrap_or_else(|| r#"{"action":"answer"}"#.to_owned()),
             Job::Answer => self.answers.pop_front().unwrap_or_else(|| "ok".to_owned()),
         };
         let chunks: VecDeque<String> = if job == Job::Route {
@@ -960,4 +962,87 @@ fn credits_are_conserved_over_randomized_sessions_with_drops_renewals_and_cancel
     }
     // Credits only ever disappear (a receipt lost on the wire), never appear.
     let _ = burned_total;
+}
+
+// ------------------------------------------------------------------ whole answer in one tick
+
+#[test]
+fn whole_answer_and_result_in_one_tick_is_paid_exactly() {
+    let text = "[stub] short answer".to_owned();
+    let mut net = three(vec![text]);
+    // per_poll stays unbounded: every token piece and the Done arrive together.
+    let root = net.submit(0, "quick one");
+    net.run(8_000, 50);
+    assert!(net.closed(0, &root), "the root finished");
+    let (spent, earned) = (net.nodes[0].wallet.spent_mc, net.nodes[1].wallet.earned_mc);
+    assert!(spent > 0, "buyer debited");
+    assert_eq!(spent, earned, "provider credited the same");
+    assert_eq!(net.nodes[0].wallet.balance_mc + spent, START_MC);
+    assert!(net.nodes[0].agent.paid.links.is_empty() && net.nodes[1].agent.paid.links.is_empty());
+    assert!(net.nodes[0].agent.paid.channels.is_empty() && net.nodes[1].agent.paid.channels.is_empty());
+    assert_eq!(net.nodes[1].agent.paid_view().served_priority, 1);
+}
+
+#[test]
+fn whole_long_answer_in_one_tick_is_paid_exactly() {
+    let mut net = three(vec![long_text(1000)]);
+    let root = net.submit(0, "long one");
+    net.run(8_000, 50);
+    assert!(net.closed(0, &root));
+    let want = amount_for(250, PRICE);
+    assert_eq!(net.nodes[0].wallet.spent_mc, want);
+    assert_eq!(net.nodes[1].wallet.earned_mc, want);
+}
+
+/// The Priority provider splits the task and a third peer answers the sub-tasks, so the model
+/// behind the paid channel never streams the answer: the assembled text is what gets billed.
+fn split_at_provider(child_answers: Vec<String>) -> (Net, String) {
+    let mut net = three(vec![]);
+    net.nodes[1].mdl.routes.push_back(r#"{"action":"split","subtasks":["part one","part two"]}"#.into());
+    net.nodes[2].mdl.answers = child_answers.into();
+    let root = net.submit(0, "split me");
+    net.run(8_000, 50);
+    (net, root)
+}
+
+#[test]
+fn a_provider_that_splits_the_task_is_paid_for_the_assembled_answer() {
+    let (net, root) = split_at_provider(vec!["[stub] part one".into(), "[stub] part two".into()]);
+    assert!(net.closed(0, &root), "the root finished");
+    let assembled = "[stub] part one | [stub] part two";
+    let want = amount_for(tokens_for_chars(assembled.chars().count()), PRICE);
+    let (spent, earned) = (net.nodes[0].wallet.spent_mc, net.nodes[1].wallet.earned_mc);
+    assert_eq!(spent, earned, "debit equals credit");
+    assert_eq!(spent, want, "billed for exactly the tokens delivered");
+    assert!(spent > 0 || want == 0);
+    assert_eq!(net.nodes[0].wallet.balance_mc + spent, START_MC);
+    assert!(net.nodes[0].agent.paid.links.is_empty() && net.nodes[1].agent.paid.links.is_empty());
+    assert!(net.nodes[0].agent.paid.channels.is_empty() && net.nodes[1].agent.paid.channels.is_empty());
+    assert_eq!(net.nodes[1].agent.paid_view().served_priority, 1);
+    // the buyer got the assembled text as a metered stream on the Priority task, not only a bare Result
+    assert!(net.of_kind(Kind::Token).iter().any(|t| t.task_id == root && t.origin == net.nodes[1].id()));
+}
+
+#[test]
+fn a_long_split_answer_is_receipted_and_paid_in_full() {
+    let (net, root) = split_at_provider(vec![long_text(600), long_text(600)]);
+    assert!(net.closed(0, &root));
+    let total = 600 + 600 + 3; // two parts and the " | " between them
+    let want = amount_for(tokens_for_chars(total), PRICE);
+    assert!(want > 0);
+    assert_eq!(net.nodes[0].wallet.spent_mc, want);
+    assert_eq!(net.nodes[1].wallet.earned_mc, want);
+    assert!(net.of_kind(Kind::Receipt).len() >= 2);
+    assert!(net.nodes[0].agent.paid.links.is_empty() && net.nodes[1].agent.paid.links.is_empty());
+}
+
+#[test]
+fn e2e_sized_answer_in_one_tick_is_paid() {
+    let text = format!("[stub] priority {}", "lorem ipsum dolor sit amet ".repeat(11));
+    let mut net = three(vec![text]);
+    let root = net.submit(0, "priority x");
+    net.run(8_000, 50);
+    assert!(net.closed(0, &root));
+    assert!(net.nodes[0].wallet.spent_mc > 0);
+    assert_eq!(net.nodes[0].wallet.spent_mc, net.nodes[1].wallet.earned_mc);
 }

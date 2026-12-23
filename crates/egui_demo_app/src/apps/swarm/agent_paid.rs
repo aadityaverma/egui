@@ -585,11 +585,16 @@ impl Agent {
         }
         self.paid_refund_free(task, used_chars, now_ms);
         self.paid.task_lane.remove(task);
-        if let Some(ch) = self.paid.link_key_for_task(task, Role::Provider) {
-            if let Some(l) = self.paid.links.get_mut(&ch) {
-                l.settling_since = Some(now_ms);
+        // A worker that split the task into sub-tasks is not done: its channel stays open
+        // until the assembled answer has been streamed and paid for (`paid_fanout_result`).
+        let fanning = self.fanouts.values().any(|f| f.parent_task == task);
+        if !fanning {
+            if let Some(ch) = self.paid.link_key_for_task(task, Role::Provider) {
+                if let Some(l) = self.paid.links.get_mut(&ch) {
+                    l.settling_since = Some(now_ms);
+                }
+                self.paid_try_settle(&ch, now_ms);
             }
-            self.paid_try_settle(&ch, now_ms);
         }
         self.paid_pump_lanes(inf, now_ms)
     }
@@ -679,7 +684,8 @@ impl Agent {
                 Emit::Wait => break,
                 Emit::Halt(r) => return (out, Some(r)),
             }
-            let Some(env) = self.in_flight.iter().find(|f| f.env.task_id == task_id).map(|f| f.env.clone()) else {
+            let fan_env = link.fan_result.clone();
+            let Some(env) = self.in_flight.iter().find(|f| f.env.task_id == task_id).map(|f| f.env.clone()).or(fan_env) else {
                 break;
             };
             let chars = delta.chars().count();
@@ -711,6 +717,53 @@ impl Agent {
         Err(outcome)
     }
 
+    /// A worker finished a fan-out: `result` is the answer assembled from its sub-tasks.
+    /// On a paid channel the text is metered out as tokens first (the buyer is billed for
+    /// exactly the tokens delivered, never for the sub-tasks), then the Result follows.
+    /// `None`: not a paid channel, publish the Result as usual.
+    pub(super) fn paid_fanout_result(&mut self, result: Envelope, now_ms: u64) -> Option<Vec<Action>> {
+        let ch = self.paid.link_key_for_task(&result.task_id, Role::Provider)?;
+        let Payload::Result { text, .. } = &result.payload else {
+            return None;
+        };
+        let text = if self.paid.garbage { garble(text) } else { text.clone() };
+        let chars: Vec<char> = text.chars().collect();
+        let chunks: Vec<(u64, String)> = chars.chunks(8).enumerate().map(|(i, c)| (i as u64, c.iter().collect())).collect();
+        let l = self.paid.links.get_mut(&ch)?;
+        l.fan_seq = chunks.len() as u64;
+        l.held.extend(chunks);
+        l.fan_result = Some(result);
+        let (mut out, halt) = self.paid_drain(&ch, now_ms);
+        if let (Some(r), Some(l)) = (halt, self.paid.links.get_mut(&ch)) {
+            l.halt.get_or_insert(r);
+        }
+        out.extend(self.paid_fanout_flush(&ch, now_ms));
+        Some(out)
+    }
+
+    /// Once a fan-out answer is fully streamed: final token, the Result, then wait for the last receipt.
+    fn paid_fanout_flush(&mut self, ch: &str, now_ms: u64) -> Vec<Action> {
+        let Some(l) = self.paid.links.get_mut(ch) else {
+            return Vec::new();
+        };
+        if !l.held.is_empty() || l.halt.is_some() || l.fan_result.is_none() {
+            return Vec::new();
+        }
+        let (Some(env), n, attempt, peer, task) = (l.fan_result.take(), l.fan_seq, l.attempt, l.peer.clone(), l.task_id.clone()) else {
+            return Vec::new();
+        };
+        l.settling_since = Some(now_ms);
+        let mut out = Vec::new();
+        if n > 0 {
+            self.links.record_sent(&(task.clone(), attempt), &peer, n, String::new(), true, now_ms);
+            out.push(Action::Publish(self.token_envelope(&env, &peer, attempt, n, String::new(), true)));
+        }
+        self.links.drop_sender(&(task, attempt));
+        out.push(Action::Publish(env));
+        self.paid_try_settle(ch, now_ms);
+        out
+    }
+
     /// End a paid channel from the provider side: stop the model, send the
     /// partial result, settle what the receipts cover.
     fn paid_halt(&mut self, ch: &str, reason: PayStopReason, send_stop: bool, inf: &mut dyn Inference, now_ms: u64) -> Vec<Action> {
@@ -729,6 +782,16 @@ impl Agent {
             )));
         }
         inf.cancel(&task);
+        let fan = self.paid.links.get_mut(ch).and_then(|l| l.fan_result.take());
+        if let Some(mut result) = fan {
+            // A fan-out answer cut short: send what the buyer's receipts let through.
+            if let Payload::Result { text, partial, .. } = &mut result.payload {
+                *text = text.chars().take(emitted).collect();
+                *partial = true;
+            }
+            self.links.drop_sender(&(task.clone(), attempt));
+            out.push(Action::Publish(result));
+        }
         if let Some(idx) = self.in_flight.iter().position(|f| f.env.task_id == task) {
             let flight = self.in_flight.remove(idx);
             let key = (task.clone(), attempt);
@@ -843,6 +906,10 @@ impl Agent {
             };
             if let Some(r) = l.halt {
                 out.extend(self.paid_halt(&ch, r, true, inf, now_ms));
+                continue;
+            }
+            if l.held.is_empty() && l.fan_result.is_some() {
+                out.extend(self.paid_fanout_flush(&ch, now_ms));
                 continue;
             }
             if l.held.is_empty() && l.done.is_some() {
