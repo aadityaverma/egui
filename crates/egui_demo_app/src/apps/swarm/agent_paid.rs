@@ -41,6 +41,9 @@ pub(super) struct BidTerms {
     pub decline: Option<RejectReason>,
 }
 
+/// How long past its voucher's expiry an unclosed buyer channel keeps its hold.
+const HOLD_GRACE_MS: u64 = 30_000;
+
 /// Wallet balance is re-read this often (another tab may share the wallet).
 const BALANCE_POLL_MS: u64 = 10_000;
 /// The reputation book is saved at most this often.
@@ -158,7 +161,7 @@ impl Agent {
                 self.paid.balance_mc = balance_mc;
                 self.paid.earned_mc = self.paid.earned_mc.saturating_add(credited_mc);
             }
-            WalletResult::Rails(_) => {}
+            WalletResult::Metered | WalletResult::Rails(_) => {}
         }
         Vec::new()
     }
@@ -355,6 +358,9 @@ impl Agent {
         }
         self.paid.links.insert(v.channel_id.clone(), link);
         let hold = amount_for(v.max_tokens, v.price_per_1k);
+        if let Some(l) = self.paid.links.get_mut(&v.channel_id) {
+            l.held_tokens = v.max_tokens;
+        }
         self.paid.balance_mc = self.paid.balance_mc.saturating_sub(hold);
         self.paid.wallet_out.push(WalletCall::Reserve { channel_id: v.channel_id.clone(), amount_mc: hold });
         Ok(Some(v))
@@ -766,8 +772,10 @@ impl Agent {
             }
         }
         let amount = st.settlement_amount();
-        if amount > 0 {
-            self.paid.wallet_out.push(WalletCall::Earn { channel_id: ch.to_owned(), amount_mc: amount });
+        if let (true, Some(r)) = (amount > 0, st.last_receipt.as_ref()) {
+            // Never more than the voucher's terms allow (the buyer's hold covers that much).
+            let cap_mc = amount_for(st.voucher.max_tokens, st.voucher.price_per_1k);
+            self.paid.wallet_out.push(WalletCall::Earn { channel_id: ch.to_owned(), seq: r.seq, amount_mc: amount, cap_mc });
         }
         self.paid.served_priority = self.paid.served_priority.saturating_add(1);
     }
@@ -866,6 +874,13 @@ impl Agent {
                         Payload::PayStop { attempt, channel_id: ch.clone(), reason: PayStopReason::Cancelled },
                     )));
                 }
+                self.paid_settle_buyer(&ch);
+                continue;
+            }
+            // A channel nobody closed (the Assign never landed, the stream vanished): once the
+            // voucher is long expired nothing more can be signed; release its hold.
+            let expired = self.paid.channels.get(&ch).is_some_and(|st| now_ms >= st.voucher.expires_ms.saturating_add(HOLD_GRACE_MS));
+            if expired {
                 self.paid_settle_buyer(&ch);
                 continue;
             }
@@ -1216,6 +1231,11 @@ impl Agent {
         match self.offer_to(&sid, &sid, prompt, vec![second], false, now_ms) {
             Some(actions) => {
                 self.paid.spot_started += 1;
+                // The spot check re-sends the buyer's prompt to a second peer. When that prompt is
+                // derived from the user's documents, the privacy meter must count it.
+                if prompt_is_file_derived(prompt) {
+                    self.paid.wallet_out.push(WalletCall::MeterFiles { bytes: prompt.len() as u64 });
+                }
                 actions
             }
             None => {
@@ -1289,12 +1309,12 @@ impl Agent {
             return None;
         }
         let ch = self.paid.link_key_for_task(task, Role::Buyer)?;
-        let (charged, live) = {
+        let (charged, live, held) = {
             let l = self.paid.links.get(&ch)?;
             if l.peer != origin || l.attempt != attempt || l.stopped {
                 return None;
             }
-            (l.session_charged, l.session.clone()?)
+            (l.session_charged, l.session.clone()?, l.held_tokens)
         };
         let st = self.paid.channels.get_mut(&ch)?;
         let mut session = live;
@@ -1304,7 +1324,7 @@ impl Agent {
             return None;
         }
         let id = self.paid.identity.as_ref()?;
-        let new = billing::renew_voucher(id, &st.voucher, expires, max_tokens.min(SESSION_MAX_TOKENS));
+        let new = billing::renew_voucher(id, &st.voucher, expires, max_tokens.min(SESSION_MAX_TOKENS).min(held));
         st.replace_voucher(new.clone());
         let sent = st.tokens_sent;
         if let Some(l) = self.paid.links.get_mut(&ch) {
@@ -1350,6 +1370,12 @@ impl Agent {
     }
 }
 
+/// The prompt carries the user's file content: the swarm's private-files marker, or a
+/// quoted document answer from an earlier docs turn.
+fn prompt_is_file_derived(prompt: &str) -> bool {
+    crate::apps::swarm::files::strip(prompt).0 || prompt.contains("<<<DOCUMENT")
+}
+
 /// Same length as `delta`, but symbols: what a broken or hostile provider streams.
 /// (No `%`: the test snapshot rides in the URL hash and is percent-decoded.)
 fn garble(delta: &str) -> String {
@@ -1378,9 +1404,13 @@ mod reputation_storage {
         }
     }
 
-    /// `key=1` in the page URL, honoured only together with `test=1`.
+    /// `key=1` in the page URL, honoured only together with `test=1` AND only in a
+    /// build made with the `test-hooks` cargo feature (never in a release build).
     #[cfg(target_arch = "wasm32")]
     pub(super) fn url_flag(key: &str) -> bool {
+        if !cfg!(feature = "test-hooks") {
+            return false;
+        }
         let search = web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default();
         let has = |k: &str| search.trim_start_matches('?').split('&').any(|p| p == format!("{k}=1"));
         has("test") && has(key)

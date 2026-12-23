@@ -37,6 +37,9 @@ swarm-sealed = ["swarm-signed"]
 # Needs signatures for vouchers and receipts and leases for the Assign handshake.
 # Off: wire types still parse (fields default) and everything is served as Free.
 swarm-paid = ["swarm-leases", "swarm-signed"]
+# URL test hooks that make a node misbehave or pace itself (`garbage=1`, `tok_per_s=`), each also needing
+# `test=1`. OFF in release builds: build.sh adds it only when POCAGI_TEST_HOOKS=1 (browser suites).
+test-hooks = []
 
 accessibility_inspector = ["dep:accesskit", "dep:accesskit_consumer", "eframe/accesskit"]
 easymark = [] # easymark is off by default, because it a pretty shitty markup language

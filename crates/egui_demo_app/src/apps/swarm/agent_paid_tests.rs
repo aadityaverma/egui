@@ -3,7 +3,7 @@
 //! (The pure halves live in `billing.rs` and `agent::lanes`.)
 
 use super::*;
-use crate::apps::swarm::billing::{amount_for, RECEIPT_TIMEOUT_MS, STALL_MS};
+use crate::apps::swarm::billing::{self, amount_for, ChannelState, Role, VerifyCtx, RECEIPT_TIMEOUT_MS, STALL_MS};
 use crate::apps::swarm::identity::Identity;
 use crate::apps::swarm::paid::{pump_wallet, tokens_for_chars, BuyTerms, MockWallet};
 use crate::apps::swarm::proto::{Lane, PayStopReason};
@@ -811,4 +811,153 @@ fn reputation_persists_through_json() {
     let mut fresh = Node::new("fresh", vec![], true);
     fresh.agent.load_reputation_json(&json);
     assert_eq!(fresh.agent.paid.rep.obs(&prov), 1);
+}
+
+// ------------------------------------------------------------------ credit conservation (M6)
+
+#[test]
+fn a_session_renewal_never_raises_the_cap_above_the_hold() {
+    let text = long_text(12_000); // 3000 tokens: more than the 2048-token hold
+    let mut net = three(vec![text]);
+    for n in &mut net.nodes {
+        set_lease_ms(&mut n.agent, 8_000);
+    }
+    net.nodes[0].agent.set_buy(buyer_terms(true));
+    net.nodes[1].mdl.per_poll = 2;
+    let _root = net.submit(0, "a long session");
+    net.run(25_000, 100); // several renewals while it streams
+    net.nodes[1].mdl.per_poll = usize::MAX;
+    net.run(30_000, 100);
+    let first = net
+        .of_kind(Kind::Assign)
+        .into_iter()
+        .find_map(|a| match &a.payload {
+            Payload::Assign { voucher: Some(v), .. } => Some(v.clone()),
+            _ => None,
+        })
+        .expect("assign voucher");
+    let renewed: Vec<_> = net
+        .of_kind(Kind::Ack)
+        .into_iter()
+        .filter_map(|e| match &e.payload {
+            Payload::RenewAck { voucher: Some(v), .. } => Some(v.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!renewed.is_empty(), "the session was renewed");
+    assert!(renewed.iter().all(|v| v.max_tokens == first.max_tokens), "a renewal extends time, never the cap");
+    let hold = amount_for(first.max_tokens, first.price_per_1k);
+    assert!(net.nodes[0].wallet.spent_mc <= hold, "never charged beyond the hold");
+    assert!(net.nodes[1].wallet.earned_mc <= net.nodes[0].wallet.spent_mc, "no credits from nothing");
+    assert_eq!(net.nodes[0].wallet.held_mc(), 0, "hold released");
+}
+
+#[test]
+fn a_provider_refuses_a_renewal_that_raises_the_cap() {
+    let p = Identity::generate();
+    let me = Identity::generate();
+    let from = p.peer_id();
+    let mut t = billing::VoucherTerms {
+        provider: me.peer_id(),
+        task_id: "t".into(),
+        attempt: 1,
+        model_id: "m".into(),
+        max_tokens: 2048,
+        price_per_1k: PRICE,
+        rail: "mock".into(),
+        session: true,
+        nonce: 1,
+        ttl_ms: 20_000,
+    };
+    t.session = true;
+    let v0 = billing::sign_voucher(&p, &t, 0);
+    let mut st = ChannelState::new(v0.clone(), Role::Provider, 64, 0);
+    let big = billing::renew_voucher(&p, &v0, 40_000, 100_000);
+    let me_id = me.peer_id();
+    let ctx = VerifyCtx { me: &me_id, sender: &from, task_id: "t", attempt: 1, my_price: PRICE, now_ms: 15_000 };
+    assert_eq!(st.adopt_renewal(big, &ctx), Err(billing::BillErr::BadRenewal));
+}
+
+#[test]
+fn earn_is_idempotent_per_channel_seq_and_capped() {
+    use crate::apps::swarm::paid::{Wallet, WalletCall, WalletResult};
+    let mut w = MockWallet::new(0);
+    let earn = |seq, amount_mc, cap_mc| WalletCall::Earn { channel_id: "c".into(), seq, amount_mc, cap_mc };
+    let credited = |r: WalletResult| match r {
+        WalletResult::Earned { credited_mc, .. } => credited_mc,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(credited(w.call(earn(2, 10, 100))), 10);
+    assert_eq!(credited(w.call(earn(2, 10, 100))), 0, "replay of the same seq");
+    assert_eq!(credited(w.call(earn(1, 50, 100))), 0, "an older seq never pays");
+    assert_eq!(credited(w.call(earn(3, 30, 100))), 20, "a newer seq pays the difference");
+    assert_eq!(credited(w.call(earn(4, 500, 100))), 70, "capped at the voucher's terms");
+    assert_eq!(w.earned_mc, 100);
+}
+
+/// Tiny deterministic PRNG for the property test.
+fn xorshift(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+#[test]
+fn credits_are_conserved_over_randomized_sessions_with_drops_renewals_and_cancels() {
+    let mut burned_total = 0u64;
+    for seed in 1..=24u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let len = 200 + (xorshift(&mut rng) % 12_000) as usize;
+        let session = xorshift(&mut rng) % 2 == 0;
+        let per_poll = [1usize, 2, 4, usize::MAX][(xorshift(&mut rng) % 4) as usize];
+        let drop_receipt_pct = [0u64, 0, 15, 40][(xorshift(&mut rng) % 4) as usize];
+        let drop_token_pct = [0u64, 5][(xorshift(&mut rng) % 2) as usize];
+        let cancel = xorshift(&mut rng) % 3 == 0;
+
+        let mut net = three(vec![long_text(len)]);
+        for n in &mut net.nodes {
+            set_lease_ms(&mut n.agent, 8_000);
+        }
+        net.nodes[0].agent.set_buy(buyer_terms(session));
+        net.nodes[1].mdl.per_poll = per_poll;
+        let dropped_receipts = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let dr = dropped_receipts.clone();
+        let mut frng = rng;
+        net.filter = Box::new(move |e| {
+            let pct = match e.kind {
+                Kind::Receipt => drop_receipt_pct,
+                Kind::Token => drop_token_pct,
+                _ => 0,
+            };
+            if pct > 0 && xorshift(&mut frng) % 100 < pct {
+                if e.kind == Kind::Receipt {
+                    dr.set(dr.get() + 1);
+                }
+                return None;
+            }
+            Some(e.clone())
+        });
+        let root = net.submit(0, "randomized");
+        net.run(if cancel { 2_000 } else { 12_000 }, 100);
+        if cancel {
+            let a = net.nodes[0].agent.cancel(&root);
+            net.deliver(a);
+        }
+        net.run(100_000, 250); // past every receipt timeout and the unclosed-channel grace
+
+        let (spent, earned) = (net.nodes[0].wallet.spent_mc, net.nodes[1].wallet.earned_mc);
+        let hold = amount_for(2048, PRICE);
+        assert!(earned <= spent, "seed {seed}: provider credited {earned} > buyer debited {spent}");
+        assert!(spent <= hold, "seed {seed}: buyer debited {spent} beyond the hold {hold}");
+        if dropped_receipts.get() == 0 {
+            assert_eq!(earned, spent, "seed {seed}: with every receipt delivered the books match");
+        }
+        burned_total += spent - earned;
+        assert_eq!(net.nodes[0].wallet.held_mc(), 0, "seed {seed}: no hold left behind");
+        assert_eq!(net.nodes[0].wallet.balance_mc + spent, START_MC, "seed {seed}: buyer balance conserved");
+        assert_eq!(net.nodes[1].wallet.balance_mc, START_MC + earned, "seed {seed}: provider balance conserved");
+    }
+    // Credits only ever disappear (a receipt lost on the wire), never appear.
+    let _ = burned_total;
 }
