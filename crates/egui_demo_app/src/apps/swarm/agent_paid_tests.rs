@@ -95,6 +95,7 @@ impl Node {
         let mut agent = Agent::new(id.peer_id(), name.to_owned(), "qwen".into());
         if paid {
             agent.enable_paid(id);
+            agent.paid.spot_rate_bp = 0; // deterministic tests; the spot-check tests turn it on
         }
         set_lease_ms(&mut agent, 20_000);
         Self { agent, mdl: Gen::new(answers), wallet: MockWallet::new(START_MC) }
