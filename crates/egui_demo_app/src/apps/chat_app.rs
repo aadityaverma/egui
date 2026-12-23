@@ -1769,15 +1769,12 @@ impl ChatApp {
         self.applied = self.server_fingerprint();
         providers::set_server_engine(self.applied.is_some());
         let profile = request::normalise_profile(&self.profile);
-        match self.providers.config_json(profile) {
-            Some(config) => {
-                self.status = "Connecting…".to_owned();
-                config
-            }
-            None => {
-                self.status = format!("Loading {}…", self.heading_model());
-                self.model_config().to_json()
-            }
+        if let Some(config) = self.providers.config_json(profile) {
+            self.status = "Connecting…".to_owned();
+            config
+        } else {
+            self.status = format!("Loading {}…", self.heading_model());
+            self.model_config().to_json()
         }
     }
 

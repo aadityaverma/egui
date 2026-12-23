@@ -4,6 +4,9 @@
 //! `ui/search`) masks the query, asks pocagi.com/search and returns the prompt
 //! block with its source list. Only the typed query leaves the device.
 
+// The bridge calls that use most of this exist only on the web.
+#![cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
+
 use super::llm_errors::wait_text;
 use super::providers::MaskMode;
 use serde::{Deserialize, Serialize};

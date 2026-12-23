@@ -1,4 +1,4 @@
-//! Where the chat model runs: this device (WebLLM) or an OpenAI-compatible server
+//! Where the chat model runs: this device (`WebLLM`) or an OpenAI-compatible server
 //! (pocagi `src/ui/engines/openai_compat.js`). Plain data and views, testable on the host.
 //!
 //! Privacy rules: an API key lives in memory only, unless the person ticks
@@ -566,7 +566,6 @@ pub fn consent_ui(ui: &mut egui::Ui, p: &mut ProviderSettings, sent: Option<u64>
 }
 
 /// Bytes sent to other servers, out of a `pocagiMeter.snapshot()` JSON string.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
 pub fn other_sent_from_snapshot(json: &str) -> Option<u64> {
     let v: Value = serde_json::from_str(json).ok()?;
     v.get("other")?.get("sent")?.as_f64().map(|n| n as u64)
