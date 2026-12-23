@@ -222,6 +222,7 @@ impl Inference for LocalModel {
                     // child instruction, not the assembled context.
                     match super::swarm::borrow::strip(prompt) {
                         Some((m, _)) => {
+                            super::swarm::borrow::note_received(&m);
                             format!("[stub] {}", super::swarm::borrow::last_user_text(&m).unwrap_or_default())
                         }
                         None => {
@@ -294,7 +295,10 @@ impl Inference for LocalModel {
         ]);
         // A borrowed chat turn brings its own messages and decoding options (constrained UI).
         let (request, options) = match super::swarm::borrow::strip(prompt) {
-            Some((m, o)) => (m, o),
+            Some((m, o)) => {
+                super::swarm::borrow::note_received(&m);
+                (m, o)
+            }
             None => (messages.to_string(), None),
         };
 
@@ -1783,6 +1787,7 @@ impl SwarmDemo {
             "roles": Self::roles_json(core.agent.as_ref()),
             "room": self.room_json(),
             "borrow": self.borrow_json(),
+            "borrow_received": super::swarm::borrow::received(),
             "signed_required": cfg!(feature = "swarm-signed"),
             "search": search,
             "peers": peers,
@@ -1839,6 +1844,11 @@ impl SwarmDemo {
                             super::team_rooms::adopt(&spec);
                         }
                     }
+                    "borrow_submit" => {
+                        if let Some(text) = query_param(&search, "text").filter(|t| !t.trim().is_empty()) {
+                            self.borrow_submit(ctx, &text, query_param(&search, "docs").as_deref() == Some("1"));
+                        }
+                    }
                     "submit" => {
                         if let Some(text) = query_param(&search, "text") {
                             if !text.trim().is_empty() {
@@ -1861,7 +1871,6 @@ impl SwarmDemo {
     }
 
     fn send(&mut self, index: usize, ctx: &egui::Context) {
-        let now = self.now_ms(ctx);
         let Some(session) = self.sessions.get(index) else {
             return;
         };
@@ -1873,13 +1882,46 @@ impl SwarmDemo {
         if text.trim().is_empty() {
             return;
         }
+        let wire_text = if self.ask_files { super::swarm::files::mark(&text) } else { text.clone() };
+        self.send_wire(index, ctx, target, text, wire_text);
+    }
+
+    /// Test hook (`action=borrow_submit`): a borrowed turn built like the chat's (document exchanges
+    /// left out unless `docs=1`) and sent directly to the room's chosen lender, never to the room.
+    #[cfg(target_arch = "wasm32")]
+    fn borrow_submit(&mut self, ctx: &egui::Context, text: &str, include_docs: bool) {
+        use super::team_rooms::{BorrowOffer, borrow_offer, gpu_ok};
+        let members = self.core.borrow().members.clone();
+        let BorrowOffer::Available { peer_id, .. } = borrow_offer(gpu_ok(), &members) else {
+            return;
+        };
+        // An earlier chat exchange, and an earlier answer taken from the user's documents.
+        let exchanges = [
+            ("earlier chat question", "earlier chat answer".to_owned(), false),
+            (
+                "what is Q3 payroll by department",
+                super::docs_chat::history_form("DOCSECRET-PAYROLL: Engineering 412000"),
+                true,
+            ),
+        ];
+        let mut messages = vec![serde_json::json!({ "role": "system", "content": "You are a helpful assistant." })];
+        for (u, a, _) in super::swarm::borrow::select_history(&exchanges, |e| e.2, include_docs) {
+            messages.push(serde_json::json!({ "role": "user", "content": u }));
+            messages.push(serde_json::json!({ "role": "assistant", "content": a }));
+        }
+        messages.push(serde_json::json!({ "role": "user", "content": text }));
+        let wire = super::swarm::borrow::mark(&serde_json::Value::Array(messages).to_string(), None);
+        self.send_wire(0, ctx, Some(peer_id), text.to_owned(), wire);
+    }
+
+    fn send_wire(&mut self, index: usize, ctx: &egui::Context, target: Option<String>, text: String, wire_text: String) {
+        let now = self.now_ms(ctx);
 
         let mut core = self.core.borrow_mut();
         let core = &mut *core;
         let Some(agent) = core.agent.as_mut() else {
             return;
         };
-        let wire_text = if self.ask_files { super::swarm::files::mark(&text) } else { text.clone() };
         let actions = agent.submit(wire_text, target.clone(), now);
         if Self::swarm_test_mode() {
             // Test mode closes a root on one answer; `quorum=N` (e2e) keeps a real vote.

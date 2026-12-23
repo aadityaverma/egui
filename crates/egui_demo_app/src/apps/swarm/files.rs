@@ -256,6 +256,9 @@ pub fn finish_answer(run: &GroundedRun, answer: &str) -> (String, bool) {
         out.push_str(&named.join(", "));
         out.push(']');
     }
+    // Privacy meter (security review M7): this answer was built from the user's private files and is
+    // about to leave the device as a swarm result.
+    crate::apps::landing::mark_files_sent(out.len());
     (out, true)
 }
 
@@ -470,8 +473,16 @@ mod tests {
             nothing: false,
             cap_words: 25,
         };
+        let before = crate::apps::landing::marked_files_bytes();
         let (text, grounded) = finish_answer(&run, "from q3_budget.txt: 4.2m");
         assert!(grounded && !text.contains("q3_budget") && text.ends_with("[from: pub.md]"));
+        // M7: an answer built from private files marks the privacy meter with what is sent.
+        assert_eq!(crate::apps::landing::marked_files_bytes() - before, text.len() as u64);
+        // "nothing relevant" sends no file-derived bytes.
+        let none = GroundedRun { nothing: true, passages: vec![], sources: vec![], all_names: vec![], cap_words: 25 };
+        let before = crate::apps::landing::marked_files_bytes();
+        finish_answer(&none, "x");
+        assert_eq!(crate::apps::landing::marked_files_bytes(), before);
         // The prompt carries no names either.
         let g = lib().ground("zeppelin budget").unwrap();
         assert!(!grounded_prompt(&g, "zeppelin budget").contains("q3_budget"));
