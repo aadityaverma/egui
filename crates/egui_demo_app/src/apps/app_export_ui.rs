@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use std::{cell::RefCell, collections::{BTreeSet, VecDeque}, rc::Rc};
 
 pub const LIVE_NOTE: &str = "Live: the file carries a small formula engine and the part of your sheet these outputs depend on. Change an input and everything inside that part recalculates.";
+pub const SNAPSHOT_CONSTANTS_WARNING: &str = "The precomputed results are calculated from these typed-in cells of your sheet, and a grid can reveal one of them (for example when an output is this value times an input). Approve each one you are happy to show.";
 pub const SNAPSHOT_NOTE: &str = "Snapshot: the file carries precomputed results for the ranges you choose. Tiny, but only those combinations work; other values snap to the nearest precomputed one.";
 pub const LIVE_WARNING: &str = "Everything listed below is written into the file in plain text. Anyone who gets the file can read it.";
 pub const FILE_WARNING: &str = "Anyone who gets this file can read it.";
@@ -362,14 +363,30 @@ impl AppExportPanel {
         estimate_snapshot(&axes, Self::selected(&self.outputs).count())
     }
 
+    fn constants_list(&mut self, ui: &mut egui::Ui, constants: Vec<Constant>, changed: &mut bool) {
+        for c in &constants {
+            let mut on = self.approved.contains(&c.cell);
+            let text = format!("{} = {}  ({})", c.cell, value_text(&c.value), if c.label.is_empty() { "no label" } else { &c.label });
+            if ui.checkbox(&mut on, text).changed() {
+                if on {
+                    self.approved.insert(c.cell.clone());
+                } else {
+                    self.approved.remove(&c.cell);
+                }
+                *changed = true;
+            }
+        }
+    }
+
     fn constants_unapproved(&self) -> Vec<&Constant> {
         match &self.preview {
-            Some(p) if self.mode == Mode::Live => p.slice.constants.iter().filter(|c| !self.approved.contains(&c.cell)).collect(),
+            Some(p) => p.slice.constants.iter().filter(|c| !self.approved.contains(&c.cell)).collect(),
             _ => Vec::new(),
         }
     }
 
-    /// The Build button: a clean preview, every embedded value approved and (Live) the file warning acknowledged.
+    /// The Build button: a clean preview, every typed-in value the file embeds (Live) or its grid is computed from
+    /// (Snapshot, where a grid can reveal one, e.g. `=B7*B1`) approved, and the list confirmed.
     pub fn can_build(&self) -> bool {
         let Some(p) = &self.preview else { return false };
         self.open
@@ -379,7 +396,9 @@ impl AppExportPanel {
             && self.field_problem().is_none()
             && p.errors.is_empty()
             && self.previewed.as_deref() == Some(&self.request(true).to_string())
-            && (self.mode == Mode::Snapshot && self.snapshot_estimate().ok || self.mode == Mode::Live && self.constants_unapproved().is_empty() && self.confirmed)
+            && (self.mode == Mode::Live || self.snapshot_estimate().ok)
+            && self.constants_unapproved().is_empty()
+            && (self.confirmed || self.mode == Mode::Snapshot && p.slice.constants.is_empty())
     }
 
     /// True while the built app is exactly what the fields describe.
@@ -803,6 +822,12 @@ impl AppExportPanel {
         for w in &p.warnings {
             ui.colored_label(ui.visuals().warn_fg_color, crate::apps::docs_chat::clean_line(w, 400));
         }
+        if self.mode == Mode::Snapshot && !p.slice.constants.is_empty() {
+            ui.label(egui::RichText::new("Typed-in values behind the results").strong());
+            ui.colored_label(ui.visuals().warn_fg_color, SNAPSHOT_CONSTANTS_WARNING);
+            self.constants_list(ui, p.slice.constants.clone(), changed);
+            ui.checkbox(&mut self.confirmed, "I have read this list. I understand the precomputed results may reveal these values to anyone with the file.");
+        }
         if self.mode == Mode::Live && p.slice.cells > 0 {
             ui.label(egui::RichText::new(format!("What goes into the file ({} cells, {})", p.slice.cells, p.slice.functions.join(", "))).strong());
             ui.colored_label(ui.visuals().warn_fg_color, LIVE_WARNING);
@@ -811,18 +836,7 @@ impl AppExportPanel {
             }
             if !p.slice.constants.is_empty() {
                 ui.label("Typed-in values from your sheet (approve each one):");
-                for c in &p.slice.constants {
-                    let mut on = self.approved.contains(&c.cell);
-                    let text = format!("{} = {}  ({})", c.cell, value_text(&c.value), if c.label.is_empty() { "no label" } else { &c.label });
-                    if ui.checkbox(&mut on, text).changed() {
-                        if on {
-                            self.approved.insert(c.cell.clone());
-                        } else {
-                            self.approved.remove(&c.cell);
-                        }
-                        *changed = true;
-                    }
-                }
+                self.constants_list(ui, p.slice.constants.clone(), changed);
             }
             if !p.slice.formulas.is_empty() {
                 egui::CollapsingHeader::new(format!("Formulas ({})", p.slice.formulas.len())).default_open(p.slice.formulas.len() <= 6).show(ui, |ui| {
@@ -1043,13 +1057,19 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_needs_no_constants_but_a_grid_that_fits() {
+    fn snapshot_needs_approved_constants_and_a_grid_that_fits() {
         let mut p = panel();
         p.apply_command("mode:snapshot", 0.0);
         p.apply_command("input:Inputs!B2|Rate|0.06|0.12|0.005", 0.0);
         p.apply_command("output:Inputs!B4|EMI", 0.0);
         let mut p = previewed(p, reply(&["Inputs!B1"], &[]));
-        assert!(p.can_build(), "constants are not embedded in a Snapshot");
+        assert!(!p.can_build(), "a grid can reveal =B7*B1's B7: each typed-in value needs approval");
+        assert_eq!(p.constants_unapproved().len(), 1);
+        p.apply_command("approve:all", 1.0);
+        p.previewed = Some(p.request(true).to_string());
+        assert!(!p.can_build(), "list not confirmed");
+        p.confirmed = true;
+        assert!(p.can_build());
         p.apply_command("input:Inputs!B2|Rate|0.01|0.2|0.0000001", 0.0);
         p.previewed = Some(p.request(true).to_string());
         assert!(!p.can_build(), "too many points");

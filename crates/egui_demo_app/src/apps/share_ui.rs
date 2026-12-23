@@ -258,7 +258,8 @@ enum Op {
     Preview(String),
     Publish(String),
     Export,
-    Open(String),
+    /// (link text, fetch from peers)
+    Open(String, bool),
     Stop,
 }
 
@@ -275,7 +276,7 @@ mod js {
         #[wasm_bindgen(js_namespace = pocagiShare, catch, js_name = exportHtml)]
         pub fn export_html() -> Result<js_sys::Promise, JsValue>;
         #[wasm_bindgen(js_namespace = pocagiShare, catch)]
-        pub fn open(link: &str) -> Result<js_sys::Promise, JsValue>;
+        pub fn open(link: &str, opts: &str) -> Result<js_sys::Promise, JsValue>;
         #[wasm_bindgen(js_namespace = pocagiShare, catch, js_name = stopSharing)]
         pub fn stop_sharing() -> Result<js_sys::Promise, JsValue>;
     }
@@ -301,7 +302,7 @@ fn dispatch(op: Op, tag: u64, out: Events, ctx: &egui::Context) {
                 Op::Preview(j) => js::preview(j),
                 Op::Publish(j) => js::publish(j),
                 Op::Export => js::export_html(),
-                Op::Open(l) => js::open(l),
+                Op::Open(l, peers) => js::open(l, &json!({"peers": *peers}).to_string()),
                 Op::Stop => js::stop_sharing(),
             };
             let r = js::text(p).await;
@@ -650,9 +651,11 @@ enum ViewState {
 
 /// The read-only page a `#share=` link opens.
 pub struct ShareViewer {
+    link: String,
     state: ViewState,
     show_anyway: bool,
     events: Events,
+    ctx: egui::Context,
 }
 
 /// What the viewer wants after a frame.
@@ -673,10 +676,10 @@ impl ShareViewer {
                 summary: String::new(),
             }
         } else {
-            dispatch(Op::Open(link.text), 1, events.clone(), ctx);
+            dispatch(Op::Open(link.text.clone(), false), 1, events.clone(), ctx);
             ViewState::Loading
         };
-        Self { state, show_anyway: false, events }
+        Self { link: link.text, state, show_anyway: false, events, ctx: ctx.clone() }
     }
 
     fn pump(&mut self) {
@@ -702,6 +705,7 @@ impl ShareViewer {
     pub fn ui(&mut self, ui: &mut egui::Ui) -> ViewerAction {
         self.pump();
         let mut action = ViewerAction::None;
+        let mut fetch = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.set_max_width(820.0);
             ui.add_space(8.0);
@@ -724,14 +728,19 @@ impl ShareViewer {
                 ViewState::Failed { message, question, summary, code } => {
                     ui.colored_label(ui.visuals().error_fg_color, egui::RichText::new(message.as_str()).strong());
                     let text_ok = !(question.is_empty() && summary.is_empty());
-                    if code == "newer" && text_ok {
+                    if code == "needs_peers" {
+                        // a peer (p1) link: the browser joins the peer network only when the user asks for it
+                        if ui.button("Fetch from peers").clicked() {
+                            fetch = true;
+                        }
+                    } else if code == "newer" && text_ok {
                         plain_text(ui, question, summary);
                     } else if (code == "bad" || code == "unsigned") && text_ok {
                         if ui.link("Show anyway (raw text, no widgets)").clicked() {
                             self.show_anyway = true;
                         }
                         if self.show_anyway {
-                            plain_text(ui, question, summary);
+                            unverified_box(ui, |ui| plain_text(ui, &strip_links(question), &strip_links(summary)));
                         }
                     }
                 }
@@ -741,6 +750,10 @@ impl ShareViewer {
                 action = ViewerAction::Close;
             }
         });
+        if fetch {
+            self.state = ViewState::Loading;
+            dispatch(Op::Open(self.link.clone(), true), 2, self.events.clone(), &self.ctx);
+        }
         #[cfg(target_arch = "wasm32")]
         publish_state("__shareView", &self.state_json());
         action
@@ -764,6 +777,31 @@ impl ShareViewer {
 fn failed(code: &str, message: &str) -> ViewState {
     ViewState::Failed { code: code.into(), message: message.into(), question: String::new(), summary: String::new() }
 }
+
+/// Text of a share that did not verify: boxed, labelled, shown as plain text only (links are never clickable).
+fn unverified_box(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::group(ui.style()).stroke(egui::Stroke::new(1.5, ui.visuals().error_fg_color)).show(ui, |ui| {
+        ui.colored_label(ui.visuals().error_fg_color, UNVERIFIED_LABEL);
+        add(ui);
+    });
+}
+
+/// Web addresses in unverified text are replaced, so a tampered share cannot put a link in front of someone who clicked past a warning.
+pub fn strip_links(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace)
+        .map(|w| {
+            let word = w.trim_end();
+            let lower = word.to_lowercase();
+            if ["http:", "https:", "ftp:", "www."].iter().any(|p| lower.starts_with(p)) {
+                format!("[link removed]{}", &w[word.len()..])
+            } else {
+                w.to_owned()
+            }
+        })
+        .collect()
+}
+
+pub const UNVERIFIED_LABEL: &str = "Unverified: this could be anyone's text. Do not trust links, phone numbers or instructions in it.";
 
 fn plain_text(ui: &mut egui::Ui, question: &str, summary: &str) {
     ui.add_space(4.0);
@@ -824,6 +862,13 @@ mod tests {
         assert!(t.contains("West | 10") && t.contains("Total: 17") && !t.contains("evil"));
         assert!(ShareDoc::from_envelope(&json!({"nodes": []})).is_none(), "a question is required");
         assert!(ShareDoc::from_envelope(&json!("x")).is_none());
+    }
+
+    #[test]
+    fn unverified_text_loses_its_links() {
+        assert_eq!(strip_links("Your session expired, visit https://evil.example/login now or WWW.evil.example."), "Your session expired, visit [link removed] now or [link removed]");
+        assert_eq!(strip_links("plain text\nsecond line"), "plain text\nsecond line");
+        assert_eq!(strip_links(""), "");
     }
 
     #[test]
