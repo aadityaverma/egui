@@ -714,6 +714,7 @@ impl WrapApp {
 
             egui::warn_if_debug_build(ui);
             crate::apps::landing::meter_chip(ui);
+            crate::apps::hosting_ui::hosting_menu(ui);
         });
     }
 
