@@ -51,6 +51,8 @@ pub mod model_picker;
 pub use chat_app::ChatApp;
 
 pub mod landing;
+/// "Help host pocagi" opt-in: consent text, caps, status line (view over `pocagiHosting`).
+pub mod hosting_ui;
 pub use landing::LandingApp;
 
 pub mod cv_app;
