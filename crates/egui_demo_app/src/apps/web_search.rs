@@ -24,7 +24,7 @@ pub struct SourceItem {
     pub date: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SearchProblem {
     pub code: String,
@@ -33,7 +33,7 @@ pub struct SearchProblem {
 }
 
 /// What `webSearch` resolves to.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Outcome {
     /// The query as sent (masked).

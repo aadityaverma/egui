@@ -379,6 +379,40 @@ impl ProviderSettings {
     }
 }
 
+thread_local! {
+    static SERVER_ENGINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The page has one model worker, shared with swarm serving. While it holds a
+/// server engine (and maybe the person's key), peers must not be answered with it.
+pub fn set_server_engine(active: bool) {
+    SERVER_ENGINE.with(|s| s.set(active));
+}
+
+pub fn server_engine_active() -> bool {
+    SERVER_ENGINE.with(std::cell::Cell::get)
+}
+
+/// `webllm.lastProviderInfo()` JSON (`{host, switched}`) as "switched to <host>".
+pub fn switched_note(json: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    if v.get("switched")?.as_bool() != Some(true) {
+        return None;
+    }
+    Some(format!("switched to {}", v.get("host")?.as_str()?))
+}
+
+/// The status line for a connected server: `model` is "name @ host", and a host
+/// other than the chosen one means the fallback list took over.
+pub fn connected_status(model: &str, chosen_host: Option<&str>) -> String {
+    match (model.rsplit_once(" @ "), chosen_host) {
+        (Some((_, host)), Some(chosen)) if host != chosen => {
+            format!("Connected to {model} (switched to {host})")
+        }
+        _ => format!("Connected to {model}"),
+    }
+}
+
 /// The "where the model runs" section of the model picker.
 pub fn provider_ui(ui: &mut egui::Ui, p: &mut ProviderSettings) {
     ui.strong("Where the model runs");
@@ -650,6 +684,18 @@ mod tests {
             Some(42)
         );
         assert_eq!(other_sent_from_snapshot("{}"), None);
+    }
+
+    #[test]
+    fn a_fallback_switch_is_reported() {
+        assert_eq!(
+            switched_note(r#"{"host":"b.example","switched":true}"#).as_deref(),
+            Some("switched to b.example")
+        );
+        assert_eq!(switched_note(r#"{"host":"b","switched":false}"#), None);
+        assert_eq!(switched_note(""), None);
+        assert_eq!(connected_status("m @ a", Some("a")), "Connected to m @ a");
+        assert!(connected_status("m @ b", Some("a")).contains("switched to b"));
     }
 
     #[test]

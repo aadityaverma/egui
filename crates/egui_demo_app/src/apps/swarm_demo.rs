@@ -147,6 +147,10 @@ impl LocalModel {
         use wasm_bindgen::{JsCast as _, closure::Closure};
         use wasm_bindgen_futures::JsFuture;
 
+        if super::providers::server_engine_active() {
+            *self.status.borrow_mut() = "not lending: chat uses a server".to_owned();
+            return;
+        }
         if self.ready.get() || self.status.borrow().starts_with("loading") {
             return;
         }
@@ -285,6 +289,16 @@ impl Inference for LocalModel {
         let task_id = task_id.to_owned();
         let inbox = self.inbox.clone();
         let tokens = self.tokens.clone();
+
+        // The chat connected the shared worker to a server: a peer's prompt must
+        // not go there on this person's account.
+        if super::providers::server_engine_active() {
+            inbox.borrow_mut().push((
+                task_id,
+                Completed::Failed("this peer is not lending right now".to_owned()),
+            ));
+            return;
+        }
 
         let messages = serde_json::json!([
             { "role": "system", "content": match job {
@@ -455,7 +469,7 @@ impl Inference for LocalModel {
     }
 
     fn is_ready(&self) -> bool {
-        self.test_mode || self.ready.get()
+        self.test_mode || (self.ready.get() && !super::providers::server_engine_active())
     }
 
     fn tok_per_s(&self) -> f32 {

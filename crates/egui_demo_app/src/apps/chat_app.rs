@@ -1,4 +1,7 @@
+use crate::apps::llm_errors::{self, BridgeError};
 use crate::apps::model_picker::{self, Catalog, PickerState, Selection};
+use crate::apps::providers::{self, ProviderSettings};
+use crate::apps::web_search::{self, WebSources};
 use crate::apps::ui_nodes::request::{Attachment, ContextPlan, LastContext, Msg};
 use crate::apps::ui_nodes::{
     self, Interaction, Issue, NodeInstance, changes, parse_and_validate, request, show_nodes,
@@ -30,10 +33,18 @@ enum LlmEvent {
     },
     /// The switch failed; the previous model is still (or again) loaded.
     SwitchFailed(String),
+    /// A first load (or server connection) failed.
+    LoadFailed(BridgeError),
+    /// The web search for the turn in flight ended.
+    Searched(WebSources),
     Token(String),
-    /// Carries `webllm.lastContextInfo()` for the request that just finished.
-    Finished(String),
-    Error(String),
+    Finished {
+        /// `webllm.lastContextInfo()` for the request that just finished.
+        context: String,
+        /// `webllm.lastProviderInfo()`, "" when unknown.
+        provider: String,
+    },
+    Error(BridgeError),
 }
 
 type EventQueue = Rc<RefCell<VecDeque<LlmEvent>>>;
@@ -182,6 +193,10 @@ pub struct Reply {
     pub plain: Option<String>,
     /// The query a data answer came from: what the "Share" action sends through the redaction gate.
     pub share_query: Option<serde_json::Value>,
+    /// Web search sources and problems for this answer.
+    pub web: Option<WebSources>,
+    /// "switched to <host>" when the fallback list took over.
+    pub switched: Option<String>,
 }
 
 impl Reply {
@@ -200,6 +215,8 @@ impl Reply {
             citations: Vec::new(),
             plain: None,
             share_query: None,
+            web: None,
+            switched: None,
         }
     }
 
@@ -352,6 +369,16 @@ pub struct ChatApp {
     docs_events: Events,
     #[serde(skip, default = "default_docs_io")]
     docs_io: Rc<dyn DocsIo>,
+    /// Where the model runs. API keys in it persist only with "remember".
+    providers: ProviderSettings,
+    /// Search the web before answering. Off by default.
+    web_search: bool,
+    /// The server settings the worker was last given (holds keys: memory only).
+    #[serde(skip)]
+    applied: Option<String>,
+    /// Stop was pressed (checked after a web search, before generating).
+    #[serde(skip)]
+    stop: Rc<std::cell::Cell<bool>>,
     /// The "Share this analysis" dialog (see `share_ui`).
     #[serde(skip)]
     share: SharePanel,
@@ -406,6 +433,10 @@ impl Default for ChatApp {
             docs_events: Events::default(),
             docs_io: default_docs_io(),
             share: SharePanel::default(),
+            providers: ProviderSettings::default(),
+            web_search: false,
+            applied: None,
+            stop: Rc::default(),
             #[cfg(test)]
             docs_test_ready: None,
         }
@@ -448,6 +479,7 @@ impl ChatApp {
                 }
                 // `Ready` also ends a switch: the bridge's promise resolves with the new model.
                 LlmEvent::Ready(loaded) => {
+                    providers::set_server_engine(self.applied.is_some());
                     self.switching = None;
                     self.ready = true;
                     (self.plan, self.device_memory_gb) = request::parse_plan(&loaded);
@@ -458,6 +490,10 @@ impl ChatApp {
                         crate::apps::team_rooms::set_tier(model_picker::tier_of(c, &l.id).map_or("", |t| t.name()));
                     }
                     self.status = match &self.loaded {
+                        Some(l) if l.engine == "openai" => providers::connected_status(
+                            &l.id,
+                            providers::host_of(self.providers.url(self.providers.kind)).as_deref(),
+                        ),
                         Some(l) => format!(
                             "Running {} on {}",
                             self.label_for(&l.id),
@@ -474,13 +510,28 @@ impl ChatApp {
                     }
                     Err(e) => log::warn!("model catalogue did not parse: {e}"),
                 },
+                LlmEvent::LoadFailed(error) => {
+                    self.applied = None;
+                    providers::set_server_engine(false);
+                    self.load_progress = 0.0;
+                    self.status = llm_errors::describe(&error, &self.providers.secrets());
+                }
+                LlmEvent::Searched(web) => {
+                    if let Some(turn) = self.transcript.last_mut() {
+                        turn.reply.status.clear();
+                        turn.reply.web = Some(web);
+                    }
+                }
                 LlmEvent::Token(token) => {
                     if let Some(turn) = self.transcript.last_mut() {
                         turn.reply.raw.push_str(&token);
                     }
                 }
-                LlmEvent::Finished(context) => {
+                LlmEvent::Finished { context, provider } => {
                     self.generating = false;
+                    if let Some(turn) = self.transcript.last_mut() {
+                        turn.reply.switched = providers::switched_note(&provider);
+                    }
                     if let Some(c) = request::parse_last_context(&context) {
                         self.last_context = Some(c);
                     }
@@ -491,10 +542,12 @@ impl ChatApp {
                     }
                 }
                 LlmEvent::Error(error) => {
+                    let error = llm_errors::describe(&error, &self.providers.secrets());
                     self.generating = false;
                     match self.transcript.last_mut() {
                         // A failed generation belongs to its turn; sending re-enables.
                         Some(turn) if !turn.reply.done => {
+                            turn.reply.status.clear();
                             turn.reply.error = Some(error);
                             turn.reply.done = true;
                         }
@@ -507,6 +560,7 @@ impl ChatApp {
 
     fn ui_inner(&mut self, ui: &mut egui::Ui) {
         self.pump_events();
+        self.drop_stale_server();
         self.pump_swarm(ui.ctx());
         self.pump_docs(ui.ctx());
         self.poll_share_hook(ui.ctx());
@@ -538,10 +592,7 @@ impl ChatApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             self.request_catalog(ui.ctx().clone());
-            ui.heading(format!(
-                "🤖 Local in-browser LLM ({}, runs on your device)",
-                self.heading_model()
-            ));
+            ui.heading(self.heading());
             ui.separator();
 
             self.model_row(ui);
@@ -613,13 +664,18 @@ impl ChatApp {
                     }
                 }
                 None => {
-                    ui.add_enabled(false, egui::Button::new("Loading model list…"));
+                    // The server choices need no catalogue.
+                    if ui.button("🧠 Choose a model").clicked() {
+                        self.picker.open = true;
+                    }
                 }
             }
             if let Some(text) = self.load_button_text() {
                 if ui
                     .add_enabled(
-                        !self.generating && self.switching.is_none(),
+                        !self.generating
+                            && self.switching.is_none()
+                            && self.providers.problem().is_none(),
                         egui::Button::new(text),
                     )
                     .clicked()
@@ -630,6 +686,7 @@ impl ChatApp {
             self.upgrade_chip(ui);
         });
         ui.label(&self.status);
+        self.provider_row(ui);
         if self.picker.borrowing {
             ui.weak("Chat runs on the chosen room peer's GPU (end-to-end encrypted, sent to that peer only). Your documents and attached files stay on this device.");
             ui.checkbox(&mut self.borrow_include_docs, "Include document context with this borrowed turn")
@@ -646,18 +703,87 @@ impl ChatApp {
             ui.add(egui::ProgressBar::new(self.load_progress).show_percentage());
         }
 
-        if let Some(catalog) = &self.catalog {
-            if model_picker::picker_window(
-                ui.ctx(),
-                catalog,
-                &mut self.picker,
-                &mut self.model,
-                self.ui_mode,
-            ) {
-                // A new choice takes effect on the next Load.
-                self.load_progress = 0.0;
+        if model_picker::picker_window(
+            ui.ctx(),
+            self.catalog.as_ref(),
+            &mut self.picker,
+            &mut self.model,
+            self.ui_mode,
+            &mut self.providers,
+            other_sent_bytes(),
+        ) {
+            // A new choice takes effect on the next Load.
+            self.load_progress = 0.0;
+        }
+    }
+
+    /// Under the status line: the cloud consent and what the server choice means.
+    fn provider_row(&mut self, ui: &mut egui::Ui) {
+        if !self.providers.is_server() && !self.providers.allow_cloud {
+            return;
+        }
+        providers::consent_ui(ui, &mut self.providers, other_sent_bytes());
+        if let Some(problem) = self.providers.problem() {
+            ui.colored_label(ui.visuals().warn_fg_color, problem);
+        }
+        if self.providers.is_server() {
+            if !self.providers.stays_on_computer() {
+                ui.weak("Attached files are sent with your message. Answers from the Documents panel are not.");
+            }
+            if !self.providers.usable_fallback().is_empty() && !fallback_supported() {
+                ui.weak("This build does not use the fallback list yet; only the chosen provider is used.");
             }
         }
+    }
+
+    fn heading(&self) -> String {
+        match providers::host_of(self.providers.url(self.providers.kind)) {
+            Some(host) if self.providers.is_server() => format!(
+                "🤖 LLM chat ({}, chats go to {host})",
+                self.providers.kind.label()
+            ),
+            _ => format!(
+                "🤖 Local in-browser LLM ({}, runs on your device)",
+                self.heading_model()
+            ),
+        }
+    }
+
+    /// The server settings as they stand, to compare with what the worker has.
+    fn server_fingerprint(&self) -> Option<String> {
+        self.providers.config_json("")
+    }
+
+    /// The worker has a server engine that no longer matches the settings.
+    fn server_stale(&self) -> bool {
+        self.applied.is_some() && self.applied != self.server_fingerprint()
+    }
+
+    /// Settings changed after connecting (consent, key, provider ...): unload, so
+    /// nothing more is sent under the old ones.
+    fn drop_stale_server(&mut self) {
+        if !self.ready || self.switching.is_some() || !self.server_stale() {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Err(e) = crate::apps::browser_llm::unload_model() {
+            log::warn!("unloadModel failed: {}", crate::apps::browser_llm::bridge_error(&e).message);
+        }
+        self.applied = None;
+        providers::set_server_engine(false);
+        self.ready = false;
+        self.loaded = None;
+        self.load_progress = 0.0;
+        self.status = if self.providers.is_server() {
+            "Provider settings changed. Press Connect.".to_owned()
+        } else {
+            default_status()
+        };
+    }
+
+    /// Text from the user's documents may go to the model in use.
+    fn model_may_see_documents(&self) -> bool {
+        self.applied.is_none() || self.providers.stays_on_computer()
     }
 
     /// The chat-header offer to move up a tier; one click starts the switch.
@@ -690,7 +816,7 @@ impl ChatApp {
     /// The upgrade to show, if any: a smaller tier runs, a bigger one fits, nothing
     /// is loading or generating, and the user has not dismissed it.
     fn upgrade_offer(&self) -> Option<(model_picker::Tier, model_picker::TierInfo)> {
-        if self.upgrade_dismissed || !self.ready || self.switching.is_some() || self.generating {
+        if self.providers.is_server() || self.upgrade_dismissed || !self.ready || self.switching.is_some() || self.generating {
             return None;
         }
         let loaded = self.loaded.as_ref()?;
@@ -700,7 +826,13 @@ impl ChatApp {
     /// The first load goes through `initialize_model`; once a model is running, a
     /// change goes through the bridge's switch so the running one keeps answering.
     fn load_or_switch(&mut self, ctx: egui::Context) {
-        if self.ready && self.loaded.is_some() && self.model.is_some() {
+        // A server is never "switched" to: a fresh load drops queued requests, so
+        // none of them (a peer's, say) ends up at the server.
+        if !self.providers.is_server()
+            && self.ready
+            && self.loaded.is_some()
+            && self.model.is_some()
+        {
             self.switch_model(ctx);
         } else {
             self.initialize_model(ctx);
@@ -710,6 +842,8 @@ impl ChatApp {
     /// Bookkeeping before a switch; unlike `begin_load` the current model stays
     /// `ready`. Returns the config and the size hints for the bridge.
     fn begin_switch(&mut self) -> (String, String) {
+        // Only between device models (see `load_or_switch`).
+        self.applied = None;
         self.switching = self.model.clone();
         self.loaded_for = self.model.clone();
         self.load_progress = 0.0;
@@ -746,6 +880,9 @@ impl ChatApp {
 
     /// `None` until the catalogue has arrived.
     fn picker_button_text(&self) -> Option<String> {
+        if self.providers.is_server() {
+            return Some(self.providers.kind.label().to_owned());
+        }
         let catalog = self.catalog.as_ref()?;
         Some(
             self.model
@@ -759,6 +896,10 @@ impl ChatApp {
     /// "Load model" before anything is loaded, "Switch to …" when the selection
     /// differs from what runs, nothing when the selection is already running.
     fn load_button_text(&self) -> Option<String> {
+        if self.providers.is_server() {
+            let connected = self.ready && self.applied.is_some() && !self.server_stale();
+            return (!connected).then(|| "Connect".to_owned());
+        }
         match (&self.loaded, &self.model) {
             (None, _) => Some("Load model".to_owned()),
             (Some(l), Some(m)) if l.id != m.id && !self.fell_back_from(m) => {
@@ -778,7 +919,7 @@ impl ChatApp {
 
     fn fallback_note(&self) -> Option<String> {
         let m = self.model.as_ref()?;
-        if self.fell_back_from(m) {
+        if !self.providers.is_server() && self.fell_back_from(m) {
             Some(format!(
                 "{} can't run on this GPU, so the CPU engine is running {} instead.",
                 self.label_for(&m.id),
@@ -869,6 +1010,7 @@ impl ChatApp {
                 .add_enabled(self.generating, egui::Button::new("Stop"))
                 .clicked()
             {
+                self.stop.set(true);
                 crate::apps::browser_llm::interrupt_generation();
                 self.cancel_docs();
             }
@@ -901,6 +1043,12 @@ impl ChatApp {
                 ui.add_space(4.0);
                 if let Some(label) = assistant_reply(ui, &mut turn.reply) {
                     pressed = Some(label);
+                }
+                if let Some(note) = &turn.reply.switched {
+                    ui.weak(note.as_str());
+                }
+                if turn.reply.done && let Some(web) = &turn.reply.web {
+                    web_search::sources_ui(ui, web);
                 }
                 if let Some(s) = citation_chips(ui, &turn.reply.citations) {
                     cited = Some(s);
@@ -1109,6 +1257,17 @@ impl ChatApp {
                 ui.weak(self.swarm_status.as_str());
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            let local_turn = !self.ask_swarm && !self.picker.borrowing;
+            ui.add_enabled_ui(local_turn && !self.generating, |ui| {
+                ui.checkbox(&mut self.web_search, "🔎 Web search")
+                    .on_hover_text(web_search::WHAT_IS_SENT)
+                    .on_disabled_hover_text("Not used for swarm or borrowed turns, or while answering.");
+            });
+            if self.web_search && local_turn {
+                ui.weak(web_search::WHAT_IS_SENT);
+            }
+        });
         crate::apps::swarm_files::show(ui, &self.pending_files);
 
         let docs_summary = self.docs_panel.summary();
@@ -1230,12 +1389,14 @@ impl ChatApp {
                 if let Some(turn) = self.transcript.last_mut() {
                     turn.reply.status = status.to_owned();
                 }
-                if !self.ready && matches!(action, docs_chat::Action::Model { .. }) {
+                if (!self.ready || !self.model_may_see_documents())
+                    && matches!(action, docs_chat::Action::Model { .. })
+                {
                     // No model: answer the step at once so the flow takes its
                     // fallback (candidates[0], the code summary, the best passage).
                     self.docs_events.borrow_mut().push_back((
                         id,
-                        docs_chat::Input::Text(Err("No model is loaded.".to_owned())),
+                        docs_chat::Input::Text(Err("No model may read the documents.".to_owned())),
                     ));
                     ctx.request_repaint();
                     return;
@@ -1293,7 +1454,9 @@ impl ChatApp {
         // The swarm needs no local model (a fallback without one reports an error),
         // and neither do document questions: code answers the ones it can decide,
         // and the rest fall back to the code summary or the best passage.
-        (self.ready || self.ask_swarm || self.picker.borrowing || self.docs_without_model()) && !self.generating
+        (self.ready || self.ask_swarm || self.picker.borrowing || self.docs_without_model())
+            && !(self.ready && self.server_stale())
+            && !self.generating
     }
 
     /// "Ask my documents" is on and a file is ready, so a typed question can go
@@ -1327,6 +1490,7 @@ impl ChatApp {
             .transcript
             .iter()
             .filter(|t| t.reply.done && t.reply.error.is_none())
+            .filter(|t| t.reply.plain.is_none() || self.model_may_see_documents())
         {
             out.push(Msg::new("user", t.user_content()).pinned(t.user_pinned));
             out.push(Msg::new("assistant", t.reply.history_content()).pinned(t.reply.pinned));
@@ -1413,14 +1577,34 @@ impl ChatApp {
             return true;
         }
         let request_json = request::messages_json(&messages);
+        self.stop.set(false);
         if let Some((borrow_json, doc_bytes)) = borrow_req {
             self.start_borrowed(ctx, request_json, borrow_json, doc_bytes, ui_mode);
         } else if self.ask_swarm {
             self.start_swarm(ctx, content, request_json, ui_mode);
         } else {
-            self.start_generation(ctx.clone(), request_json, ui_mode);
+            let search = self.search_query(typed);
+            if !self.model_may_see_documents() {
+                // Attached file text leaves this computer: count it on the privacy meter.
+                let files = self
+                    .transcript
+                    .iter()
+                    .filter(|t| t.reply.plain.is_none())
+                    .map(|t| t.user_content().len().saturating_sub(t.sent.len()))
+                    .sum();
+                crate::apps::landing::mark_files_sent(files);
+            }
+            self.start_generation(ctx.clone(), request_json, ui_mode, search);
         }
         true
+    }
+
+    /// What to search the web for: only what the person typed, and only with the
+    /// toggle on. A widget button press is not a question.
+    fn search_query(&self, typed: &str) -> Option<String> {
+        let q = typed.trim();
+        (self.web_search && !q.is_empty() && !q.starts_with("Pressed \""))
+            .then(|| q.to_owned())
     }
 
     /// Submit the turn to the swarm; on any failure to even start, answer locally.
@@ -1488,7 +1672,7 @@ impl ChatApp {
             turn.reply.source = None;
         }
         if self.ready {
-            self.start_generation(ctx.clone(), local.to_owned(), ui_mode);
+            self.start_generation(ctx.clone(), local.to_owned(), ui_mode, None);
         } else {
             self.generating = false;
             if let Some(turn) = self.transcript.last_mut() {
@@ -1582,8 +1766,19 @@ impl ChatApp {
         self.loaded = None;
         self.loaded_for = self.model.clone();
         self.load_progress = 0.0;
-        self.status = format!("Loading {}…", self.heading_model());
-        self.model_config().to_json()
+        self.applied = self.server_fingerprint();
+        providers::set_server_engine(self.applied.is_some());
+        let profile = request::normalise_profile(&self.profile);
+        match self.providers.config_json(profile) {
+            Some(config) => {
+                self.status = "Connecting…".to_owned();
+                config
+            }
+            None => {
+                self.status = format!("Loading {}…", self.heading_model());
+                self.model_config().to_json()
+            }
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1616,15 +1811,13 @@ impl ChatApp {
                         events.borrow_mut().push_back(LlmEvent::Ready(loaded));
                     }
                     Err(error) => {
-                        events
-                            .borrow_mut()
-                            .push_back(LlmEvent::Error(format!("{error:?}")));
+                        let error = crate::apps::browser_llm::bridge_error(&error);
+                        events.borrow_mut().push_back(LlmEvent::LoadFailed(error));
                     }
                 },
                 Err(error) => {
-                    events
-                        .borrow_mut()
-                        .push_back(LlmEvent::Error(format!("{error:?}")));
+                    let error = crate::apps::browser_llm::bridge_error(&error);
+                    events.borrow_mut().push_back(LlmEvent::LoadFailed(error));
                 }
             }
 
@@ -1683,7 +1876,13 @@ impl ChatApp {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn start_generation(&mut self, ctx: egui::Context, request: String, ui_mode: bool) {
+    fn start_generation(
+        &mut self,
+        ctx: egui::Context,
+        request: String,
+        ui_mode: bool,
+        search: Option<String>,
+    ) {
         use wasm_bindgen::{JsCast, closure::Closure};
         use wasm_bindgen_futures::JsFuture;
 
@@ -1693,8 +1892,33 @@ impl ChatApp {
         });
         self.profile_changed = false;
         let events = self.ensure_events();
+        let stop = self.stop.clone();
+        let search = search.map(|q| {
+            let p = &self.providers;
+            (q, web_search::options_json(p.mask_pii, p.mask_mode, &p.mask_salt))
+        });
+        if search.is_some() {
+            if let Some(turn) = self.transcript.last_mut() {
+                turn.reply.status = "searching the web…".to_owned();
+            }
+        }
 
         wasm_bindgen_futures::spawn_local(async move {
+            let mut request = request;
+            if let Some((query, options)) = search {
+                let (block, web) = run_search(&query, &options).await;
+                request = web_search::append_block(&request, &block);
+                events.borrow_mut().push_back(LlmEvent::Searched(web));
+                ctx.request_repaint();
+                if stop.get() {
+                    events.borrow_mut().push_back(LlmEvent::Error(BridgeError {
+                        message: "Stopped.".to_owned(),
+                        ..BridgeError::default()
+                    }));
+                    return;
+                }
+            }
+
             let token_events = events.clone();
             let token_ctx = ctx.clone();
 
@@ -1713,25 +1937,17 @@ impl ChatApp {
                     crate::apps::browser_llm::generate(&request, on_token.as_ref().unchecked_ref())
                 }
             };
-
-            match promise {
-                Ok(p) => match JsFuture::from(p).await {
-                    Ok(_) => {
-                        let context = crate::apps::browser_llm::last_context_info();
-                        events.borrow_mut().push_back(LlmEvent::Finished(context));
-                    }
-                    Err(error) => {
-                        events
-                            .borrow_mut()
-                            .push_back(LlmEvent::Error(format!("{error:?}")));
-                    }
+            let outcome = match promise {
+                Ok(p) => JsFuture::from(p).await,
+                Err(error) => Err(error),
+            };
+            events.borrow_mut().push_back(match outcome {
+                Ok(_) => LlmEvent::Finished {
+                    context: crate::apps::browser_llm::last_context_info(),
+                    provider: crate::apps::browser_llm::last_provider_info(),
                 },
-                Err(error) => {
-                    events
-                        .borrow_mut()
-                        .push_back(LlmEvent::Error(format!("{error:?}")));
-                }
-            }
+                Err(error) => LlmEvent::Error(crate::apps::browser_llm::bridge_error(&error)),
+            });
 
             ctx.request_repaint();
         });
@@ -1739,12 +1955,60 @@ impl ChatApp {
 
     /// Off the web there is no model: the turn ends at once with an explanation.
     #[cfg(not(target_arch = "wasm32"))]
-    fn start_generation(&mut self, _ctx: egui::Context, _request: String, _ui_mode: bool) {
+    fn start_generation(
+        &mut self,
+        _ctx: egui::Context,
+        _request: String,
+        _ui_mode: bool,
+        _search: Option<String>,
+    ) {
         self.profile_changed = false;
         if let Some(turn) = self.transcript.last_mut() {
             turn.reply.error = Some("Generation requires the WASM/WebGPU build.".into());
             turn.reply.done = true;
         }
+    }
+}
+
+/// Run the web search: the prompt block and what to show under the answer.
+#[cfg(target_arch = "wasm32")]
+async fn run_search(query: &str, options: &str) -> (String, WebSources) {
+    let failed = |why: String| {
+        let web = WebSources {
+            problems: vec![why],
+            ..WebSources::default()
+        };
+        (String::new(), web)
+    };
+    let Ok(promise) = crate::apps::browser_llm::web_search(query, options) else {
+        return failed("Web search is not available in this build.".to_owned());
+    };
+    match wasm_bindgen_futures::JsFuture::from(promise).await {
+        Ok(v) => match serde_json::from_str::<web_search::Outcome>(&v.as_string().unwrap_or_default()) {
+            Ok(outcome) => (outcome.block.clone(), outcome.sources()),
+            Err(_) => failed("Search sent an unreadable reply.".to_owned()),
+        },
+        Err(e) => {
+            let e = crate::apps::browser_llm::bridge_error(&e);
+            failed(format!("Search failed. {}", llm_errors::describe(&e, &[])))
+        }
+    }
+}
+
+/// Bytes the privacy meter counted to other servers.
+fn other_sent_bytes() -> Option<u64> {
+    providers::other_sent_from_snapshot(&crate::apps::landing::meter_snapshot()?)
+}
+
+/// The bridge reports fallback switches, so it has the fallback list too.
+fn fallback_supported() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::apps::browser_llm::fallback_supported()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        true
     }
 }
 
@@ -2398,6 +2662,86 @@ mod tests {
         }
     }
 
+    const KEY: &str = "sk-secret-0123456789";
+
+    fn server_app() -> ChatApp {
+        let mut app = ChatApp::default();
+        app.providers.kind = providers::ProviderKind::Server;
+        app.providers.server.base_url = "https://api.example.com".to_owned();
+        app.providers.server.key.value = KEY.to_owned();
+        app.providers.allow_cloud = true;
+        app
+    }
+
+    #[test]
+    fn persisted_state_has_no_key_unless_remember_is_ticked() {
+        let mut app = server_app();
+        app.begin_load();
+        let off = serde_json::to_string(&app).unwrap();
+        assert!(!off.contains(KEY), "{off}");
+        app.providers.server.key.remember = true;
+        assert!(serde_json::to_string(&app).unwrap().contains(KEY));
+        providers::set_server_engine(false);
+    }
+
+    #[test]
+    fn a_server_connection_is_dropped_when_the_settings_change() {
+        let mut app = server_app();
+        assert_eq!(app.load_button_text().as_deref(), Some("Connect"));
+        app.begin_load();
+        app.ensure_events()
+            .borrow_mut()
+            .push_back(LlmEvent::Ready(r#"{"engine":"openai","model":"m @ api.example.com"}"#.into()));
+        app.pump_events();
+        assert_eq!(app.status, "Connected to m @ api.example.com");
+        assert!(app.can_send() && app.load_button_text().is_none());
+        assert!(providers::server_engine_active());
+        app.providers.allow_cloud = false;
+        assert!(!app.can_send(), "consent withdrawn");
+        app.drop_stale_server();
+        assert!(!app.ready && app.applied.is_none());
+        assert!(!providers::server_engine_active());
+        assert!(app.status.contains("Connect"));
+    }
+
+    #[test]
+    fn document_answers_stay_off_servers_away_from_this_computer() {
+        let mut app = two_turn_app();
+        app.transcript[0].reply.plain = Some("Revenue was 5".to_owned());
+        let all = app.history_messages().len();
+        app.applied = server_app().server_fingerprint();
+        app.providers = server_app().providers;
+        assert_eq!(app.history_messages().len(), all - 2);
+        app.providers.kind = providers::ProviderKind::Lfm3;
+        assert_eq!(app.history_messages().len(), all);
+    }
+
+    #[test]
+    fn the_web_search_query_is_only_what_was_typed() {
+        let mut app = ChatApp::default();
+        assert_eq!(app.search_query("who won"), None, "off by default");
+        app.web_search = true;
+        assert_eq!(app.search_query(" who won ").as_deref(), Some("who won"));
+        assert_eq!(app.search_query(""), None);
+        assert_eq!(app.search_query("Pressed \"Go\"."), None);
+    }
+
+    #[test]
+    fn a_typed_error_reaches_the_turn_in_plain_words_without_the_key() {
+        let mut app = two_turn_app();
+        app.providers = server_app().providers;
+        app.transcript[1].reply.done = false;
+        app.ensure_events().borrow_mut().push_back(LlmEvent::Error(BridgeError {
+            code: Some("rate_limited".to_owned()),
+            message: format!("quota for {KEY}"),
+            retry_after_ms: Some(5000),
+        }));
+        app.pump_events();
+        let shown = app.transcript[1].reply.error.clone().unwrap();
+        assert!(shown.starts_with("Rate limited. Try again in 5 seconds."));
+        assert!(!shown.contains(KEY));
+    }
+
     #[test]
     fn a_transcript_with_every_node_type_survives_a_round_trip() {
         let mut app = ChatApp::default();
@@ -2544,9 +2888,10 @@ mod tests {
         );
         app.ensure_events()
             .borrow_mut()
-            .push_back(LlmEvent::Finished(
-                r#"{"used":1900,"budget":3632,"dropped":2,"shortened":false}"#.into(),
-            ));
+            .push_back(LlmEvent::Finished {
+                context: r#"{"used":1900,"budget":3632,"dropped":2,"shortened":false}"#.into(),
+                provider: String::new(),
+            });
         app.pump_events();
         assert!(
             request::context_line(

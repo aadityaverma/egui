@@ -79,6 +79,11 @@ pub fn last_provider_info() -> String {
     last_provider_info_js().unwrap_or_default()
 }
 
+/// Whether the bridge has `lastProviderInfo`, which comes with fallback support.
+pub fn fallback_supported() -> bool {
+    last_provider_info_js().is_ok()
+}
+
 /// A rejected bridge promise: message plus the typed `code` / `retryAfterMs`
 /// (`code` NOT forwarded by pocagi's worker yet).
 pub fn bridge_error(value: &JsValue) -> BridgeError {

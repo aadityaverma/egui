@@ -5,6 +5,7 @@
 //! only filters, groups and renders it, so all of it except [`picker_window`] is
 //! plain Rust and testable on the host.
 
+use super::providers::{self, ProviderSettings};
 use super::team_rooms::BorrowOffer;
 use serde::{Deserialize, Serialize};
 
@@ -157,7 +158,7 @@ impl Selection {
 pub fn default_selection(catalog: &Catalog, persisted: Option<&Selection>) -> Option<Selection> {
     if let Some(p) = persisted {
         if let Some(m) = catalog.find(&p.id) {
-            if m.compatible {
+            if m.compatible && m.engine != "openai" {
                 return Some(Selection::of(m));
             }
         }
@@ -253,6 +254,10 @@ impl Default for PickerState {
 }
 
 fn matches(m: &CatalogModel, state: &PickerState) -> bool {
+    // Server entries are offered by the provider picker, with their settings.
+    if m.engine == "openai" {
+        return false;
+    }
     if state.compatible_only && !m.compatible {
         return false;
     }
@@ -332,20 +337,24 @@ pub fn device_line(d: &Device) -> String {
 
 /// Short engine description for status lines.
 pub fn engine_label(engine: &str) -> &'static str {
-    if engine == "transformers" {
+    if engine == "openai" {
+        "a server"
+    } else if engine == "transformers" {
         "CPU (transformers.js)"
     } else {
         "WebGPU (WebLLM)"
     }
 }
 
-/// The floating "Choose a model" window. Returns true when the selection changed.
+/// The floating "Choose a model" window. Returns true when the device model changed.
 pub fn picker_window(
     ctx: &egui::Context,
-    catalog: &Catalog,
+    catalog: Option<&Catalog>,
     state: &mut PickerState,
     selection: &mut Option<Selection>,
     ui_mode: bool,
+    provider: &mut ProviderSettings,
+    sent: Option<u64>,
 ) -> bool {
     if !state.open {
         return false;
@@ -357,8 +366,21 @@ pub fn picker_window(
         .open(&mut open)
         .default_width(520.0)
         .default_height(520.0)
+        .vscroll(true)
         .show(ctx, |ui| {
-            changed = picker_body(ui, catalog, state, selection, ui_mode);
+            providers::provider_ui(ui, provider);
+            if provider.is_server() {
+                ui.separator();
+                providers::consent_ui(ui, provider, sent);
+                return;
+            }
+            ui.separator();
+            match catalog {
+                Some(c) => changed = picker_body(ui, c, state, selection, ui_mode),
+                None => {
+                    ui.weak("Loading model list…");
+                }
+            }
         });
     if changed || !open {
         state.open = false;
