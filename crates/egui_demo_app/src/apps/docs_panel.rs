@@ -758,6 +758,7 @@ pub struct DocsPanel {
     state: Rc<RefCell<State>>,
     confirm_remove: Option<String>,
     app_export: super::app_export_ui::AppExportPanel,
+    circles: super::circles_ui::CirclesUi,
 }
 
 impl Default for DocsPanel {
@@ -768,7 +769,12 @@ impl Default for DocsPanel {
 
 impl DocsPanel {
     pub fn new() -> Self {
-        Self { state: Rc::new(RefCell::new(State::default())), confirm_remove: None, app_export: Default::default() }
+        Self {
+            state: Rc::new(RefCell::new(State::default())),
+            confirm_remove: None,
+            app_export: Default::default(),
+            circles: Default::default(),
+        }
     }
 
     /// "3 files ready · 1 parsing", for the chat's status line.
@@ -874,6 +880,7 @@ impl DocsPanel {
             }
         });
         self.peer_requests(ui);
+        self.circles.ui(ui);
         self.preview_window(&ctx);
         let first_sheet = files.iter().find(|f| is_ready(f) && f.workbook.is_some()).map(|f| (f.id.clone(), f.name.clone()));
         self.app_export.ui(&ctx, first_sheet);

@@ -320,6 +320,7 @@ pub fn set_catalog_gpu(webgpu: bool) {
 }
 
 /// Test hook: pretend this browser has (`Some(true)`) or lacks (`Some(false)`) a usable WebGPU.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
 pub fn set_gpu_override(v: Option<bool>) {
     GPU_OVERRIDE.with(|c| c.set(v));
 }

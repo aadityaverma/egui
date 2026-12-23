@@ -37,6 +37,8 @@ pub mod docs_bridge;
 #[cfg(feature = "swarm-paid")]
 pub mod billing_bridge;
 pub mod docs_chat;
+/// Benchmarking circles section (a view over `pocagiCircles`).
+pub mod circles_ui;
 /// The Documents side panel (file list, previews, citation opening).
 pub mod docs_panel;
 /// "Make an app from this sheet": the sheet-to-app builder dialog (lane A4).

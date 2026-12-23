@@ -18,6 +18,7 @@ pub fn mark(messages_json: &str, options_json: Option<&str>) -> String {
 
 /// `(messages_json, options_json)` of a borrowed turn found anywhere in `text`
 /// (the agent may put context before the task text).
+#[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
 pub fn strip(text: &str) -> Option<(String, Option<String>)> {
     let at = text.find(BORROW_MARKER)?;
     let body = &text[at + BORROW_MARKER.len()..];
@@ -28,6 +29,7 @@ pub fn strip(text: &str) -> Option<(String, Option<String>)> {
 }
 
 /// The last user message of a messages JSON (the test model echoes it).
+#[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code))]
 pub fn last_user_text(messages_json: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(messages_json).ok()?;
     v.as_array()?
