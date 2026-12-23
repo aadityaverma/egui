@@ -20,8 +20,10 @@ mod js {
 
     #[wasm_bindgen]
     extern "C" {
-        #[wasm_bindgen(js_namespace = pocagiBilling, catch)]
-        pub fn call(json: &str) -> Result<String, JsValue>;
+        // `js_name`, not the Rust name `call`: wasm-bindgen merges same-named imports across modules
+        // (pocagiCircles.call), which sent wallet calls to the circles bridge.
+        #[wasm_bindgen(js_namespace = pocagiBilling, js_name = call, catch)]
+        pub fn billing_call(json: &str) -> Result<String, JsValue>;
     }
 }
 
@@ -42,7 +44,7 @@ impl Wallet for HostWallet {
     #[cfg(target_arch = "wasm32")]
     fn call(&mut self, c: WalletCall) -> WalletResult {
         let (req, fallback) = request(&c);
-        let Ok(text) = js::call(&req.to_string()) else {
+        let Ok(text) = js::billing_call(&req.to_string()) else {
             // No bridge on this page (an older build of index.html): spend nothing.
             return fallback;
         };
