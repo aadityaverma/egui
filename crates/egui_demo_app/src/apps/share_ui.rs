@@ -119,11 +119,51 @@ pub struct PublishReply {
     pub ok: bool,
     pub error: String,
     pub target: String,
+    /// Server copy id (server target only): what `remove` deletes.
+    pub id: String,
     pub link: String,
     pub bytes: u64,
     pub filename: String,
     #[serde(rename = "expiresAt")]
     pub expires_at: Option<String>,
+}
+
+/// One encrypted link this browser published (`pocagiShare.mine`); the delete token stays on the JS side.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MyShare {
+    pub id: String,
+    pub title: String,
+    #[serde(rename = "publishedAt")]
+    pub published_at: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+}
+
+/// `pocagiShare.mine` reply.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct MineReply {
+    pub ok: bool,
+    pub shares: Vec<MyShare>,
+}
+
+/// `pocagiShare.remove` reply.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RemoveReply {
+    pub ok: bool,
+    pub error: String,
+    pub id: String,
+    /// The server no longer had it (expired or already deleted).
+    pub gone: bool,
+}
+
+pub const DELETE_CONFIRM: &str = "Delete the copy on pocagi.com? Anyone who has the link will no longer be able to open it. This cannot be undone.";
+
+/// `2026-12-23T10:00:00Z` -> `2026-12-23` (the list shows dates only).
+pub fn day(ts: &str) -> &str {
+    ts.get(..10).unwrap_or(ts)
 }
 
 /// `pocagiShare.open` reply.
@@ -261,6 +301,9 @@ enum Op {
     /// (link text, fetch from peers)
     Open(String, bool),
     Stop,
+    Mine,
+    /// server copy id
+    Remove(String),
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -279,6 +322,10 @@ mod js {
         pub fn share_open(link: &str, opts: &str) -> Result<js_sys::Promise, JsValue>;
         #[wasm_bindgen(js_namespace = pocagiShare, catch, js_name = stopSharing)]
         pub fn share_stop_sharing() -> Result<js_sys::Promise, JsValue>;
+        #[wasm_bindgen(js_namespace = pocagiShare, catch, js_name = mine)]
+        pub fn share_mine() -> Result<js_sys::Promise, JsValue>;
+        #[wasm_bindgen(js_namespace = pocagiShare, catch, js_name = remove)]
+        pub fn share_remove(json: &str) -> Result<js_sys::Promise, JsValue>;
     }
 
     pub async fn text(p: Result<js_sys::Promise, JsValue>) -> Result<String, String> {
@@ -304,6 +351,8 @@ fn dispatch(op: Op, tag: u64, out: Events, ctx: &egui::Context) {
                 Op::Export => js::share_export_html(),
                 Op::Open(l, peers) => js::share_open(l, &json!({"peers": *peers}).to_string()),
                 Op::Stop => js::share_stop_sharing(),
+                Op::Mine => js::share_mine(),
+                Op::Remove(id) => js::share_remove(&json!({"id": id}).to_string()),
             };
             let r = js::text(p).await;
             out.borrow_mut().push_back((tag, r));
@@ -357,6 +406,8 @@ const TAG_PREVIEW: u64 = 1 << 40; // + seq: stale preview replies are ignored
 const TAG_PUBLISH: u64 = 2 << 40;
 const TAG_EXPORT: u64 = 3 << 40;
 const TAG_STOP: u64 = 4 << 40;
+const TAG_MINE: u64 = 5 << 40;
+const TAG_REMOVE: u64 = 6 << 40;
 
 /// The "Share this analysis" dialog.
 #[derive(Default)]
@@ -378,6 +429,14 @@ pub struct SharePanel {
     stopped: bool,
     exported: Option<String>,
     show_raw: bool,
+    /// Encrypted links this browser published and can still delete.
+    mine: Vec<MyShare>,
+    /// Asking "really delete?" for this id.
+    confirm_delete: Option<String>,
+    /// A delete is in flight for this id.
+    deleting: Option<String>,
+    /// The last delete: Ok(message) or Err(error).
+    delete_note: Option<Result<String, String>>,
     events: Events,
 }
 
@@ -392,6 +451,7 @@ impl SharePanel {
             seq: self.seq,
             ..Self::default()
         };
+        dispatch(Op::Mine, TAG_MINE, self.events.clone(), ctx);
         self.run_preview(ctx);
     }
 
@@ -426,15 +486,57 @@ impl SharePanel {
         dispatch(Op::Export, TAG_EXPORT, self.events.clone(), ctx);
     }
 
-    fn pump(&mut self) {
+    fn delete(&mut self, ctx: &egui::Context, id: String) {
+        self.confirm_delete = None;
+        self.delete_note = None;
+        self.deleting = Some(id.clone());
+        dispatch(Op::Remove(id), TAG_REMOVE, self.events.clone(), ctx);
+    }
+
+    /// Apply a `remove` reply: forget the link (and the "Link ready" box when it was that link).
+    fn removed(&mut self, reply: Result<String, String>) {
+        self.deleting = None;
+        match parse::<RemoveReply>(reply) {
+            Ok(r) if r.ok => {
+                let title = self.mine.iter().find(|m| m.id == r.id).map(|m| m.title.clone()).unwrap_or_default();
+                self.mine.retain(|m| m.id != r.id);
+                let current = self.outcome.as_ref().is_some_and(|o| o.id == r.id);
+                if current {
+                    self.outcome = None;
+                }
+                let which = if current || title.is_empty() { "The link".to_owned() } else { format!("The link \"{title}\"") };
+                self.delete_note = Some(Ok(if r.gone {
+                    format!("That copy was already gone from pocagi.com (expired or deleted). {which} no longer opens.")
+                } else {
+                    format!("Deleted from pocagi.com. {which} no longer opens.")
+                }));
+            }
+            Ok(r) => self.delete_note = Some(Err(r.error)),
+            Err(e) => self.delete_note = Some(Err(e)),
+        }
+    }
+
+    fn pump(&mut self, ctx: &egui::Context) {
         loop {
             let ev = self.events.borrow_mut().pop_front();
             let Some((tag, reply)) = ev else { break };
             match tag {
+                t if t == TAG_MINE => {
+                    if let Ok(r) = parse::<MineReply>(reply) {
+                        self.mine = r.shares;
+                    }
+                }
+                t if t == TAG_REMOVE => self.removed(reply),
                 t if t == TAG_PUBLISH => {
                     self.busy = false;
                     match parse::<PublishReply>(reply) {
-                        Ok(r) if r.ok => self.outcome = Some(r),
+                        Ok(r) if r.ok => {
+                            if r.target == "server" {
+                                dispatch(Op::Mine, TAG_MINE, self.events.clone(), ctx);
+                            }
+                            self.delete_note = None;
+                            self.outcome = Some(r);
+                        }
                         Ok(r) => self.errors = vec![r.error],
                         Err(e) => self.errors = vec![e],
                     }
@@ -498,6 +600,12 @@ impl SharePanel {
                 self.run_preview(ctx);
             }
             Some("close") => self.open = false,
+            Some("delete:last") if self.deleting.is_none() => {
+                if let Some(id) = self.outcome.as_ref().map(|o| o.id.clone()).filter(|id| !id.is_empty()) {
+                    self.delete(ctx, id);
+                }
+            }
+            Some(cmd) if cmd.starts_with("delete:") && self.deleting.is_none() => self.delete(ctx, cmd["delete:".len()..].to_owned()),
             _ => {}
         }
         publish_state(
@@ -507,13 +615,17 @@ impl SharePanel {
                 "errors": self.errors, "summary": self.info.summary, "removed": self.info.removed_summary,
                 "target": self.target.as_str(), "link": self.outcome.as_ref().map(|o| o.link.clone()),
                 "exported": self.exported, "text": self.doc.as_ref().map(ShareDoc::text),
+                "mine": self.mine.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                "deleting": self.deleting,
+                "deleted": self.delete_note.as_ref().and_then(|n| n.as_ref().ok().cloned()),
+                "deleteError": self.delete_note.as_ref().and_then(|n| n.as_ref().err().cloned()),
             }),
         );
     }
 
     /// Draw the dialog (a floating window) when it is open.
     pub fn ui(&mut self, ctx: &egui::Context) {
-        self.pump();
+        self.pump(ctx);
         #[cfg(target_arch = "wasm32")]
         self.poll_hook(ctx);
         if !self.open {
@@ -605,6 +717,7 @@ impl SharePanel {
             ui.label(egui::RichText::new("Link ready").strong());
             let mut link = out.link.clone();
             ui.add(egui::TextEdit::singleline(&mut link).desired_width(f32::INFINITY));
+            let mut ask_delete = false;
             ui.horizontal(|ui| {
                 if ui.button("Copy link").clicked() {
                     ctx.copy_text(out.link.clone());
@@ -612,7 +725,20 @@ impl SharePanel {
                 if out.target == "peer" && !self.stopped && ui.button("Stop sharing").clicked() {
                     dispatch(Op::Stop, TAG_STOP, self.events.clone(), ctx);
                 }
+                if out.target == "server" && !out.id.is_empty() {
+                    let idle = self.deleting.is_none() && self.confirm_delete.is_none();
+                    ask_delete = ui
+                        .add_enabled(idle, egui::Button::new("Delete from server"))
+                        .on_hover_text("Remove the encrypted copy now, instead of waiting for it to expire.")
+                        .clicked();
+                }
             });
+            if ask_delete {
+                self.confirm_delete = Some(out.id.clone());
+            }
+            if self.confirm_delete.as_deref() == Some(out.id.as_str()) {
+                self.confirm_box(ui, ctx);
+            }
             ui.weak(LINK_WARNING);
             if out.target == "peer" {
                 ui.colored_label(ui.visuals().warn_fg_color, P2P_CAVEAT);
@@ -622,6 +748,74 @@ impl SharePanel {
             } else if let Some(exp) = &out.expires_at {
                 ui.weak(format!("Expires {exp}."));
             }
+        }
+        self.delete_status(ui);
+        self.my_links(ui, ctx);
+    }
+
+    /// "Really delete?" for `confirm_delete`.
+    fn confirm_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(id) = self.confirm_delete.clone() else { return };
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.colored_label(ui.visuals().warn_fg_color, DELETE_CONFIRM);
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    self.delete(ctx, id);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.confirm_delete = None;
+                }
+            });
+        });
+    }
+
+    fn delete_status(&self, ui: &mut egui::Ui) {
+        if self.deleting.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Deleting from pocagi.com…");
+            });
+        }
+        match &self.delete_note {
+            Some(Ok(msg)) => {
+                ui.label(msg);
+            }
+            Some(Err(e)) => {
+                ui.colored_label(ui.visuals().error_fg_color, format!("Not deleted: {e}"));
+            }
+            None => {}
+        }
+    }
+
+    /// The encrypted links this browser published and can still delete (they survive a reload).
+    fn my_links(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.mine.is_empty() {
+            return;
+        }
+        ui.separator();
+        let current = self.outcome.as_ref().map(|o| o.id.clone()).unwrap_or_default();
+        egui::CollapsingHeader::new(format!("Your links on pocagi.com ({})", self.mine.len()))
+            .id_salt("share_mine")
+            .show(ui, |ui| {
+                ui.weak("Only this browser can delete them. The links themselves are not kept here.");
+                let mut ask = None;
+                for m in &self.mine {
+                    ui.horizontal(|ui| {
+                        let title = if m.title.is_empty() { "Shared analysis" } else { m.title.as_str() };
+                        ui.label(title);
+                        ui.weak(format!("published {}, expires {}", day(&m.published_at), day(&m.expires_at)));
+                        let idle = self.deleting.is_none() && self.confirm_delete.is_none();
+                        if ui.add_enabled(idle, egui::Button::new("Delete").small()).clicked() {
+                            ask = Some(m.id.clone());
+                        }
+                    });
+                }
+                if ask.is_some() {
+                    self.confirm_delete = ask;
+                }
+            });
+        if self.confirm_delete.as_ref().is_some_and(|id| *id != current && self.mine.iter().any(|m| &m.id == id)) {
+            self.confirm_box(ui, ctx);
         }
     }
 
@@ -885,6 +1079,49 @@ mod tests {
         assert!(!o.ok && o.code == "bad" && o.summary == "s");
         assert!(parse::<OpenReply>(Err("no bridge".into())).is_err());
         assert!(parse::<OpenReply>(Ok("not json".into())).is_err());
+    }
+
+    #[test]
+    fn deleting_forgets_the_link_and_clears_its_link_box() {
+        let mine = |ids: &[&str]| ids.iter().map(|id| MyShare { id: (*id).to_owned(), title: format!("t{id}"), ..Default::default() }).collect::<Vec<_>>();
+        let mut p = SharePanel {
+            outcome: Some(PublishReply { ok: true, target: "server".into(), id: "A".into(), link: "l".into(), ..Default::default() }),
+            mine: mine(&["A", "B"]),
+            deleting: Some("A".into()),
+            ..Default::default()
+        };
+        p.removed(Ok(r#"{"ok":true,"id":"A"}"#.into()));
+        assert!(p.outcome.is_none(), "the deleted link is no longer offered");
+        assert_eq!(p.mine, mine(&["B"]));
+        assert!(p.deleting.is_none());
+        assert_eq!(p.delete_note, Some(Ok("Deleted from pocagi.com. The link no longer opens.".to_owned())));
+
+        // another link: the current link box stays
+        p.outcome = Some(PublishReply { ok: true, target: "server".into(), id: "C".into(), ..Default::default() });
+        p.removed(Ok(r#"{"ok":true,"id":"B","gone":true}"#.into()));
+        assert!(p.outcome.is_some());
+        assert!(p.mine.is_empty());
+        assert!(matches!(&p.delete_note, Some(Ok(m)) if m.contains("already gone") && m.ends_with("The link \"tB\" no longer opens.")), "names the older link, not the one on screen");
+
+        // a refused delete keeps everything
+        p.mine = mine(&["C"]);
+        p.removed(Ok(r#"{"ok":false,"error":"Too many requests. Try again in a minute."}"#.into()));
+        assert_eq!(p.mine.len(), 1);
+        assert!(p.outcome.is_some());
+        assert!(matches!(&p.delete_note, Some(Err(e)) if e.starts_with("Too many")));
+        p.removed(Err("The share bridge is not loaded.".into()));
+        assert!(matches!(&p.delete_note, Some(Err(_))));
+    }
+
+    #[test]
+    fn my_links_parse_without_tokens() {
+        let r: MineReply = parse(Ok(r#"{"ok":true,"shares":[{"id":"x","title":"t","publishedAt":"2026-12-23T10:00:00Z","expiresAt":"2027-01-22T10:00:00Z"}]}"#.into())).unwrap();
+        assert_eq!(r.shares[0].expires_at, "2027-01-22T10:00:00Z");
+        assert_eq!(day(&r.shares[0].published_at), "2026-12-23");
+        assert_eq!(day("x"), "x");
+        let pubr: PublishReply = parse(Ok(r#"{"ok":true,"target":"server","id":"abc","link":"l","deleteToken":"secret"}"#.into())).unwrap();
+        assert_eq!(pubr.id, "abc");
+        assert!(!format!("{pubr:?}").contains("secret"), "the delete token is not kept on the Rust side");
     }
 
     #[test]
