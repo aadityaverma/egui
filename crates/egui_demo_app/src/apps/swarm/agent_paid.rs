@@ -18,8 +18,9 @@ use crate::apps::swarm::billing::{
 };
 use crate::apps::swarm::identity::Identity;
 use crate::apps::swarm::leases::{SessionLease, SESSION_MAX_TOKENS};
-use crate::apps::swarm::paid::{tokens_for_chars, BuyTerms, Link, PaidView, Queued, WalletCall, WalletResult, MOCK_RAIL};
+use crate::apps::swarm::paid::{tokens_for_chars, BuyTerms, Link, SpotCheck, PaidView, Queued, WalletCall, WalletResult, MOCK_RAIL};
 use crate::apps::swarm::proto::{Lane, PayStopReason, Receipt, Voucher};
+use crate::apps::swarm::reputation::{self, answer_ok, answers_agree, plain_text_ok, spot_sampled};
 use crate::apps::swarm::stream::ACK_ALL;
 
 /// How the provider reacts to an `Assign`.
@@ -42,6 +43,8 @@ pub(super) struct BidTerms {
 
 /// Wallet balance is re-read this often (another tab may share the wallet).
 const BALANCE_POLL_MS: u64 = 10_000;
+/// The reputation book is saved at most this often.
+const REP_SAVE_MS: u64 = 5_000;
 /// Per-map bound for task-keyed bookkeeping.
 const MAX_TASK_MAP: usize = 1024;
 
@@ -55,6 +58,38 @@ impl Agent {
         self.paid.identity = Some(id);
         self.paid.enabled = true;
         self.paid.wallet_out.push(WalletCall::Balance);
+        if let Some(json) = reputation_storage::load() {
+            self.paid.rep.merge_json(&json);
+            self.paid.rep.take_dirty();
+        }
+        // Test hook (`test=1&garbage=1` in the page URL): this provider garbles its stream.
+        self.paid.garbage = reputation_storage::url_flag("garbage");
+    }
+
+    /// Share of Priority turns that also get a spot check (basis points,
+    /// clamped to 0..=10%; the default is 7%).
+    #[allow(dead_code)]
+    pub fn set_spot_rate_bp(&mut self, bp: u32) {
+        self.paid.spot_rate_bp = bp.min(reputation::SPOT_RATE_BP_MAX);
+    }
+
+    /// Test hook: this provider streams garbage instead of its answer.
+    #[allow(dead_code)]
+    pub fn set_test_garbage(&mut self, on: bool) {
+        self.paid.garbage = on;
+    }
+
+    /// The reputation book as JSON, when it changed since the last call (the
+    /// host may persist it; the agent also saves it itself on the web build).
+    #[allow(dead_code)]
+    pub fn take_reputation_json(&mut self) -> Option<String> {
+        self.paid.rep.take_dirty().then(|| self.paid.rep.to_json())
+    }
+
+    /// Load a saved reputation book (merged; the more recent entry wins).
+    #[allow(dead_code)]
+    pub fn load_reputation_json(&mut self, json: &str) {
+        self.paid.rep.merge_json(json);
     }
 
     #[allow(dead_code)]
@@ -130,6 +165,7 @@ impl Agent {
 
     /// Totals for the panel, the chat header and the test snapshot.
     pub fn paid_view(&self) -> PaidView {
+        let rows = self.paid.rep.rows(self.paid.now_hint);
         PaidView {
             enabled: self.paid_active(),
             selling: self.paid.sell.is_some(),
@@ -149,7 +185,13 @@ impl Agent {
                     let (sent, rcpt) = self.paid.channels.get(ch).map_or((0, 0), |c| (c.tokens_sent, c.last_receipt.as_ref().map_or(0, |r| r.cumulative_tokens)));
                     format!("{:?} held={} chars={} sent={} receipted={} halt={:?} finished={} stopped={}", l.role, l.held.len(), l.emitted_chars, sent, rcpt, l.halt, l.finished, l.stopped)
                 })
+                // The snapshot only carries `links`, so reputation rides along as `rep` lines.
+                .chain(rows.iter().map(|r| format!("rep peer={} score={:.3} obs={} label={} below_floor={} buyer_ratio={:.2}", r.peer, r.score, r.obs, r.label.replace(' ', "_"), r.below_floor, r.buyer_ratio)))
                 .collect(),
+            reputation: rows,
+            spot_started: self.paid.spot_started,
+            spot_agreed: self.paid.spot_agreed,
+            spot_mismatched: self.paid.spot_mismatched,
         }
     }
 
@@ -179,6 +221,7 @@ impl Agent {
             return false;
         };
         info.sells_priority()
+            && !self.paid.rep.provider_refused(peer, self.paid.now_hint)
             && info.accepted_rails.iter().any(|r| r == MOCK_RAIL)
             && info.price_per_1k.is_some_and(|p| p <= buy.max_price_per_1k && self.paid_affordable(p) >= RECEIPT_EVERY_MIN)
     }
@@ -189,10 +232,18 @@ impl Agent {
         let Some(buy) = self.paid.buy.clone().filter(|_| self.paid_active()) else {
             return (Lane::Free, peers);
         };
+        // A spot check's second opinion is always a Free offer.
+        if self.paid.spots.contains_key(task_id) {
+            return (Lane::Free, peers);
+        }
         let eligible: Vec<PeerId> = peers.iter().filter(|p| self.paid_peer_eligible(p, &buy)).cloned().collect();
         if eligible.is_empty() {
             return (Lane::Free, peers);
         }
+        // The first bid wins, so the ranking happens here: the offer goes to the
+        // best-scored provider (or to the whole tie band). A re-offer after a
+        // failure goes to every eligible peer again (`paid_retain_eligible`).
+        let eligible = self.paid.rep.top_group(&eligible, self.paid.now_hint);
         if self.paid.buy_lane.len() >= MAX_TASK_MAP {
             self.paid.buy_lane.clear();
         }
@@ -296,6 +347,9 @@ impl Agent {
             return Err(());
         }
         let mut link = Link::new(v.channel_id.clone(), Role::Buyer, task_id.to_owned(), _root_id.to_owned(), attempt, provider.to_owned());
+        link.started_ms = now_ms;
+        link.adv_tps = self.peers.get(&provider.to_owned()).map_or(0.0, |i| i.tok_per_s);
+        link.prompt = self.pending.get(task_id).map(|p| p.text.clone());
         if buy.session {
             link.session = Some(SessionLease::open(v.channel_id.clone(), now_ms));
         }
@@ -366,6 +420,10 @@ impl Agent {
         let lane = self.paid.task_lane.get(task).copied().unwrap_or(Lane::Free);
         match lane {
             Lane::Priority => {
+                if self.paid.rep.buyer_refused(&env.origin, now_ms) {
+                    // A buyer that keeps leaving receipts unsigned gets no more Priority work.
+                    return Admit::Reject(RejectReason::RateLimited);
+                }
                 let Some(v) = voucher else {
                     return Admit::Reject(RejectReason::NoVoucher);
                 };
@@ -581,8 +639,9 @@ impl Agent {
         let Some(ch) = self.paid.link_key_for_task(task_id, Role::Provider) else {
             return false;
         };
+        let delta = if self.paid.garbage { garble(delta) } else { delta.to_owned() };
         if let Some(l) = self.paid.links.get_mut(&ch) {
-            l.held.push_back((seq, delta.to_owned()));
+            l.held.push_back((seq, delta));
         }
         let (mut acts, halt) = self.paid_drain(&ch, now_ms);
         actions.append(&mut acts);
@@ -690,10 +749,22 @@ impl Agent {
 
     /// Close a provider channel and credit the highest verified receipt.
     fn paid_settle_provider(&mut self, ch: &str) {
-        self.paid.links.remove(ch);
+        let link = self.paid.links.remove(ch);
         let Some(st) = self.paid.channels.close(ch) else {
             return;
         };
+        // Receipts honoured? A halt for a late or invalid receipt is the buyer's fault;
+        // an ordinary finish with everything within one window receipted is a good buyer.
+        if let Some(l) = &link {
+            let now = self.paid.now_hint;
+            match l.halt {
+                Some(PayStopReason::LateReceipt | PayStopReason::Invalid) => self.paid.rep.record_buyer(&l.peer, false, now),
+                None if st.tokens_sent > 0 && st.receipted_tokens() + billing::RECEIPT_EVERY_MAX + billing::CHUNK_TOKENS >= st.tokens_sent => {
+                    self.paid.rep.record_buyer(&l.peer, true, now);
+                }
+                _ => {}
+            }
+        }
         let amount = st.settlement_amount();
         if amount > 0 {
             self.paid.wallet_out.push(WalletCall::Earn { channel_id: ch.to_owned(), amount_mc: amount });
@@ -722,6 +793,13 @@ impl Agent {
             return Vec::new();
         }
         self.paid.now_hint = now_ms;
+        self.paid_expire_spots(now_ms);
+        if now_ms.saturating_sub(self.paid.rep_saved_ms) >= REP_SAVE_MS {
+            self.paid.rep_saved_ms = now_ms;
+            if let Some(json) = self.take_reputation_json() {
+                reputation_storage::save(&json);
+            }
+        }
         let mut out = Vec::new();
         if now_ms.saturating_sub(self.paid.last_balance_poll) >= BALANCE_POLL_MS {
             self.paid.last_balance_poll = now_ms;
@@ -834,6 +912,9 @@ impl Agent {
             Kind::PayStop => return self.paid_on_paystop(&env, inf, now_ms),
             _ => {}
         }
+        if self.paid.spots.contains_key(&env.task_id) {
+            return self.paid_on_spot_envelope(env, inf, now_ms, jitter);
+        }
         let mut out = Vec::new();
         if env.kind == Kind::Result {
             out.extend(self.paid_on_result(&env, now_ms));
@@ -852,6 +933,31 @@ impl Agent {
             out.extend(self.paid_on_token(&task, &root, &origin, attempt, is_final, now_ms));
         }
         out
+    }
+
+    /// Envelopes of a spot check's shadow task: the protocol runs as usual, but
+    /// nothing reaches the UI, and the Result feeds the comparison.
+    fn paid_on_spot_envelope(&mut self, env: Envelope, inf: &mut dyn Inference, now_ms: u64, jitter: f32) -> Vec<Action> {
+        let sid = env.task_id.clone();
+        if env.kind == Kind::Result {
+            if let Payload::Result { text, partial, .. } = &env.payload {
+                let from_second = self.paid.spots.get(&sid).is_some_and(|s| s.second == env.origin);
+                if from_second {
+                    let (text, partial) = (text.clone(), *partial);
+                    self.links.close_task(&mut self.streams, &sid);
+                    self.paid_finish_spot(&sid, &text, partial, now_ms);
+                }
+            }
+            return Vec::new();
+        }
+        let out = self.on_envelope_core(env, inf, now_ms, jitter);
+        out.into_iter()
+            .filter(|a| match a {
+                Action::Publish(_) => true,
+                Action::Show { root_id, .. } | Action::Partial { root_id, .. } | Action::Closed { root_id, .. } => root_id != &sid,
+                Action::Merged { root_id, .. } => root_id != &sid,
+            })
+            .collect()
     }
 
     /// Provider: a buyer's receipt. Valid ones open the window for more tokens.
@@ -915,6 +1021,14 @@ impl Agent {
             return Vec::new();
         };
         let before = st.tokens_sent;
+        if tokens > 0 {
+            if let Some(l) = self.paid.links.get_mut(&ch) {
+                l.first_tok_ms.get_or_insert(now_ms);
+            }
+        }
+        let Some(st) = self.paid.channels.get_mut(&ch) else {
+            return Vec::new();
+        };
         st.note_received(tokens.saturating_sub(before), now_ms);
         let grown = tokens.saturating_sub(before);
         let due = billing::buyer_should_receipt(st, tokens, finished);
@@ -930,6 +1044,12 @@ impl Agent {
             if self.paid.expect_ui_json {
                 let text = self.streams.get(&(task.to_owned(), attempt)).map(|a| a.text().to_owned()).unwrap_or_default();
                 if !billing::stream_prefix_ok(&text) {
+                    return self.paid_buyer_stop(&ch, PayStopReason::Invalid, now_ms);
+                }
+            } else {
+                // Not UI JSON: still refuse to pay for symbol soup or one repeated character.
+                let text = self.streams.get(&(task.to_owned(), attempt)).map(|a| a.text().to_owned()).unwrap_or_default();
+                if !plain_text_ok(&text, false) {
                     return self.paid_buyer_stop(&ch, PayStopReason::Invalid, now_ms);
                 }
             }
@@ -967,6 +1087,13 @@ impl Agent {
         }
         link.stopped = true;
         let (task, root, attempt, peer) = (link.task_id.clone(), link.root_id.clone(), link.attempt, link.peer.clone());
+        match reason {
+            // The provider's output was unusable: a full validator failure. A stall is soft
+            // evidence (it may be the network).
+            PayStopReason::Invalid => self.paid.rep.record_validation(&peer, false, 1.0, _now_ms),
+            PayStopReason::Stalled => self.paid.rep.record_validation(&peer, false, 0.5, _now_ms),
+            _ => {}
+        }
         let stop = Action::Publish(self.paid_envelope(
             Kind::PayStop,
             &task,
@@ -1013,6 +1140,9 @@ impl Agent {
         let mut out = Vec::new();
         let stopped = self.paid.links.get(&ch).is_some_and(|l| l.stopped);
         if !stopped {
+            out.extend(self.paid_observe_result(&ch, env, now_ms));
+        }
+        if !stopped {
             let tokens = self
                 .streams
                 .get(&(env.task_id.clone(), *attempt))
@@ -1027,6 +1157,109 @@ impl Agent {
         }
         self.paid_settle_buyer(&ch);
         out
+    }
+
+    /// Buyer: judge a finished Priority answer (validator, speed) and, for a
+    /// sampled share of turns, ask a second peer the same prompt.
+    fn paid_observe_result(&mut self, ch: &str, env: &Envelope, now_ms: u64) -> Vec<Action> {
+        let Payload::Result { text: result_text, partial, attempt, .. } = &env.payload else {
+            return Vec::new();
+        };
+        if *partial {
+            return Vec::new(); // cut short (for example by the provider's own halt): no verdict
+        }
+        let Some(l) = self.paid.links.get(ch) else {
+            return Vec::new();
+        };
+        let (peer, started, first, adv, prompt) = (l.peer.clone(), l.started_ms, l.first_tok_ms, l.adv_tps, l.prompt.clone());
+        let streamed = self.streams.get(&(env.task_id.clone(), *attempt)).map(|a| a.text().to_owned()).unwrap_or_default();
+        let text = if streamed.is_empty() { result_text.clone() } else { streamed };
+        let pass = answer_ok(&text, self.paid.expect_ui_json);
+        self.paid.rep.record_validation(&peer, pass, 1.0, now_ms);
+        if let Some(first) = first {
+            let tokens = tokens_for_chars(text.chars().count());
+            self.paid.rep.record_stream(&peer, first.saturating_sub(started), tokens, now_ms.saturating_sub(first), adv, now_ms);
+        }
+        if !pass {
+            return Vec::new();
+        }
+        self.paid.spot_counter += 1;
+        let salt = format!("{}#{}", self.peer_id, self.paid.spot_counter);
+        if !spot_sampled(&salt, &env.task_id, self.paid.spot_rate_bp) {
+            return Vec::new();
+        }
+        let Some(prompt) = prompt else {
+            return Vec::new();
+        };
+        self.paid_start_spot(&env.task_id, &peer, text, &prompt, now_ms)
+    }
+
+    /// Offer `prompt` (Free lane, sealed like any offer) to one other peer.
+    fn paid_start_spot(&mut self, task: &str, primary: &str, primary_text: String, prompt: &str, now_ms: u64) -> Vec<Action> {
+        const MAX_SPOTS: usize = 8;
+        if self.paid.spots.len() >= MAX_SPOTS {
+            return Vec::new();
+        }
+        let me = self.peer_id.clone();
+        let candidates: Vec<PeerId> = self
+            .peers
+            .sorted()
+            .iter()
+            .filter(|p| p.model_ready && !p.is_stale(now_ms) && p.peer_id != primary && p.peer_id != me && p.load < crate::apps::swarm::leases::MAX_LOAD)
+            .map(|p| p.peer_id.clone())
+            .collect();
+        let Some(second) = self.paid.rep.rank(&candidates, now_ms).into_iter().next() else {
+            return Vec::new(); // nobody else to ask
+        };
+        let sid = format!("{task}~spot{}", self.paid.spot_counter);
+        self.paid.spots.insert(sid.clone(), SpotCheck { primary: primary.to_owned(), primary_text, second: second.clone(), started_ms: now_ms });
+        match self.offer_to(&sid, &sid, prompt, vec![second], false, now_ms) {
+            Some(actions) => {
+                self.paid.spot_started += 1;
+                actions
+            }
+            None => {
+                self.paid.spots.remove(&sid);
+                Vec::new()
+            }
+        }
+    }
+
+    /// A second peer's answer arrived: compare, and update the primary's score.
+    fn paid_finish_spot(&mut self, sid: &str, text: &str, partial: bool, now_ms: u64) {
+        let Some(spot) = self.paid.spots.remove(sid) else {
+            return;
+        };
+        self.pending.remove(sid);
+        self.lease_plan.release(sid);
+        if partial {
+            return;
+        }
+        let ui = self.paid.expect_ui_json;
+        if !answer_ok(text, ui) {
+            // The second peer's own answer is unusable: it says nothing about the primary.
+            self.paid.rep.record_validation(&spot.second, false, 1.0, now_ms);
+            return;
+        }
+        self.paid.rep.record_validation(&spot.second, true, 1.0, now_ms);
+        let agree = answers_agree(&spot.primary_text, text).agree;
+        self.paid.rep.record_spot(&spot.primary, agree, now_ms);
+        if agree {
+            self.paid.spot_agreed += 1;
+        } else {
+            self.paid.spot_mismatched += 1;
+        }
+    }
+
+    /// Spot checks that never got an answer are dropped.
+    fn paid_expire_spots(&mut self, now_ms: u64) {
+        const SPOT_TIMEOUT_MS: u64 = 30_000;
+        let old: Vec<String> = self.paid.spots.iter().filter(|(_, s)| now_ms.saturating_sub(s.started_ms) > SPOT_TIMEOUT_MS).map(|(k, _)| k.clone()).collect();
+        for sid in old {
+            self.paid.spots.remove(&sid);
+            self.pending.remove(&sid);
+            self.lease_plan.release(&sid);
+        }
     }
 
     /// Root: a holder declined or was preempted. Its lease is over (the next
@@ -1114,5 +1347,55 @@ impl Agent {
             path: vec![self.peer_id.clone()],
             payload,
         }
+    }
+}
+
+/// Same length as `delta`, but symbols: what a broken or hostile provider streams.
+/// (No `%`: the test snapshot rides in the URL hash and is percent-decoded.)
+fn garble(delta: &str) -> String {
+    "*!~^+=?|".chars().cycle().take(delta.chars().count()).collect()
+}
+
+/// Per-browser persistence of the reputation book (`localStorage`), and the URL
+/// test flags. Inert off the web.
+mod reputation_storage {
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn load() -> Option<String> {
+        let store = web_sys::window()?.local_storage().ok().flatten()?;
+        store.get_item(crate::apps::swarm::reputation::STORAGE_KEY).ok().flatten()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn save(json: &str) {
+        if let Some(Ok(Some(store))) = web_sys::window().map(|w| w.local_storage()) {
+            // Another tab may have written meanwhile: merge, newer entries win.
+            let mut book = crate::apps::swarm::reputation::ReputationBook::from_json(json);
+            if let Ok(Some(other)) = store.get_item(crate::apps::swarm::reputation::STORAGE_KEY) {
+                book.merge_json(&other);
+                book.merge_json(json);
+            }
+            let _ = store.set_item(crate::apps::swarm::reputation::STORAGE_KEY, &book.to_json());
+        }
+    }
+
+    /// `key=1` in the page URL, honoured only together with `test=1`.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn url_flag(key: &str) -> bool {
+        let search = web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default();
+        let has = |k: &str| search.trim_start_matches('?').split('&').any(|p| p == format!("{k}=1"));
+        has("test") && has(key)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn load() -> Option<String> {
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn save(_json: &str) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn url_flag(_key: &str) -> bool {
+        false
     }
 }

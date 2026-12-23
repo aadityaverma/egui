@@ -193,6 +193,13 @@ pub(crate) struct Link {
     pub session: Option<SessionLease>,
     /// Buyer: tokens already charged against `session`.
     pub session_charged: u32,
+    /// Buyer: when the channel opened, and when its first token arrived.
+    pub started_ms: u64,
+    pub first_tok_ms: Option<u64>,
+    /// Buyer: tokens/s the provider advertised (0 unknown).
+    pub adv_tps: f32,
+    /// Buyer: the prompt, kept for a spot check.
+    pub prompt: Option<String>,
 }
 
 impl Link {
@@ -214,8 +221,21 @@ impl Link {
             resent_at: 0,
             session: None,
             session_charged: 0,
+            started_ms: 0,
+            first_tok_ms: None,
+            adv_tps: 0.0,
+            prompt: None,
         }
     }
+}
+
+/// A second opinion in flight: the same prompt sent (sealed, Free lane) to
+/// another peer after a Priority turn was sampled.
+pub(crate) struct SpotCheck {
+    pub primary: PeerId,
+    pub primary_text: String,
+    pub second: PeerId,
+    pub started_ms: u64,
 }
 
 /// A job admitted by the provider, waiting for a lane slot.
@@ -249,6 +269,19 @@ pub struct PaidState {
     /// Free admissions: `(buyer, reserved tokens)` per task, refunded on Result.
     pub(crate) free_reserved: HashMap<TaskId, (PeerId, u32)>,
     pub(crate) wallet_out: Vec<WalletCall>,
+    /// Local provider/buyer reputation (see `reputation.rs`).
+    pub(crate) rep: super::reputation::ReputationBook,
+    /// Share of Priority turns that get a spot check, basis points.
+    pub(crate) spot_rate_bp: u32,
+    pub(crate) spot_counter: u64,
+    /// Shadow tasks of spot checks in flight, by shadow task id.
+    pub(crate) spots: HashMap<TaskId, SpotCheck>,
+    /// Test hook: this provider garbles the tokens it streams.
+    pub(crate) garbage: bool,
+    pub(crate) rep_saved_ms: u64,
+    pub spot_started: u32,
+    pub spot_agreed: u32,
+    pub spot_mismatched: u32,
     /// Buyer view of the wallet, from results.
     pub(crate) balance_mc: u64,
     /// Last clock value the agent saw (for wallet results, which carry none).
@@ -281,6 +314,15 @@ impl Default for PaidState {
             links: HashMap::new(),
             free_reserved: HashMap::new(),
             wallet_out: Vec::new(),
+            rep: super::reputation::ReputationBook::default(),
+            spot_rate_bp: super::reputation::SPOT_RATE_BP_DEFAULT,
+            spot_counter: 0,
+            spots: HashMap::new(),
+            garbage: false,
+            rep_saved_ms: 0,
+            spot_started: 0,
+            spot_agreed: 0,
+            spot_mismatched: 0,
             balance_mc: 0,
             now_hint: 0,
             last_balance_poll: 0,
@@ -332,7 +374,7 @@ pub(crate) fn stop_label(r: PayStopReason) -> &'static str {
 }
 
 /// Buyer-side result of this peer's paid activity, for the snapshot and panel.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PaidView {
     pub enabled: bool,
     pub selling: bool,
@@ -344,6 +386,23 @@ pub struct PaidView {
     pub served_priority: u32,
     pub served_free: u32,
     pub open_channels: usize,
-    /// One line per open channel, for the browser snapshot.
+    /// One line per open channel, for the browser snapshot, then one `rep ...`
+    /// line per peer with a reputation entry.
     pub links: Vec<String>,
+    /// Reputation of every peer this one has observed (the Swarm tab can show it).
+    pub reputation: Vec<super::reputation::RepRow>,
+    pub spot_started: u32,
+    pub spot_agreed: u32,
+    pub spot_mismatched: u32,
+}
+
+impl PaidView {
+    /// "new provider" for an unknown peer, else its score as a percentage.
+    #[allow(dead_code)]
+    pub fn reputation_label(&self, peer: &str) -> String {
+        match self.reputation.iter().find(|r| r.peer == peer) {
+            Some(r) if r.label != "new provider" => format!("score {}%{}", (r.score * 100.0).round() as u32, if r.below_floor { " (below floor)" } else { "" }),
+            _ => "new provider".to_owned(),
+        }
+    }
 }
