@@ -287,8 +287,8 @@ mod js {
 
     #[wasm_bindgen]
     extern "C" {
-        #[wasm_bindgen(js_namespace = pocagiCircles, catch)]
-        pub fn call(json: &str) -> Result<String, JsValue>;
+        #[wasm_bindgen(js_namespace = pocagiCircles, catch, js_name = call)]
+        pub fn circles_call(json: &str) -> Result<String, JsValue>;
     }
 }
 
@@ -296,7 +296,7 @@ mod js {
 fn bridge_call(json: &str) -> String {
     #[cfg(target_arch = "wasm32")]
     {
-        js::call(json).unwrap_or_default()
+        js::circles_call(json).unwrap_or_default()
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

@@ -269,16 +269,16 @@ mod js {
 
     #[wasm_bindgen]
     extern "C" {
-        #[wasm_bindgen(js_namespace = pocagiShare, catch)]
-        pub fn preview(json: &str) -> Result<js_sys::Promise, JsValue>;
-        #[wasm_bindgen(js_namespace = pocagiShare, catch)]
-        pub fn publish(json: &str) -> Result<js_sys::Promise, JsValue>;
+        #[wasm_bindgen(js_namespace = pocagiShare, catch, js_name = preview)]
+        pub fn share_preview(json: &str) -> Result<js_sys::Promise, JsValue>;
+        #[wasm_bindgen(js_namespace = pocagiShare, catch, js_name = publish)]
+        pub fn share_publish(json: &str) -> Result<js_sys::Promise, JsValue>;
         #[wasm_bindgen(js_namespace = pocagiShare, catch, js_name = exportHtml)]
-        pub fn export_html() -> Result<js_sys::Promise, JsValue>;
-        #[wasm_bindgen(js_namespace = pocagiShare, catch)]
-        pub fn open(link: &str, opts: &str) -> Result<js_sys::Promise, JsValue>;
+        pub fn share_export_html() -> Result<js_sys::Promise, JsValue>;
+        #[wasm_bindgen(js_namespace = pocagiShare, catch, js_name = open)]
+        pub fn share_open(link: &str, opts: &str) -> Result<js_sys::Promise, JsValue>;
         #[wasm_bindgen(js_namespace = pocagiShare, catch, js_name = stopSharing)]
-        pub fn stop_sharing() -> Result<js_sys::Promise, JsValue>;
+        pub fn share_stop_sharing() -> Result<js_sys::Promise, JsValue>;
     }
 
     pub async fn text(p: Result<js_sys::Promise, JsValue>) -> Result<String, String> {
@@ -299,11 +299,11 @@ fn dispatch(op: Op, tag: u64, out: Events, ctx: &egui::Context) {
         let ctx = ctx.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let p = match &op {
-                Op::Preview(j) => js::preview(j),
-                Op::Publish(j) => js::publish(j),
-                Op::Export => js::export_html(),
-                Op::Open(l, peers) => js::open(l, &json!({"peers": *peers}).to_string()),
-                Op::Stop => js::stop_sharing(),
+                Op::Preview(j) => js::share_preview(j),
+                Op::Publish(j) => js::share_publish(j),
+                Op::Export => js::share_export_html(),
+                Op::Open(l, peers) => js::share_open(l, &json!({"peers": *peers}).to_string()),
+                Op::Stop => js::share_stop_sharing(),
             };
             let r = js::text(p).await;
             out.borrow_mut().push_back((tag, r));

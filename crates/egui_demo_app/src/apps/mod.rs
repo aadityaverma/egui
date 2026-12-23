@@ -68,3 +68,54 @@ mod p2p_chat;
 pub use p2p_chat::P2pChatApp;
 
 pub mod llm;
+
+/// wasm-bindgen merges two imported functions with the same Rust name and signature even when their
+/// `js_namespace` differs, so one bridge silently calls the other (this sent the share dialog's preview to
+/// `pocagiDocs.preview` and the mock wallet's `call` to `pocagiCircles.call`). Every imported function name must
+/// therefore be unique across namespaces; give clashing ones a prefixed Rust name plus `js_name`.
+#[cfg(test)]
+mod wasm_import_names {
+    use std::collections::BTreeMap;
+
+    fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push((p.display().to_string(), std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn imported_function_names_are_unique_across_namespaces() {
+        let mut files = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let mut seen: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut clashes = Vec::new();
+        for (path, src) in &files {
+            let mut ns: Option<String> = None;
+            for line in src.lines() {
+                let t = line.trim();
+                if t.starts_with("#[wasm_bindgen(") {
+                    ns = t.split("js_namespace = ").nth(1).map(|r| {
+                        r.split([',', ')']).next().unwrap_or("").trim().to_owned()
+                    });
+                    continue;
+                }
+                let Some(ns_now) = ns.take() else { continue };
+                let Some(rest) = t.strip_prefix("pub fn ").or_else(|| t.strip_prefix("fn ")) else { continue };
+                let name = rest.split(['(', '<']).next().unwrap_or("").to_owned();
+                if let Some((p0, n0)) = seen.get(&name) {
+                    if *n0 != ns_now {
+                        clashes.push(format!("{name}: {n0} ({p0}) vs {ns_now} ({path})"));
+                    }
+                } else {
+                    seen.insert(name, (path.clone(), ns_now));
+                }
+            }
+        }
+        assert!(clashes.is_empty(), "same-name wasm imports in different namespaces: {clashes:#?}");
+    }
+}
