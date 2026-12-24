@@ -1141,6 +1141,8 @@ impl ChatApp {
                 self.stop.set(true);
                 crate::apps::browser_llm::interrupt_generation();
                 crate::apps::browser_llm::agent_stop();
+                // A "Click it" still on screen belongs to the stopped turn: it goes too.
+                self.helper.cancel();
                 self.cancel_docs();
             }
         });
@@ -1403,14 +1405,19 @@ impl ChatApp {
                 ui.weak(web_search::WHAT_IS_SENT);
             }
             let agent_ok = agent_available();
-            ui.add_enabled_ui(local_turn && !self.generating && agent_ok, |ui| {
+            // Agent turns are plain text: with Generative UI on, the turn would quietly take the widget path.
+            let ui_mode = self.ui_mode;
+            ui.add_enabled_ui(local_turn && !self.generating && agent_ok && !ui_mode, |ui| {
                 ui.checkbox(&mut self.agent_mode, "🛠 Agent")
                     .on_hover_text(
-                        "The model may use tools: web search (only with Web search on), small \
-                         widgets, and pointing at parts of this app. A click always waits for you \
-                         to press \"Click it\".",
+                        "The model may use tools: web search (only with Web search on) and pointing \
+                         at parts of this app. A click always waits for you to press \"Click it\".",
                     )
-                    .on_disabled_hover_text("Needs a server model that can call tools, and a local turn.");
+                    .on_disabled_hover_text(if ui_mode {
+                        "Turn off Generative UI to use the agent: agent replies are text."
+                    } else {
+                        "Needs a server model that can call tools, and a local turn."
+                    });
             });
         });
         crate::apps::swarm_files::show(ui, &self.pending_files);

@@ -220,6 +220,8 @@ pub struct HelperUi {
     /// The page is playing speech (whoever started it).
     page_speaking: bool,
     labels: Vec<(String, String)>,
+    /// The target ids registered in the last full frame.
+    last_ids: Vec<String>,
     sent_targets: String,
     /// A short note under the composer ("Didn't catch that"), with when it was set.
     pub notice: Option<(String, f64)>,
@@ -247,6 +249,7 @@ impl HelperUi {
             listening: false,
             page_speaking: false,
             labels: Vec::new(),
+            last_ids: Vec::new(),
             sent_targets: String::new(),
             notice: None,
             actions: Vec::new(),
@@ -458,10 +461,16 @@ impl HelperUi {
         std::mem::take(&mut self.actions)
     }
 
-    /// The ids of the widgets registered so far this frame (what the agent may point at).
-    #[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))]
+    /// What the agent may point at: the widgets of the last full frame plus any registered so
+    /// far this one (a turn starts mid-frame, before later widgets such as Talk register).
     pub fn target_ids(&self) -> Vec<String> {
-        self.labels.iter().map(|(id, _)| id.clone()).collect()
+        let mut ids = self.last_ids.clone();
+        for (id, _) in &self.labels {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
     }
 
     /// Register a widget the helper may point at and (after "Click it") trigger.
@@ -552,6 +561,7 @@ impl HelperUi {
 
     /// Paint the overlay and the click confirmation. Call at the end of the frame.
     pub fn end_frame(&mut self, ctx: &egui::Context) {
+        self.last_ids = self.labels.iter().map(|(id, _)| id.clone()).collect();
         let json = self.targets_json();
         if json != self.sent_targets {
             self.voice.set_targets(&json);
@@ -1090,6 +1100,22 @@ mod tests {
             log.borrow().targets,
             vec![r#"[{"id":"send","label":"Send"},{"id":"talk","label":"Talk"}]"#.to_owned()]
         );
+    }
+
+    #[test]
+    fn target_ids_include_widgets_from_the_last_full_frame() {
+        let (mut h, _log) = ui_with_log();
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            h.begin_frame(0.016, 0.0);
+            h.target("send", "Send", send_rect());
+            h.target("talk", "Talk", send_rect());
+            h.end_frame(ui.ctx());
+        });
+        h.begin_frame(0.016, 0.0);
+        h.target("send", "Send", send_rect());
+        // A turn starting here, before Talk registers again, still knows about Talk.
+        assert_eq!(h.target_ids(), vec!["send".to_owned(), "talk".to_owned()]);
     }
 
     #[test]
