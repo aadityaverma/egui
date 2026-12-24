@@ -224,6 +224,11 @@ pub struct HelperUi {
     /// A short note under the composer ("Didn't catch that"), with when it was set.
     pub notice: Option<(String, f64)>,
     actions: Vec<HelperAction>,
+    /// The 3D mascot (B6), once a GL context is known; None draws the 2D face.
+    #[cfg(feature = "glow")]
+    mascot: Option<std::sync::Arc<egui::mutex::Mutex<super::mascot::MascotGl>>>,
+    #[cfg(feature = "glow")]
+    mascot_tried: bool,
 }
 
 impl Default for HelperUi {
@@ -245,6 +250,10 @@ impl HelperUi {
             sent_targets: String::new(),
             notice: None,
             actions: Vec::new(),
+            #[cfg(feature = "glow")]
+            mascot: None,
+            #[cfg(feature = "glow")]
+            mascot_tried: false,
         }
     }
 
@@ -255,6 +264,53 @@ impl HelperUi {
 
     pub fn listening(&self) -> bool {
         self.listening
+    }
+
+    /// Give the helper the GL context so it can draw the 3D mascot (once; a failure keeps the 2D face).
+    #[cfg(feature = "glow")]
+    pub fn set_gl(&mut self, gl: Option<&std::sync::Arc<eframe::glow::Context>>) {
+        if self.mascot_tried {
+            return;
+        }
+        if let Some(gl) = gl {
+            self.mascot_tried = true;
+            self.mascot = super::mascot::MascotGl::new(gl)
+                .map(|m| std::sync::Arc::new(egui::mutex::Mutex::new(m)));
+        }
+    }
+
+    /// Free the mascot's GL resources.
+    #[cfg(feature = "glow")]
+    pub fn release_gl(&mut self, gl: &eframe::glow::Context) {
+        if let Some(m) = self.mascot.take() {
+            m.lock().destroy(gl);
+        }
+    }
+
+    fn mascot_mode(&self) -> super::mascot::Mode {
+        use super::mascot::Mode;
+        if self.listening {
+            return Mode::Listening;
+        }
+        match self.agent.state {
+            HelperState::Thinking => Mode::Thinking,
+            HelperState::MovingToTarget { .. }
+            | HelperState::Highlighting { .. }
+            | HelperState::ConfirmingClick { .. } => Mode::Pointing,
+            _ => Mode::Idle,
+        }
+    }
+
+    /// The 3D mascot's pose this frame.
+    pub fn mascot_pose(&self, time: f32, pointer: Option<Pos2>) -> super::mascot::Pose {
+        super::mascot::pose(&super::mascot::Input {
+            mode: self.mascot_mode(),
+            rms: self.agent.rms,
+            time,
+            pos: self.agent.pos,
+            look_at: pointer,
+            target: self.agent.active_highlight().map(|r| r.center()),
+        })
     }
 
     /// Speech is playing, so Talk can interrupt it.
@@ -515,7 +571,9 @@ impl HelperUi {
             );
         }
 
-        paint_helper(&painter, &self.agent, self.listening, time as f32, accent);
+        if !self.paint_mascot(ctx, &painter, time as f32, accent) {
+            paint_helper(&painter, &self.agent, self.listening, time as f32, accent);
+        }
 
         if let HelperState::ConfirmingClick { step } = self.agent.state.clone() {
             let label = self
@@ -555,6 +613,53 @@ impl HelperUi {
         if self.busy() {
             ctx.request_repaint();
         }
+    }
+}
+
+impl HelperUi {
+    /// Draw the 3D mascot with a paint callback; false when there is none (draw the 2D face).
+    #[cfg(feature = "glow")]
+    fn paint_mascot(
+        &self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        time: f32,
+        accent: Color32,
+    ) -> bool {
+        let Some(mascot) = self.mascot.clone() else {
+            return false;
+        };
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let pose = self.mascot_pose(time, pointer);
+        let color = [
+            accent.r() as f32 / 255.0,
+            accent.g() as f32 / 255.0,
+            accent.b() as f32 / 255.0,
+        ];
+        let rect = Rect::from_center_size(self.agent.pos, Vec2::splat(64.0));
+        let cb = eframe::egui_glow::CallbackFn::new(move |_info, p| {
+            mascot.lock().paint(p.gl(), &pose, color)
+        });
+        painter.add(egui::PaintCallback {
+            rect,
+            callback: std::sync::Arc::new(cb),
+        });
+        let caption = state_caption(&self.agent, self.listening);
+        if !caption.is_empty() {
+            painter.text(
+                rect.center_bottom(),
+                Align2::CENTER_TOP,
+                caption,
+                egui::FontId::proportional(10.0),
+                accent,
+            );
+        }
+        true
+    }
+
+    #[cfg(not(feature = "glow"))]
+    fn paint_mascot(&self, _: &egui::Context, _: &egui::Painter, _: f32, _: Color32) -> bool {
+        false
     }
 }
 
@@ -826,6 +931,33 @@ mod tests {
         h.talk();
         assert_eq!(log.borrow().stops, 1);
         assert!(h.listening());
+    }
+
+    #[test]
+    fn the_mascot_follows_the_helper_state() {
+        use crate::apps::mascot::Mode;
+        let (mut h, log) = ui_with_log();
+        assert_eq!(h.mascot_mode(), Mode::Idle);
+        h.talk();
+        assert_eq!(h.mascot_mode(), Mode::Listening);
+        poll(&log, r#"{"events":[{"t":"transcript","text":"hi"}]}"#);
+        h.begin_frame(0.016, 0.0);
+        h.llm_started();
+        assert_eq!(h.mascot_mode(), Mode::Thinking);
+        poll(
+            &log,
+            r#"{"events":[{"t":"guide","id":1,"target":"send","op":"highlight"}]}"#,
+        );
+        frames_with_send(&mut h, 2);
+        assert_eq!(h.mascot_mode(), Mode::Pointing);
+        poll(&log, r#"{"rms":0.8,"speaking":true,"events":[]}"#);
+        frames_with_send(&mut h, 1);
+        let pose = h.mascot_pose(1.0, None);
+        assert!(pose.mouth > 0.7, "speech opens the mouth while pointing");
+        assert!(
+            pose.yaw.abs() > 0.0 || pose.pitch.abs() > 0.0,
+            "tilts toward the target"
+        );
     }
 
     #[test]

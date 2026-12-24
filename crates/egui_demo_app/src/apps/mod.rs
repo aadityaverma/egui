@@ -37,6 +37,8 @@ mod chat_app;
 pub mod helper_agent;
 /// The helper's wiring: the `pocagiHelper` bridge, the chat app and the overlay.
 pub mod helper_ui;
+/// The helper's 3D mascot (B6): procedural mesh, pose from the helper state, glow callback.
+pub mod mascot;
 /// Bindings and shapes for the documents feature's JS bridge (`pocagiDocs`).
 pub mod docs_bridge;
 #[cfg(feature = "swarm-paid")]

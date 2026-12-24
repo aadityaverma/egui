@@ -556,6 +556,9 @@ impl eframe::App for WrapApp {
         if let Some(custom3d) = &mut self.custom3d {
             custom3d.on_exit(gl);
         }
+        if let Some(gl) = gl {
+            self.state.chat.release_gl(gl);
+        }
     }
 
     #[cfg(target_arch = "wasm32")]

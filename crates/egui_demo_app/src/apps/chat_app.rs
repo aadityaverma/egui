@@ -456,7 +456,15 @@ impl ChatApp {
         self.events.as_ref().unwrap().clone()
     }
 
+    /// Free GL resources the helper's mascot made (called on exit).
+    #[cfg(feature = "glow")]
+    pub fn release_gl(&mut self, gl: &eframe::glow::Context) {
+        self.helper.release_gl(gl);
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(feature = "glow")]
+        self.helper.set_gl(_frame.gl());
         self.ui_inner(ui);
     }
 
