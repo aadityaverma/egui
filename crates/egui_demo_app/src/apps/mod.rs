@@ -32,9 +32,11 @@ pub use http_app::HttpApp;
 pub mod browser_llm;
 
 mod chat_app;
-/// On-screen voice helper (B5): state machine only; UI wiring comes with the audio source.
+/// On-screen voice helper (B5): the state machine.
 #[allow(dead_code)]
 pub mod helper_agent;
+/// The helper's wiring: the `pocagiHelper` bridge, the chat app and the overlay.
+pub mod helper_ui;
 /// Bindings and shapes for the documents feature's JS bridge (`pocagiDocs`).
 pub mod docs_bridge;
 #[cfg(feature = "swarm-paid")]

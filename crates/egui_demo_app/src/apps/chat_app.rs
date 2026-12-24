@@ -10,6 +10,7 @@ use crate::apps::chat_swarm::ChatSwarm;
 use crate::apps::docs_bridge::Source;
 use crate::apps::docs_chat::{self, DocsIo, DocsRun, Events, Limits, Outcome, Step};
 use crate::apps::docs_panel::DocsPanel;
+use crate::apps::helper_ui::{HelperAction, HelperUi};
 use crate::apps::share_ui::SharePanel;
 use crate::apps::shared_widgets::{self, SharedBoard, Spec};
 use serde::{Deserialize, Serialize};
@@ -379,6 +380,9 @@ pub struct ChatApp {
     /// Stop was pressed (checked after a web search, before generating).
     #[serde(skip)]
     stop: Rc<std::cell::Cell<bool>>,
+    /// The on-screen voice helper (B5): push-to-talk, spoken replies, pointing at widgets.
+    #[serde(skip)]
+    helper: HelperUi,
     /// The "Share this analysis" dialog (see `share_ui`).
     #[serde(skip)]
     share: SharePanel,
@@ -437,6 +441,7 @@ impl Default for ChatApp {
             web_search: false,
             applied: None,
             stop: Rc::default(),
+            helper: HelperUi::default(),
             #[cfg(test)]
             docs_test_ready: None,
         }
@@ -562,6 +567,7 @@ impl ChatApp {
         self.pump_events();
         self.drop_stale_server();
         self.pump_swarm(ui.ctx());
+        self.pump_helper(ui.ctx());
         self.pump_docs(ui.ctx());
         self.poll_share_hook(ui.ctx());
         self.share.ui(ui.ctx());
@@ -644,6 +650,105 @@ impl ChatApp {
             ui.separator();
             self.composer(ui);
         });
+        self.helper.end_frame(ui.ctx());
+    }
+
+    /// Advance the voice helper and run what it asks for: a spoken message, or a click the
+    /// user approved with "Click it". A voice turn's reply is handed back to be spoken.
+    fn pump_helper(&mut self, ctx: &egui::Context) {
+        if self.helper.waiting_reply() {
+            if let Some(turn) = self.transcript.last() {
+                if turn.reply.done {
+                    if turn.reply.error.is_some() {
+                        self.helper.llm_failed();
+                    } else {
+                        let raw = turn.reply.raw.clone();
+                        self.helper.llm_finished(&raw);
+                    }
+                }
+            }
+        }
+        let (dt, now) = ctx.input(|i| (i.stable_dt, i.time));
+        for action in self.helper.begin_frame(dt, now) {
+            match action {
+                HelperAction::Submit(text) => {
+                    if self.can_send() && self.send(ctx, &text) {
+                        self.helper.llm_started();
+                    } else {
+                        self.helper.llm_failed();
+                    }
+                }
+                HelperAction::Trigger(target) => self.trigger_target(ctx, &target),
+            }
+        }
+    }
+
+    /// Run a widget's action after the user approved the helper's click on it.
+    fn trigger_target(&mut self, ctx: &egui::Context, target: &str) {
+        match target {
+            "send" => {
+                let prompt = self.prompt.clone();
+                if self.can_send() && self.send(ctx, &prompt) {
+                    self.prompt.clear();
+                }
+            }
+            "composer" => ctx.memory_mut(|m| m.request_focus(egui::Id::new("chat_composer"))),
+            "talk" => self.helper.talk(),
+            "model_picker" => self.picker.open = true,
+            "ask_swarm" => self.ask_swarm = !self.ask_swarm,
+            "web_search" => self.web_search = !self.web_search,
+            _ => {}
+        }
+    }
+
+    /// Push-to-talk: one utterance per press; pressing again while listening ends it.
+    fn talk_button(&mut self, ui: &mut egui::Ui) {
+        let listening = self.helper.listening();
+        let usable = self.helper.stt_supported() && self.helper.stt_consent();
+        let text = if listening { "⏹ Done" } else { "🎤 Talk" };
+        let talk = ui
+            .add_enabled(
+                usable && (listening || self.helper.speaking() || self.can_send()),
+                egui::Button::new(text).selected(listening),
+            )
+            .on_hover_text("Press, say your question, then wait or press Done. Pressing Talk also stops the helper speaking.")
+            .on_disabled_hover_text(if self.helper.stt_supported() {
+                "Switch on voice input below first."
+            } else {
+                "This browser has no speech recognition."
+            });
+        self.helper.target("talk", "Talk", talk.rect);
+        self.helper.set_home(talk.rect.right_center() + egui::vec2(26.0, 0.0));
+        if talk.clicked() {
+            self.helper.talk();
+        }
+    }
+
+    /// The voice input switch (off by default) and the helper's last note.
+    fn voice_row(&mut self, ui: &mut egui::Ui, now: f64) {
+        if !self.helper.stt_supported() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            let mut on = self.helper.stt_consent();
+            if ui
+                .checkbox(&mut on, "🎤 Voice input")
+                .on_hover_text(
+                    "Off by default. Your browser turns your speech into text; Chrome sends the audio \
+                     to its speech service to do that. The microphone is used only after you press Talk, \
+                     for one question. Answers are spoken with a voice on this device when there is one.",
+                )
+                .changed()
+            {
+                self.helper.set_stt_consent(on);
+            }
+            if let Some((text, at)) = &self.helper.notice {
+                if now - at < NOTICE_SECS {
+                    ui.weak(text.as_str());
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(NOTICE_SECS - (now - at)));
+                }
+            }
+        });
     }
 
     /// Toggles, New chat and Stop.
@@ -652,20 +757,22 @@ impl ChatApp {
         ui.horizontal(|ui| {
             match self.picker_button_text() {
                 Some(text) => {
-                    if ui
+                    let picker = ui
                         .add_enabled(
                         !self.generating && self.switching.is_none(),
                         egui::Button::new(format!("🧠 {text}")),
                     )
-                        .on_hover_text("Choose which model to run")
-                        .clicked()
-                    {
+                        .on_hover_text("Choose which model to run");
+                    self.helper.target("model_picker", "Choose a model", picker.rect);
+                    if picker.clicked() {
                         self.picker.open = true;
                     }
                 }
                 None => {
                     // The server choices need no catalogue.
-                    if ui.button("🧠 Choose a model").clicked() {
+                    let picker = ui.button("🧠 Choose a model");
+                    self.helper.target("model_picker", "Choose a model", picker.rect);
+                    if picker.clicked() {
                         self.picker.open = true;
                     }
                 }
@@ -1206,30 +1313,36 @@ impl ChatApp {
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
 
         ui.horizontal(|ui| {
-            let send_width = 70.0;
-            ui.add(
+            let send_width = 120.0;
+            let composer = ui.add(
                 egui::TextEdit::multiline(&mut self.prompt)
                     .id(id)
                     .desired_rows(2)
                     .desired_width(ui.available_width() - send_width)
                     .hint_text("Reply, or change the widgets above and press Send"),
             );
+            self.helper.target("composer", "Message box", composer.rect);
             let can = self.can_send()
                 && (!self.prompt.trim().is_empty()
                     || !pending.is_empty()
                     || !self.pending_files.is_empty());
-            let clicked = ui.add_enabled(can, egui::Button::new("Send")).clicked();
-            if (clicked || (enter && can)) && self.send(ui.ctx(), &self.prompt.clone()) {
+            let send = ui.add_enabled(can, egui::Button::new("Send"));
+            self.helper.target("send", "Send", send.rect);
+            if (send.clicked() || (enter && can)) && self.send(ui.ctx(), &self.prompt.clone()) {
                 self.prompt.clear();
             }
+            self.talk_button(ui);
         });
+        self.voice_row(ui, now);
 
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.ask_swarm, "🐝 Ask the swarm")
+            let swarm = ui
+                .checkbox(&mut self.ask_swarm, "🐝 Ask the swarm")
                 .on_hover_text(
                     "Send the next message to peers on the P2P swarm instead of the local model. \
                      Falls back to the local model if no peer answers.",
                 );
+            self.helper.target("ask_swarm", "Ask the swarm", swarm.rect);
             if self.ask_swarm {
                 ui.checkbox(&mut self.ask_swarm_files, "📁 use peers' files")
                     .on_hover_text(
