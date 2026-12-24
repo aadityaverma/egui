@@ -458,6 +458,12 @@ impl HelperUi {
         std::mem::take(&mut self.actions)
     }
 
+    /// The ids of the widgets registered so far this frame (what the agent may point at).
+    #[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))]
+    pub fn target_ids(&self) -> Vec<String> {
+        self.labels.iter().map(|(id, _)| id.clone()).collect()
+    }
+
     /// Register a widget the helper may point at and (after "Click it") trigger.
     pub fn target(&mut self, id: &str, label: &str, rect: Rect) {
         self.agent.register_target(id, rect);

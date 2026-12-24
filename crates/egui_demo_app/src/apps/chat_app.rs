@@ -10,6 +10,7 @@ use crate::apps::chat_swarm::ChatSwarm;
 use crate::apps::docs_bridge::Source;
 use crate::apps::docs_chat::{self, DocsIo, DocsRun, Events, Limits, Outcome, Step};
 use crate::apps::docs_panel::DocsPanel;
+use crate::apps::agent_turn;
 use crate::apps::helper_ui::{HelperAction, HelperUi};
 use crate::apps::share_ui::SharePanel;
 use crate::apps::shared_widgets::{self, SharedBoard, Spec};
@@ -38,6 +39,8 @@ enum LlmEvent {
     LoadFailed(BridgeError),
     /// The web search for the turn in flight ended.
     Searched(WebSources),
+    /// The agent turn in flight is using a tool (the status line), or "" when it's done.
+    AgentStatus(String),
     Token(String),
     Finished {
         /// `webllm.lastContextInfo()` for the request that just finished.
@@ -374,6 +377,10 @@ pub struct ChatApp {
     providers: ProviderSettings,
     /// Search the web before answering. Off by default.
     web_search: bool,
+    /// Answer with the agent loop (tools: web search when on, widgets, the helper's pointing
+    /// and "Click it" clicks). Off by default; needs a server model that can call tools.
+    #[serde(default)]
+    agent_mode: bool,
     /// The server settings the worker was last given (holds keys: memory only).
     #[serde(skip)]
     applied: Option<String>,
@@ -439,6 +446,7 @@ impl Default for ChatApp {
             share: SharePanel::default(),
             providers: ProviderSettings::default(),
             web_search: false,
+            agent_mode: false,
             applied: None,
             stop: Rc::default(),
             helper: HelperUi::default(),
@@ -528,6 +536,11 @@ impl ChatApp {
                     providers::set_server_engine(false);
                     self.load_progress = 0.0;
                     self.status = llm_errors::describe(&error, &self.providers.secrets());
+                }
+                LlmEvent::AgentStatus(status) => {
+                    if let Some(turn) = self.transcript.last_mut() {
+                        turn.reply.status = status;
+                    }
                 }
                 LlmEvent::Searched(web) => {
                     if let Some(turn) = self.transcript.last_mut() {
@@ -1127,6 +1140,7 @@ impl ChatApp {
             {
                 self.stop.set(true);
                 crate::apps::browser_llm::interrupt_generation();
+                crate::apps::browser_llm::agent_stop();
                 self.cancel_docs();
             }
         });
@@ -1388,6 +1402,16 @@ impl ChatApp {
             if self.web_search && local_turn {
                 ui.weak(web_search::WHAT_IS_SENT);
             }
+            let agent_ok = agent_available();
+            ui.add_enabled_ui(local_turn && !self.generating && agent_ok, |ui| {
+                ui.checkbox(&mut self.agent_mode, "🛠 Agent")
+                    .on_hover_text(
+                        "The model may use tools: web search (only with Web search on), small \
+                         widgets, and pointing at parts of this app. A click always waits for you \
+                         to press \"Click it\".",
+                    )
+                    .on_disabled_hover_text("Needs a server model that can call tools, and a local turn.");
+            });
         });
         crate::apps::swarm_files::show(ui, &self.pending_files);
 
@@ -1715,7 +1739,13 @@ impl ChatApp {
                     .sum();
                 crate::apps::landing::mark_files_sent(files);
             }
-            self.start_generation(ctx.clone(), request_json, ui_mode, search);
+            let agent_msgs = (self.agent_mode && !ui_mode && agent_available())
+                .then(|| agent_turn::messages_json(&request_json))
+                .flatten();
+            match agent_msgs {
+                Some(msgs) => self.start_agent(ctx.clone(), msgs, search.is_some()),
+                None => self.start_generation(ctx.clone(), request_json, ui_mode, search),
+            }
         }
         true
     }
@@ -2071,6 +2101,78 @@ impl ChatApp {
         });
     }
 
+    /// Run the turn through the page's agent loop. Text streams in as tokens; tool use shows
+    /// on the status line. Web search is a tool here, used only when `search` (the switch) is on.
+    #[cfg(target_arch = "wasm32")]
+    fn start_agent(&mut self, ctx: egui::Context, messages: String, search: bool) {
+        use wasm_bindgen::{JsCast as _, closure::Closure};
+        use wasm_bindgen_futures::JsFuture;
+
+        self.generating = true;
+        self.profile_changed = false;
+        if let Some(turn) = self.transcript.last_mut() {
+            turn.reply.ui = false;
+        }
+        let events = self.ensure_events();
+        let settings = search.then(|| {
+            let p = &self.providers;
+            web_search::options_json(p.mask_pii, p.mask_mode, &p.mask_salt)
+        });
+        let options = agent_turn::options_json(settings.as_deref(), &self.helper.target_ids());
+
+        wasm_bindgen_futures::spawn_local(async move {
+            let ev = Rc::clone(&events);
+            let ev_ctx = ctx.clone();
+            let on_event = Closure::<dyn FnMut(String)>::new(move |json: String| {
+                let push = match agent_turn::parse_event(&json) {
+                    Some(agent_turn::AgentEvent::Text(t)) => Some(LlmEvent::Token(t)),
+                    Some(agent_turn::AgentEvent::ToolStart(name)) => {
+                        Some(LlmEvent::AgentStatus(agent_turn::tool_status(&name)))
+                    }
+                    Some(agent_turn::AgentEvent::ToolEnd { .. }) => {
+                        Some(LlmEvent::AgentStatus(String::new()))
+                    }
+                    None => None,
+                };
+                if let Some(e) = push {
+                    ev.borrow_mut().push_back(e);
+                    ev_ctx.request_repaint();
+                }
+            });
+            let outcome = match crate::apps::browser_llm::agent_run(
+                &messages,
+                &options,
+                on_event.as_ref().unchecked_ref(),
+            ) {
+                Ok(p) => JsFuture::from(p).await,
+                Err(e) => Err(e),
+            };
+            let finished = || LlmEvent::Finished {
+                context: String::new(),
+                provider: crate::apps::browser_llm::last_provider_info(),
+            };
+            events.borrow_mut().push_back(match outcome {
+                Ok(v) => match agent_turn::parse_result(&v.as_string().unwrap_or_default()) {
+                    agent_turn::AgentOutcome::Done => finished(),
+                    agent_turn::AgentOutcome::Stopped => LlmEvent::Error(BridgeError {
+                        message: "Stopped.".to_owned(),
+                        ..BridgeError::default()
+                    }),
+                    agent_turn::AgentOutcome::Failed(e) => LlmEvent::Error(e),
+                },
+                Err(e) => LlmEvent::Error(crate::apps::browser_llm::bridge_error(&e)),
+            });
+            ctx.request_repaint();
+            drop(on_event);
+        });
+    }
+
+    /// Off the web there is no agent: the turn takes the ordinary path, which explains.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_agent(&mut self, ctx: egui::Context, _messages: String, _search: bool) {
+        self.start_generation(ctx, String::new(), false, None);
+    }
+
     /// Off the web there is no model: the turn ends at once with an explanation.
     #[cfg(not(target_arch = "wasm32"))]
     fn start_generation(
@@ -2111,6 +2213,17 @@ async fn run_search(query: &str, options: &str) -> (String, WebSources) {
             failed(format!("Search failed. {}", llm_errors::describe(&e, &[])))
         }
     }
+}
+
+/// Whether the page's agent loop can run a turn (a server model that calls tools).
+#[cfg(target_arch = "wasm32")]
+fn agent_available() -> bool {
+    crate::apps::browser_llm::agent_available()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_available() -> bool {
+    false
 }
 
 /// Bytes the privacy meter counted to other servers.

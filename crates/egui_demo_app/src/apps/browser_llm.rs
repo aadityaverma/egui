@@ -72,6 +72,32 @@ extern "C" {
     /// NOT IN pocagi YET: see `web_search` (the module) for the JSON.
     #[wasm_bindgen(js_namespace = pocagiSearch, catch, js_name = webSearch)]
     pub fn web_search(query: &str, options_json: &str) -> Result<js_sys::Promise, JsValue>;
+
+    /// The agent loop (B8): can the loaded engine call tools?
+    #[wasm_bindgen(js_namespace = pocagiAgent, catch, js_name = available)]
+    fn agent_available_js() -> Result<bool, JsValue>;
+
+    /// Run one agent turn; see `agent_turn` for the JSON. Resolves to the result JSON.
+    #[wasm_bindgen(js_namespace = pocagiAgent, catch, js_name = run)]
+    pub fn agent_run(
+        messages_json: &str,
+        options_json: &str,
+        on_event: &Function,
+    ) -> Result<js_sys::Promise, JsValue>;
+
+    /// Abort the running agent turn.
+    #[wasm_bindgen(js_namespace = pocagiAgent, catch, js_name = stop)]
+    fn agent_stop_js() -> Result<(), JsValue>;
+}
+
+/// Whether agent turns can run (false on a bridge without `pocagiAgent`).
+pub fn agent_available() -> bool {
+    agent_available_js().unwrap_or(false)
+}
+
+/// Stop the agent turn, if any (a bridge without `pocagiAgent` has none).
+pub fn agent_stop() {
+    let _ = agent_stop_js();
 }
 
 /// Who answered the last request, or "" (also for a bridge without fallback support).

@@ -36,6 +36,8 @@ mod chat_app;
 #[allow(dead_code)]
 pub mod helper_agent;
 /// The helper's wiring: the `pocagiHelper` bridge, the chat app and the overlay.
+/// Agent turns (B8): the chat side of the page's agent loop (`pocagiAgent`).
+pub mod agent_turn;
 pub mod helper_ui;
 /// The helper's 3D mascot (B6): procedural mesh, pose from the helper state, glow callback.
 pub mod mascot;
